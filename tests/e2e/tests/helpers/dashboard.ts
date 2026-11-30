@@ -64,6 +64,18 @@ export async function optIntoQueue(page: Page) {
   await setFollowUpBehavior(page, "queue");
 }
 
+// The "SDK useStream" setting, under the dashboard's STREAM_PREFERENCE_STORAGE_KEY.
+export async function setThreadView(page: Page, view: "stream" | "transcript") {
+  await page.addInitScript(
+    (useStream) =>
+      window.localStorage.setItem(
+        "open-swe.streaming.use-stream.v2",
+        String(useStream),
+      ),
+    view === "stream",
+  );
+}
+
 // The composer is a rich-text editor, not a <textarea>: it carries the prompt
 // as `aria-placeholder` plus a visible overlay, so `getByPlaceholder` (which
 // only matches the `placeholder` attribute) can't see it. Assert on both hooks
@@ -84,6 +96,17 @@ export async function readyComposerEditor(page: Page): Promise<Locator> {
   await expect(editor).toHaveAttribute("data-lexical-editor", "true");
   await expect(editor).toHaveAttribute("contenteditable", "true");
   return editor;
+}
+
+// The rail toggle flips state, so wait until either the Chat tab or the
+// closed toggle has rendered before deciding whether to click it.
+export async function openReviewChatTab(page: Page) {
+  const tab = page.getByRole("tab", { name: "Chat", exact: true });
+  const open = page.getByRole("button", { name: "Open chat and discussion" });
+  await expect(tab.or(open).first()).toBeVisible();
+  if (!(await tab.isVisible())) await open.click();
+  await tab.click();
+  await expect(page.getByTestId("composer-editor")).toBeVisible();
 }
 
 // Typing goes through real key events rather than `fill()`: the editor builds

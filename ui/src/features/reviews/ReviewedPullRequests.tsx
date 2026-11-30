@@ -73,7 +73,10 @@ export function ReviewedPullRequests({
       </div>
       <div
         aria-busy={reviews.isFetching}
-        className="mt-space-3 min-h-0 flex-1 overflow-y-auto rounded-lg border border-default bg-surface-level-1"
+        className={cn(
+          "mt-space-3 min-h-0 flex-1 overflow-y-auto rounded-lg border border-default bg-surface-level-1",
+          selected && "-mx-space-3 px-space-3"
+        )}
       >
         {reviews.isFetching && reviews.data && (
           <LinearProgress
@@ -139,6 +142,7 @@ export function ReviewedPullRequests({
                 <div className="min-w-0">
                   <button
                     className="block w-full cursor-pointer truncate text-left text-xs font-medium text-primary hover:underline"
+                    title={review.title}
                     aria-pressed={
                       selected ===
                       `${review.owner}/${review.repo}#${review.number}`

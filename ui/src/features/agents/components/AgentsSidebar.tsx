@@ -38,7 +38,11 @@ import type {
 } from "@/features/agents/lib/api"
 import { CreateProjectDialog } from "@/features/projects/components/CreateProjectDialog"
 import { ProjectFolderMenu } from "@/features/projects/components/ProjectFolderMenu"
-import { type Project, useProjects } from "@/features/projects/lib/projects"
+import {
+  type Project,
+  threadProject,
+  useProjects,
+} from "@/features/projects/lib/projects"
 import type { AgentThread } from "@/features/agents/lib/types"
 import type {
   SidebarRepoGroup,
@@ -46,13 +50,14 @@ import type {
 } from "@/features/agents/lib/sidebarThreads"
 import type { SidebarLayout } from "@/components/sidebar-layout"
 import { SidebarUserMenu } from "@/components/SidebarUserMenu"
+import { SidebarFooter } from "@/components/SidebarFooter"
 import { SidebarNav } from "@/features/agents/components/SidebarNav"
 import { SidebarGroupHeading } from "@/features/agents/components/SidebarGroupHeading"
 import { ThreadDragDrop } from "@/features/agents/components/ThreadDragDrop"
 import { SortableThreadList } from "@/features/agents/components/SortableThreadList"
+import { SidebarRowHoverProvider } from "@/features/agents/components/SidebarRowHoverCard"
 import {
   PendingSidebarThreadRow,
-  SidebarThreadHoverProvider,
   SidebarThreadRow,
 } from "@/features/agents/components/SidebarThreadRow"
 import { SidebarThreadSelection } from "@/features/agents/components/SidebarThreadSelection"
@@ -142,12 +147,12 @@ interface HydratedRepoGroup extends SidebarRepoGroup {
 }
 
 const NAV_ROW_CLASS =
-  "flex w-full items-center gap-space-3 rounded-md px-space-2 py-space-1 text-sm text-primary transition-colors hover:bg-surface-level-2-hover"
+  "flex w-full items-center gap-space-3 rounded-md px-space-2 py-space-1 text-sm text-primary transition-colors hover:bg-sidebar-row-hover"
 const GROUP_ROW_CLASS =
   "h-auto min-w-0 flex-1 justify-start gap-space-2 border-0 px-space-2 py-space-1 text-left font-medium whitespace-normal text-tertiary hover:bg-transparent hover:text-primary dark:hover:bg-transparent"
 const GROUP_CARET_CLASS = "size-3.5 shrink-0"
 const GROUP_HEADER_CLASS =
-  "group/folder flex items-center gap-space-2 rounded-md pr-space-1 transition-colors hover:bg-surface-level-2-hover"
+  "group/folder flex items-center gap-space-2 rounded-md pr-space-1 transition-colors hover:bg-sidebar-row-hover"
 
 /** Threads shown per repo before the group needs a "Show more". */
 const REPO_PREVIEW_COUNT = 5
@@ -313,22 +318,9 @@ export function AgentsSidebar({
     loadedThreads: [...pinnedThreads, ...pageThreads],
     enabled: true,
   })
-  // Filed as the server files it: the thread's own project, else the project
-  // its repository is bound to, as long as the viewer is in that project.
-  const projectIds = new Set(projects.map((project) => project.id))
-  const projectOfRepo = new Map(
-    projects.flatMap((project) =>
-      project.repo_full_name
-        ? [[project.repo_full_name.toLowerCase(), project.id] as const]
-        : []
-    )
-  )
   const activeProjectId =
     repoMode && activeThread
-      ? activeThread.projectId && projectIds.has(activeThread.projectId)
-        ? activeThread.projectId
-        : (projectOfRepo.get(activeThread.repoFullName.trim().toLowerCase()) ??
-          null)
+      ? (threadProject(projects, activeThread)?.id ?? null)
       : null
   const activeInRepo = Boolean(
     repoMode && (activeProjectId || activeThread?.repoFullName.trim())
@@ -364,9 +356,7 @@ export function AgentsSidebar({
     ...serverRepos,
     ...[...recentThreads, ...(activeThread ? [activeThread] : [])].flatMap(
       (thread) =>
-        thread.repoFullName.trim() &&
-        !projectIds.has(thread.projectId ?? "") &&
-        !projectOfRepo.has(thread.repoFullName.toLowerCase())
+        thread.repoFullName.trim() && !threadProject(projects, thread)
           ? [
               {
                 repoFullName: thread.repoFullName,
@@ -414,9 +404,7 @@ export function AgentsSidebar({
   const recents = repoMode ? recentItems : sortSidebarThreads(recentItems)
   const groupOf = new Map(
     recents.map((item) => {
-      const projectId = projectIds.has(item.thread.projectId ?? "")
-        ? item.thread.projectId
-        : projectOfRepo.get(item.thread.repoFullName.toLowerCase())
+      const projectId = threadProject(projects, item.thread)?.id
       return [
         item.id,
         projectId
@@ -772,24 +760,26 @@ export function AgentsSidebar({
         </div>
       </div>
 
-      <div className="shrink-0 px-space-2 pb-space-1">
-        <Link
-          to="/agents"
-          onClick={layout.closeOnMobile}
-          className={cn(NAV_ROW_CLASS, "group")}
-        >
-          <PlusIcon size={20} className="-mx-0.5" />
-          New
-          <Kbd
-            aria-hidden
-            className="ml-auto opacity-0 transition-opacity group-hover:opacity-100"
-          >
-            {newThreadShortcut}
-          </Kbd>
-        </Link>
-      </div>
-
-      <SidebarThreadSelection>
+      <SidebarThreadSelection
+        newThreadControl={
+          <div className="px-space-2 pb-space-1">
+            <Link
+              to="/agents"
+              onClick={layout.closeOnMobile}
+              className={cn(NAV_ROW_CLASS, "group")}
+            >
+              <PlusIcon size={20} className="-mx-0.5" />
+              New
+              <Kbd
+                aria-hidden
+                className="ml-auto opacity-0 transition-opacity group-hover:opacity-100"
+              >
+                {newThreadShortcut}
+              </Kbd>
+            </Link>
+          </div>
+        }
+      >
         <ThreadDragDrop
           pinnedSectionRef={pinnedSectionRef}
           onAction={(actions) => {
@@ -968,9 +958,11 @@ export function AgentsSidebar({
           </div>
         </ThreadDragDrop>
       </SidebarThreadSelection>
-      <div className="flex items-center gap-space-2 p-space-2">
-        <div className="min-w-0 flex-1">
-          {user ? (
+      <SidebarFooter
+        user={user}
+        onNavigate={layout.closeOnMobile}
+        account={
+          user ? (
             <SidebarUserMenu user={user} showSettingsLink />
           ) : (
             <Button
@@ -982,27 +974,31 @@ export function AgentsSidebar({
             >
               Sign in for cloud mode
             </Button>
-          )}
-        </div>
-        {(updateState.status === "ready" || updateInstalling) && (
-          <Button
-            color="primary"
-            size="md"
-            title={
-              updateInstalling ? "Installing update…" : "Restart to update"
-            }
-            aria-label={
-              updateInstalling ? "Installing update" : "Restart to update"
-            }
-            disabled={updateInstalling}
-            onClick={() => void installUpdate()}
-            leftDecorator={updateInstalling ? SpinnerIcon : DownloadSimpleIcon}
-            className="shrink-0 rounded-full"
-          >
-            {updateInstalling ? "Installing…" : "Restart to update"}
-          </Button>
-        )}
-      </div>
+          )
+        }
+        action={
+          (updateState.status === "ready" || updateInstalling) && (
+            <Button
+              color="primary"
+              size="md"
+              title={
+                updateInstalling ? "Installing update…" : "Restart to update"
+              }
+              aria-label={
+                updateInstalling ? "Installing update" : "Restart to update"
+              }
+              disabled={updateInstalling}
+              onClick={() => void installUpdate()}
+              leftDecorator={
+                updateInstalling ? SpinnerIcon : DownloadSimpleIcon
+              }
+              className="shrink-0 rounded-full"
+            >
+              {updateInstalling ? "Installing…" : "Restart to update"}
+            </Button>
+          )
+        }
+      />
     </SidebarFrame>
   )
 }
@@ -1460,7 +1456,7 @@ export function AgentsShell({
   return (
     <SidebarLayoutProvider value={layout}>
       <TooltipProvider delayDuration={500} skipDelayDuration={100}>
-        <SidebarThreadHoverProvider>
+        <SidebarRowHoverProvider>
           <div className="agents-ui flex h-svh overflow-hidden bg-surface-level-1">
             <AgentsSidebar
               user={user}
@@ -1472,7 +1468,7 @@ export function AgentsShell({
               {children}
             </main>
           </div>
-        </SidebarThreadHoverProvider>
+        </SidebarRowHoverProvider>
       </TooltipProvider>
     </SidebarLayoutProvider>
   )

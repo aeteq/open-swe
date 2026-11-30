@@ -5,6 +5,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import nullcontext
+from typing import Final
 
 import httpx
 import httpx2
@@ -23,6 +24,7 @@ from openswe.threads.access import (
     agent_version_metadata,
 )
 from openswe.threads.identity import ThreadIdentity
+from openswe.threads.index import IndexedThread
 from openswe.threads.machine_reads import machine_thread
 from openswe.threads.mentions import ThreadMentions
 from openswe.threads.principals import Principal
@@ -238,6 +240,22 @@ async def proxy_dashboard_thread_commands(
         return CommandReply.json(500, {"detail": "the command could not be delivered"})
 
 
+_LIVE_RUN: Final = frozenset({"pending", "running"})
+
+
+async def with_current_run(thread: IndexedThread) -> IndexedThread:
+    """The thread with its latest run's status as its runtime has it, when the index's is stale.
+
+    A send records ``pending`` in the metadata, and only a reader refreshes it from the
+    runtime; the run-complete webhook updates the index's own status, not that. So a thread
+    nobody has opened since its run (a machine's, a schedule's) still reads as running, which
+    refuses a machine's next message, since a machine cannot queue one.
+    """
+    if thread.status != "busy" and thread.metadata.get("latest_run_status") in _LIVE_RUN:
+        return await THREADS.with_latest_run(thread)
+    return thread
+
+
 class ThreadSend:
     """One send to a thread: a message that starts a run, steers into the live one or
     waits behind it as a queued run, or an answer to the thread's interrupt.
@@ -303,10 +321,11 @@ class ThreadSend:
             metadata: dict[str, JsonValue] = {}
             thread_busy = False
         else:
+            await self.principal.assert_can_post(dict(thread.metadata))
+            # Only once the sender may post: the refresh writes the run it reads to the index.
+            thread = await with_current_run(thread)
             metadata = dict(thread.metadata)
-            await self.principal.assert_can_post(metadata)
-            metadata_run_status = metadata.get("latest_run_status")
-            thread_busy = thread.status == "busy" or metadata_run_status in {"pending", "running"}
+            thread_busy = thread.status == "busy" or metadata.get("latest_run_status") in _LIVE_RUN
 
         message = self.request.as_command(relayed_from=self.relayed_from)
         params = message["params"]
@@ -314,7 +333,7 @@ class ThreadSend:
         mentions = ThreadMentions(
             self.thread_id,
             self.login,
-            _command_message_id(params) or str(uuid.uuid7()),
+            self.request.promoted_message_id or _command_message_id(params) or str(uuid.uuid7()),
             _command_prompt_text(_command_message_content(params))
             if not self.principal.machine and not self.relayed_from
             else "",
@@ -685,7 +704,9 @@ async def proxy_dashboard_thread_run_cancel(
     action: str = "interrupt",
     reason: str | None = None,
     email: str | None = None,
+    pending_only: bool = False,
 ) -> tuple[int, bytes, str | None]:
+    """Cancel a run; ``pending_only`` withdraws a queued follow-up only while it has not started."""
     metadata = await _authorized_thread_metadata(thread_id, login, email=email)
     await _assert_thread_postable(metadata, login, email)
     try:
@@ -695,6 +716,8 @@ async def proxy_dashboard_thread_run_cancel(
     queued_by = (run.get("metadata") or {}).get(QUEUED_BY_KEY)
     if isinstance(queued_by, str) and login not in {queued_by, metadata.get("owner_login")}:
         raise HTTPException(403, "only its sender can withdraw a queued follow-up")
+    if pending_only and run.get("status") != "pending":
+        raise HTTPException(409, "the queued follow-up has already started")
     url = f"{langgraph_url().rstrip('/')}/threads/{thread_id}/runs/{run_id}/cancel"
     headers = langgraph_proxy_headers()
     async with httpx2.AsyncClient(

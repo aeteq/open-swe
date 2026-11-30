@@ -9425,8 +9425,8 @@
           }
         },
         "required": [
-          "name",
-          "description"
+          "description",
+          "name"
         ],
         "title": "SkillCreate",
         "type": "object"
@@ -9830,6 +9830,37 @@
           "real_name"
         ],
         "title": "SlackUserOption",
+        "type": "object"
+      },
+      "SubagentTimes": {
+        "description": "When a subagent was given its task, and when each of its replies was recorded.",
+        "properties": {
+          "messages": {
+            "additionalProperties": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "title": "Messages",
+            "type": "object"
+          },
+          "prompt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt"
+          }
+        },
+        "required": [
+          "prompt",
+          "messages"
+        ],
+        "title": "SubagentTimes",
         "type": "object"
       },
       "SubmittedReview": {
@@ -14683,7 +14714,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api List Organization Skills Dashboard Api Organization Skills Get",
                   "type": "object"
                 }
@@ -14729,7 +14762,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api Create Organization Skill Dashboard Api Organization Skills Post",
                   "type": "object"
                 }
@@ -14831,7 +14866,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api Update Organization Skill Dashboard Api Organization Skills  Name  Put",
                   "type": "object"
                 }
@@ -23882,7 +23919,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api List Skills Dashboard Api Skills Get",
                   "type": "object"
                 }
@@ -23928,7 +23967,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api Create Skill Dashboard Api Skills Post",
                   "type": "object"
                 }
@@ -24030,7 +24071,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue-Output"
+                  },
                   "title": "Response Api Update Skill Dashboard Api Skills  Name  Put",
                   "type": "object"
                 }
@@ -27084,6 +27127,16 @@
               ],
               "title": "Reason"
             }
+          },
+          {
+            "in": "query",
+            "name": "pending_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Pending Only",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -27553,6 +27606,58 @@
           }
         },
         "summary": "Api Stream Thread Transcript",
+        "tags": [
+          "dashboard",
+          "transcript"
+        ]
+      }
+    },
+    "/dashboard/api/threads/{thread_id}/transcript/subagents/{tool_call_id}/times": {
+      "get": {
+        "operationId": "api_get_subagent_times_dashboard_api_threads__thread_id__transcript_subagents__tool_call_id__times_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "tool_call_id",
+            "required": true,
+            "schema": {
+              "title": "Tool Call Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentTimes"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Api Get Subagent Times",
         "tags": [
           "dashboard",
           "transcript"

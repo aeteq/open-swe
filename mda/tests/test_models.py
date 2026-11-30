@@ -1,9 +1,11 @@
 import asyncio
 from collections.abc import Iterator
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import anthropic
+import httpx
+import httpx2
 import pytest
 import rt.gateway as gateway_module
 import runtime_api.models as shared
@@ -14,14 +16,20 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import JsonValue
 from rt.backend import Run, RunContext
-from rt.gateway import GATEWAY_BEARER
+from rt.gateway import GATEWAY_BEARER, GatewaySignInRequired, RunGateway
 from rt.loop import RunLoop
 from rt.middleware import BackendRunMiddleware, RunState
 from rt.models import _SDK_RETRY_DISABLE, _build, build_model
 from rt.run_tools import RunSubagentMiddleware, RunToolsets
 from runtime_api.catalog import Catalog, LoopRules, ModelSpec, RoutingRules, RunModels
-from runtime_api.gateway_auth import GatewayChatAnthropic
+from runtime_api.gateway_auth import (
+    GatewayBearer,
+    GatewayFailure,
+    _Httpx2BearerAuth,
+    _HttpxBearerAuth,
+)
 from runtime_api.loop import GATEWAY_CREDENTIAL, GatewayCredential
+from runtime_api.model_errors import is_model_failure_reply
 from runtime_api.models import SUPPORTED_MODELS, model_init_kwargs, provider_model_kwargs
 
 _ENV = (
@@ -71,18 +79,13 @@ def test_the_runtime_builds_each_model_with_the_backends_settings(
     monkeypatch.setattr(shared, "init_chat_model", init_chat_model)
     spec = _spec(option["id"], option["default_effort"])
 
-    model = build_model(spec)
+    build_model(spec)
 
     # The spec's kwargs crossed the wire as JSON, as the backend's never do.
     kwargs = provider_model_kwargs(option["id"], option["default_effort"], max_tokens=64_000)
     provider = option["id"].split(":", 1)[0]
     if provider in _SDK_RETRY_DISABLE:
         kwargs = {**kwargs, "max_retries": _SDK_RETRY_DISABLE[provider]}
-    if provider == "anthropic":
-        # Its every request asks the run's gateway credential, which init_chat_model can't.
-        assert built == []
-        assert isinstance(model, GatewayChatAnthropic)
-        return
     expected_id, expected = model_init_kwargs(option["id"], kwargs, gateway=GATEWAY_BEARER)
     # Clients that carry the run's credential are built anew for each model.
     fresh = {"async_client", "client_args", "http_async_client"}
@@ -103,9 +106,18 @@ def test_an_openai_model_has_the_window_codex_serves_it_at(model_id: str) -> Non
 
 def test_an_anthropic_model_streams() -> None:
     model = build_model(_spec("anthropic:claude-opus-5-5", "high"))
-    assert isinstance(model, ChatAnthropic)
+    assert type(model) is ChatAnthropic
     assert model.streaming is True
     assert model.max_retries == 0
+
+
+def test_an_anthropic_model_builds_with_an_anthropic_proxy_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_PROXY", "http://proxy.example:8080")
+    model = build_model(_spec("anthropic:claude-opus-5-5", "high"))
+    assert type(model) is ChatAnthropic
+    assert model.anthropic_proxy is None
 
 
 def test_a_baseten_model_uses_the_gateway() -> None:
@@ -209,9 +221,16 @@ async def test_a_shared_model_calls_the_gateway_as_each_run_acts_for(
                 model.ainvoke([HumanMessage("summarize")]),
                 return_exceptions=True,
             )
-            assert all(isinstance(answer, anthropic.AuthenticationError) for answer in answers), (
-                answers
-            )
+            planned_answer, direct_answer = answers
+            assert isinstance(direct_answer, anthropic.AuthenticationError), answers
+            if subagent:
+                assert isinstance(planned_answer, anthropic.AuthenticationError), answers
+            else:
+                # The run's planned call answers the person with the credential failure.
+                assert isinstance(planned_answer, ModelResponse), answers
+                [reply] = planned_answer.result
+                assert is_model_failure_reply(reply), answers
+                assert reply.content == GatewayFailure(401, "").access_message
             assert sorted(route for _, route in seen[before:] if route is not None) == sorted(
                 [expected, "default"]
             )
@@ -225,3 +244,83 @@ async def test_a_shared_model_calls_the_gateway_as_each_run_acts_for(
         "Bearer lsv2-deployment-key"
     ] * 3
     assert asked == [GATEWAY_CREDENTIAL.name, GATEWAY_CREDENTIAL.name]
+
+
+@pytest.mark.parametrize("use_httpx2", [False, True])
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (401, "API key not valid. Please pass a valid API key."),
+        (401, "invalid_api_key: private-provider-key"),
+        (424, 'Required workspace secret "OPENAI_API_KEY" is missing.'),
+        (401, "OAuth login expired"),
+        (401, "unauthorized"),
+        (402, "blocked by gateway policies"),
+        (403, "forbidden"),
+        (424, "unrelated dependency failure"),
+        (503, "credential validation failed"),
+    ],
+)
+@pytest.mark.parametrize("person", [False, True])
+async def test_gateway_rejections_preserve_the_original_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    use_httpx2: bool,
+    status: int,
+    message: str,
+    person: bool,
+) -> None:
+    gateway = RunGateway()
+    credential = GatewayCredential(token="private-person-token") if person else GatewayCredential()
+    monkeypatch.setattr(gateway, "credential", AsyncMock(return_value=credential))
+    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "private-deployment-key")
+    bearer = GatewayBearer(gateway.token)
+    seen: list[str] = []
+
+    async def reject_httpx(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["Authorization"])
+        return httpx.Response(status, json={"error": {"message": message}})
+
+    async def reject_httpx2(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers["Authorization"])
+        return httpx2.Response(status, json={"error": {"message": message}})
+
+    if use_httpx2:
+        async with httpx2.AsyncClient(
+            auth=_Httpx2BearerAuth(bearer), transport=httpx2.MockTransport(reject_httpx2)
+        ) as connection2:
+            for _ in range(2):
+                response2 = await connection2.post(
+                    "https://gateway.example.com", json={"model": "example"}
+                )
+                assert response2.status_code == status
+                assert response2.json() == {"error": {"message": message}}
+    else:
+        async with httpx.AsyncClient(
+            auth=_HttpxBearerAuth(bearer), transport=httpx.MockTransport(reject_httpx)
+        ) as connection:
+            for _ in range(2):
+                response = await connection.post(
+                    "https://gateway.example.com", json={"model": "example"}
+                )
+                assert response.status_code == status
+                assert response.json() == {"error": {"message": message}}
+
+    original = "Bearer private-person-token" if person else "Bearer private-deployment-key"
+    assert seen == [original] * 2
+    for record in caplog.records:
+        assert "private-" not in str(record.__dict__)
+
+
+async def test_gateway_sign_in_required_does_not_use_the_deployment_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = RunGateway()
+    monkeypatch.setattr(
+        gateway,
+        "credential",
+        AsyncMock(return_value=GatewayCredential(unavailable="Sign in again")),
+    )
+    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "private-deployment-key")
+    with pytest.raises(GatewaySignInRequired, match="Sign in again"):
+        await gateway.token()

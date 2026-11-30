@@ -20,7 +20,7 @@ import signal
 import tarfile
 import tempfile
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
@@ -72,10 +72,43 @@ class RobinSandbox(LangSmithEnvironment):
     EXEC_TIMEOUT_GRACE_SECONDS = 10
 
     def __init__(self, *args: object, **kwargs: object) -> None:
+        # CI creates task sandboxes with the Robin service key, not the tracing key it gives
+        # Harbor; locally, Harbor's own LANGSMITH_API_KEY creates them.
+        if key := os.environ.get("ROBIN_EVAL_SANDBOX_API_KEY"):
+            kwargs.setdefault("api_key", key)
+        # Harbor constructs every trial's environment before Trial.run()'s error handling, so a
+        # RuntimeError here aborts the whole job instead of failing just the unsupported trial.
+        # Defer unsupported-capability checks into start() so compatible trials still run.
+        self._deferred_validation_error: str | None = None
         super().__init__(*args, **kwargs)
-        if self._compose_mode:
+        if self._compose_mode and self._deferred_validation_error is None:
             # Robin runs commands in the sandbox itself, not in a compose service inside it.
-            raise RuntimeError("Robin can't run a docker-compose task")
+            self._deferred_validation_error = "Robin can't run a docker-compose task"
+
+    def _defer_validation(self, validate: Callable[[], None]) -> None:
+        try:
+            validate()
+        except RuntimeError as error:
+            if self._deferred_validation_error is None:
+                self._deferred_validation_error = str(error)
+
+    @override
+    def _validate_gpu_support(self) -> None:
+        self._defer_validation(super()._validate_gpu_support)
+
+    @override
+    def _validate_tpu_support(self) -> None:
+        self._defer_validation(super()._validate_tpu_support)
+
+    @override
+    def _validate_windows_support(self) -> None:
+        self._defer_validation(super()._validate_windows_support)
+
+    @override
+    async def start(self, force_build: bool) -> None:
+        if self._deferred_validation_error is not None:
+            raise RuntimeError(self._deferred_validation_error)
+        await super().start(force_build=force_build)
 
     @property
     def sandbox_name(self) -> str:
@@ -86,6 +119,26 @@ class RobinSandbox(LangSmithEnvironment):
         """The variables Harbor sets on each of its own commands (the task's `[environment].env`
         and the job's), which Robin's commands, run by its backend, never get."""
         return sorted(self._startup_env())
+
+    # LangSmith rejects a sandbox whose memory is far from 4 GiB per vCPU; within 2-6 GiB it
+    # accepts it without a warning. Some tasks declare a shape outside that band
+    # (gsea-proteomics: 4 vCPUs, 4 GiB). Raise whichever resource is short so the task never
+    # gets less CPU or memory than it declared.
+    MIN_MEM_BYTES_PER_VCPU: ClassVar[int] = 2 * 1024**3
+    MAX_MEM_BYTES_PER_VCPU: ClassVar[int] = 6 * 1024**3
+
+    @override
+    def _create_sandbox_payload(self, snapshot_name: str | None) -> dict[str, object]:
+        payload = super()._create_sandbox_payload(snapshot_name)
+        vcpus, mem_bytes = payload.get("vcpus"), payload.get("mem_bytes")
+        if isinstance(vcpus, int) and isinstance(mem_bytes, int) and vcpus > 0 and mem_bytes > 0:
+            if mem_bytes < vcpus * self.MIN_MEM_BYTES_PER_VCPU:
+                payload["mem_bytes"] = vcpus * self.MIN_MEM_BYTES_PER_VCPU
+            elif mem_bytes > vcpus * self.MAX_MEM_BYTES_PER_VCPU:
+                payload["vcpus"] = (
+                    mem_bytes + self.MAX_MEM_BYTES_PER_VCPU - 1
+                ) // self.MAX_MEM_BYTES_PER_VCPU
+        return payload
 
     # Harbor 0.24's `_create_sandbox`, plus `labels`; Harbor has no option for them.
     @override
@@ -181,8 +234,9 @@ class RobinOptions(AgentOptions):
 
 
 class RobinAgent(BaseAgent):
-    """Runs `robin run --sandbox <task sandbox>` once, beside Harbor, with the task's instruction
-    as its prompt."""
+    """Runs `robin run --sandbox <task sandbox>` beside Harbor, with the task's instruction as its
+    prompt. A multi-step task's later steps continue that thread (`robin run --thread`), as a
+    person's follow-up would."""
 
     options_model = RobinOptions
 
@@ -218,12 +272,19 @@ class RobinAgent(BaseAgent):
     INTERRUPTED = re.compile(r"^robin: run interrupted;", re.MULTILINE)
     # Long enough for the CLI to cancel the remote run and its workers after SIGINT.
     STOP_GRACE_SEC = 30
+    # The thread can still read as busy for a moment after the CLI returns, which refuses a
+    # follow-up from a service key; it is sent again until the thread takes it, for a minute.
+    BUSY = re.compile(r"HTTP 409: thread is already running")
+    BUSY_WAIT_SEC = 5
+    BUSY_TRIES = 12
 
     # One download per Harbor process, shared by its trials.
     _binary: ClassVar[dict[str, Path]] = {}
     _download_lock: ClassVar[asyncio.Lock | None] = None
 
     options: RobinOptions
+    # The thread the first step started, which later steps continue.
+    thread_id: str | None = None
 
     @staticmethod
     @override
@@ -402,39 +463,49 @@ class RobinAgent(BaseAgent):
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
         assert isinstance(environment, RobinSandbox)
-        argv = [
-            str(await self.binary()),
-            "run",
-            "--sandbox",
-            environment.sandbox_name,
-            "--work-dir",
-            await self.workdir(environment),
-        ]
+        argv = [str(await self.binary()), "run"]
+        if self.thread_id is not None:
+            # The thread keeps its sandbox, so a follow-up names only the thread.
+            argv += ["--thread", self.thread_id]
+        else:
+            argv += [
+                "--sandbox",
+                environment.sandbox_name,
+                "--work-dir",
+                await self.workdir(environment),
+            ]
         if model := await self.robin_model():
             argv += ["--model", model, "--effort", str(self.options.effort)]
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         stdout_path = self.logs_dir / self.STDOUT
         stderr_path = self.logs_dir / self.STDERR
         self.logger.debug("Running %s", shlex.join(argv))
-        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                env=self.cli_env(),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=stdout,
-                stderr=stderr,
-            )
-            # The prompt goes on stdin, so it is never an argument a process listing shows.
-            try:
-                await process.communicate(instruction.encode())
-            except asyncio.CancelledError:
-                # Harbor's agent timeout cancels this coroutine; stop the remote run first, and
-                # keep the thread's link, which Harbor saves with the trial all the same.
-                await asyncio.shield(self.stop(process))
-                self.record(context, stdout_path, None)
-                raise
+        for attempt in range(1, self.BUSY_TRIES + 1):
+            with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+                process = await asyncio.create_subprocess_exec(
+                    *argv,
+                    env=self.cli_env(),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+                # The prompt goes on stdin, so it is never an argument a process listing shows.
+                try:
+                    await process.communicate(instruction.encode())
+                except asyncio.CancelledError:
+                    # Harbor's agent timeout cancels this coroutine; stop the remote run first,
+                    # and keep the thread's link, which Harbor saves with the trial all the same.
+                    await asyncio.shield(self.stop(process))
+                    self.record(context, stdout_path, None)
+                    raise
+            err = stderr_path.read_text(errors="replace")
+            busy = self.thread_id is not None and process.returncode != 0 and self.BUSY.search(err)
+            if not busy or attempt == self.BUSY_TRIES:
+                break
+            await asyncio.sleep(self.BUSY_WAIT_SEC)
         thread = self.record(context, stdout_path, process.returncode)
-        err = stderr_path.read_text(errors="replace")
+        if thread is not None and self.thread_id is None:
+            self.thread_id = thread.rstrip("/").rsplit("/", 1)[-1]
         # Robin finished, or stopped to ask a question: either way an attempt the verifier grades.
         # Anything else (the backend refused the thread, or the run failed) never was one.
         if thread is None or not (process.returncode == 0 or self.INTERRUPTED.search(err)):

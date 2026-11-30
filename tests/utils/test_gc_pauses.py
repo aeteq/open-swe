@@ -36,9 +36,12 @@ def test_a_long_collection_is_logged_and_a_short_one_is_not(
         finally:
             gc.callbacks.remove(_slow_collection)
 
-    (paused,) = [r for r in caplog.records if r.message == "Garbage collection paused the process"]
+    (paused,) = [
+        r
+        for r in caplog.records
+        if r.message == "Garbage collection paused the process" and r.gc_generation == 2
+    ]
     assert paused.gc_pause_ms >= 100
-    assert paused.gc_generation == 2
     assert not any(isinstance(c, GcPauses) for c in gc.callbacks)
 
 

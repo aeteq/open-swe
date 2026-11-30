@@ -15,6 +15,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef } from "react"
 
 import { agentsApi } from "./api"
+import { fetchSubagentTimes } from "./transcript/api"
 import { pendingThreadStarts } from "./pendingThreadStarts"
 import type {
   InfiniteData,
@@ -29,6 +30,7 @@ import type {
   ThreadsPageParams,
 } from "./api"
 import type {
+  AgentPullRequestStatusResponse,
   AgentSchedule,
   AgentStatus,
   AgentThread,
@@ -44,6 +46,7 @@ import type { PassageReply } from "@/features/agents/utils/passageReply"
 import { useSidebarPrefsHydrated } from "./sidebarPrefs"
 import type { ChatSort } from "./sidebarPrefs"
 import type { SessionUser, Skill, SkillInput } from "@/lib/api"
+import { pullRequestStateTopic } from "@/features/reviews/lib/cache"
 import { invalidationTopic } from "@/lib/invalidations/topics"
 import { api } from "@/lib/api"
 import { useSession } from "@/lib/session"
@@ -70,6 +73,8 @@ export const agentThreadKeys = {
     ["agent-threads", threadId, "background-work"] as const,
   backgroundOutput: (threadId: string, taskId: string) =>
     ["agent-threads", threadId, "background-work", taskId, "output"] as const,
+  subagentTimes: (threadId: string, toolCallId: string, running: boolean) =>
+    ["agent-threads", threadId, "subagent-times", toolCallId, running] as const,
   branchDiff: (threadId: string) =>
     ["agent-threads", threadId, "branch-diff"] as const,
   workingTreeDiff: (threadId: string) =>
@@ -1128,15 +1133,40 @@ export function useAgentThread(threadId: string, active = true) {
   return query
 }
 
+/**
+ * The query a thread's pull request health lives in. The sidebar observes the same
+ * query from cache, and a query keeps the options its latest observer set, so every
+ * observer spreads these to keep its invalidation topics.
+ */
+export function agentThreadPullRequestStatusQuery(threadId: string) {
+  return {
+    queryKey: agentThreadKeys.pullRequestStatus(threadId),
+    queryFn: () => agentsApi.getThreadPullRequestStatus(threadId),
+    meta: {
+      invalidatedBy: (data: unknown) =>
+        (
+          (data as AgentPullRequestStatusResponse | undefined)?.pullRequests ??
+          []
+        ).flatMap(({ repoFullName, number }) =>
+          repoFullName && number !== null
+            ? [pullRequestStateTopic({ repo: repoFullName, number })]
+            : []
+        ),
+    },
+  } as const
+}
+
 export function useAgentThreadPullRequestStatus(
   threadId: string,
   enabled: boolean
 ) {
   return useQuery({
-    queryKey: agentThreadKeys.pullRequestStatus(threadId),
-    queryFn: () => agentsApi.getThreadPullRequestStatus(threadId),
+    ...agentThreadPullRequestStatusQuery(threadId),
     enabled: enabled && Boolean(threadId),
     staleTime: 15_000,
+    // GitHub reports no CI changes to Robin, so the poll is how CI and what GitHub
+    // works out on its own (mergeability) show; everything GitHub does report
+    // arrives on each pull request's state topic at once.
     refetchInterval: 30_000,
     refetchOnWindowFocus: "always",
     retry: false,
@@ -1243,6 +1273,23 @@ export function useAgentThreadBackgroundOutput(
     queryFn: () => agentsApi.getThreadBackgroundOutput(threadId, taskId),
     enabled,
     refetchInterval: 5_000,
+    retry: false,
+  })
+}
+
+/**
+ * A subagent's recorded times. Read again once it stops running, so the
+ * replies it recorded while open get their times too.
+ */
+export function useSubagentTimes(
+  threadId: string,
+  toolCallId: string,
+  running: boolean
+) {
+  return useQuery({
+    queryKey: agentThreadKeys.subagentTimes(threadId, toolCallId, running),
+    queryFn: () => fetchSubagentTimes(threadId, toolCallId),
+    staleTime: Infinity,
     retry: false,
   })
 }
@@ -1558,6 +1605,8 @@ export interface SendAgentMessageVariables {
   client_message_id?: string
   /** Queue behind the live run instead of steering it. */
   enqueue?: boolean
+  /** The queued message this send steers with; its mentions were notified when it queued. */
+  promoted_message_id?: string
 }
 
 export function useCancelAgentThread(threadId: string) {

@@ -121,10 +121,16 @@ class NativePull(Snapshot):
     number: int = Field(gt=0)
     head_sha: GitSHA = Field(validation_alias="headRefOid")
     state: str
+    mergeable: str = "UNKNOWN"
     review_decision: str | None = Field(validation_alias="reviewDecision")
     draft: bool = Field(validation_alias="isDraft")
     branch: str = Field(validation_alias="baseRefName")
     repository: str | None = Field(validation_alias=AliasPath("headRepository", "nameWithOwner"))
+    stack_base: str | None = Field(default=None, validation_alias=AliasPath("stack", "baseRefName"))
+
+    @property
+    def target_branch(self) -> str:
+        return self.stack_base or self.branch
 
 
 class NativeEntry(Snapshot):
@@ -141,6 +147,11 @@ class NativeEntry(Snapshot):
     parent_count: int = Field(
         default=0, validation_alias=AliasPath("headCommit", "parents", "totalCount")
     )
+
+    @property
+    def skipped(self) -> bool:
+        """GitHub keeps an unmergeable entry queued but builds later entries without it."""
+        return self.state == "UNMERGEABLE" and self.head_sha is None
 
 
 class NativeEntries(Snapshot):
@@ -183,18 +194,24 @@ class NativeQueueSnapshot(Snapshot):
     observed_at: datetime | None = None
 
     @property
+    def buildable(self) -> tuple[NativeEntry, ...]:
+        """Queue entries in position order, without the ones GitHub skips while building."""
+        entries = self.queue.entries.nodes if self.queue else ()
+        return tuple(
+            sorted((entry for entry in entries if not entry.skipped), key=lambda e: e.position)
+        )
+
+    @property
     def candidates(self) -> dict[str, NativeCandidate]:
         candidates: dict[str, NativeCandidate] = {}
         previous = self.main_sha
         members: list[NativePull] = []
-        for entry in (
-            sorted(self.queue.entries.nodes, key=lambda e: e.position) if self.queue else ()
-        ):
+        for entry in self.buildable:
             pull = entry.pull
             # GitHub can briefly return the old candidate after a head change or dequeue.
             if (
                 pull.state != "OPEN"
-                or pull.branch != self.branch
+                or pull.target_branch != self.branch
                 or (pull.repository or "").lower() != self.repository.lower()
                 or entry.head_sha is None
                 or entry.head_sha in candidates

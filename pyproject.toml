@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 dependencies = [
-    "deepagents==0.7.41",
+    "deepagents==0.7.42",
     # The types of the event endpoint requests the MDA deployment's channels send (mda/),
     # from the vendored SDK the deployment runs (vendor/README.md).
     "managed-deepagents>=0.10.1",
@@ -23,14 +23,14 @@ dependencies = [
     "langgraph>=1.2.24",
     "markdownify>=1.2.3",
     "markdown-it-py==4.3.0",
-    "langchain-anthropic>=1.7.12",
-    "langsmith[sandbox-auth]>=0.16.0",
+    "langchain-anthropic>=1.7.13",
+    "langsmith[sandbox-auth]>=0.16.2",
     "langchain-openai>=1.8.5,<2.0.0",
     "openai>=3.10.0",
-    "langchain-fireworks>=1.7.3",
+    "langchain-fireworks>=1.8.0",
     # langchain-fireworks 1.4.2 pins a pre-release fireworks-ai; opt in explicitly so uv resolves it.
     "fireworks-ai>=1.2.9",
-    "langchain-google-genai>=4.5.2",
+    "langchain-google-genai>=4.5.3",
     "websockets>=16.1.1",
     "slack-sdk>=3.44.1",
     "aiohttp>=3.14.3",
@@ -51,7 +51,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "langgraph-cli[inmem]>=0.4.43",
+    "langgraph-cli[inmem]>=0.4.44",
     "ty==0.0.95",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
@@ -67,7 +67,7 @@ managed-deepagents = { path = "vendor/managed-deepagents-sdk/packages/pypi", edi
 [tool.uv]
 constraint-dependencies = [
     "langgraph-api==0.19.0.dev3",
-    "langgraph-runtime-inmem==0.39.0rc8",
+    "langgraph-runtime-inmem==0.39.0",
 ]
 
 [build-system]
@@ -83,7 +83,7 @@ packages = ["openswe"]
 [tool.ruff]
 line-length = 100
 # Scripts copied into sandboxes run on whatever python3 the image ships.
-per-file-target-version = { "openswe/sandbox_scripts/*.py" = "py38", "mda/rt/sandbox_scripts/*.py" = "py38" }
+per-file-target-version = { "openswe/sandbox_scripts/*.py" = "py38", "mda/rt/sandbox_scripts/*.py" = "py38", "evals/trajectories/tasks/check-back/environment/bin/export-data" = "py312", "evals/trajectories/tasks/ci-check-back/environment/bin/ci" = "py312" }
 # Vendored upstream code keeps its own style.
 extend-exclude = ["vendor"]
 

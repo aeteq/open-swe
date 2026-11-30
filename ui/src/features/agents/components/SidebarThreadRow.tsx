@@ -2,7 +2,6 @@ import { useScrollIntoView } from "@/lib/useScrollIntoView"
 import {
   ThreadDragCountContext,
   useThreadDragPreviewContent,
-  useThreadDragging,
 } from "@/features/agents/components/ThreadDragDrop.utils"
 import {
   CaretDownIcon,
@@ -20,11 +19,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@langchain/macaw-components/DropdownMenu"
-import {
-  HoverCard,
-  HoverCardContent,
-  HoverCardTrigger,
-} from "@langchain/macaw-components/HoverCard"
 import type { IconComponent } from "@langchain/macaw-components/Icon"
 import { IconButton } from "@langchain/macaw-components/IconButton"
 import { Spinner } from "@langchain/macaw-components/Spinner"
@@ -40,16 +34,7 @@ import { LockIcon } from "@phosphor-icons/react/dist/ssr/Lock"
 import { RobotIcon } from "@phosphor-icons/react/dist/ssr/Robot"
 import { WarningCircleIcon } from "@phosphor-icons/react/dist/ssr/WarningCircle"
 import { Link, useSearch } from "@tanstack/react-router"
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react"
+import { useContext, useEffect, useRef, useState } from "react"
 
 import type { PullRequestSnapshot } from "@/features/agents/lib/api"
 import type {
@@ -61,6 +46,7 @@ import { DeleteThreadDialog } from "@/features/agents/components/DeleteThreadDia
 import { parsePullRequestReference } from "@/features/reviews/search"
 import { ThreadMenuItems } from "@/features/agents/components/ThreadMenuItems"
 import { useSidebarThreadSelection } from "@/features/agents/components/SidebarThreadSelection"
+import { SidebarRowHoverCard } from "@/features/agents/components/SidebarRowHoverCard"
 import { DropdownMenuItem } from "@/components/MenuItem"
 import {
   threadRunningJoinUrl,
@@ -81,9 +67,6 @@ import { useQueryClient } from "@tanstack/react-query"
 import { cn } from "@/lib/utils"
 
 const ICON_SIZE = 14
-
-const HOVER_TRIANGLE_EDGE_OFFSET = 1
-const HOVER_TRIANGLE_BASE_PADDING = 15
 
 type PrState = NonNullable<AgentThread["pr"]>["state"]
 
@@ -229,7 +212,7 @@ function sidebarRowProps({
       "text-primary",
       active
         ? "bg-selected group-hover/row:bg-selected-hover group-has-data-[hover-preview=open]/row:bg-selected-hover"
-        : "group-hover/row:bg-surface-level-2-hover group-has-data-[hover-preview=open]/row:bg-surface-level-2-hover"
+        : "group-hover/row:bg-sidebar-row-hover group-has-data-[hover-preview=open]/row:bg-sidebar-row-hover"
     ),
     style: { paddingLeft: (indent ? 32 : 8) + depth * TREE_STEP },
   }
@@ -666,9 +649,7 @@ export function SidebarThreadRow({
       className={cn(
         rowProps.className,
         "group-data-[selected=true]/drag-preview:bg-selected-hover",
-        selected || rowIsActive
-          ? "bg-selected-hover"
-          : "bg-surface-level-2-hover"
+        selected || rowIsActive ? "bg-selected-hover" : "bg-sidebar-row-hover"
       )}
     >
       {rowContent}
@@ -800,7 +781,7 @@ export function SidebarThreadRow({
                       color="secondary"
                       variant="plain"
                       className={cn(
-                        "absolute top-1/2 right-1 -translate-y-1/2 text-secondary opacity-0 transition-opacity group-hover/row:opacity-100 group-has-data-[hover-preview=open]/row:z-(--thread-actions-z-index) group-has-data-[hover-preview=open]/row:opacity-100 hover:bg-surface-level-4 hover:text-primary focus-visible:bg-surface-level-4 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none dark:hover:bg-surface-level-4 [@media(hover:none)]:opacity-100",
+                        "absolute top-1/2 right-1 -translate-y-1/2 text-secondary opacity-0 transition-opacity group-hover/row:opacity-100 group-has-data-[hover-preview=open]/row:z-(--thread-actions-z-index) group-has-data-[hover-preview=open]/row:opacity-100 hover:bg-sidebar-row-control-hover hover:text-primary focus-visible:bg-sidebar-row-control-hover focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none dark:hover:bg-sidebar-row-control-hover [@media(hover:none)]:opacity-100",
                         moreMenuOpen && "opacity-100"
                       )}
                     />
@@ -951,46 +932,6 @@ function SidebarSubagentRow({
   )
 }
 
-const RowHoverCardContext = createContext<{
-  activeCardId: string | null
-  dragging: boolean
-  onOpenChange: (id: string, open: boolean) => void
-}>({
-  activeCardId: null,
-  dragging: false,
-  onOpenChange: (_id: string, _open: boolean) => {},
-})
-
-export function SidebarThreadHoverProvider(props: {
-  children: React.ReactNode
-}) {
-  const [value, onChange] = useState<string | null>(null)
-  const dragging = useThreadDragging(() => onChange(null))
-  const onOpenChange = useCallback(
-    (id: string, open: boolean) => {
-      onChange((current) =>
-        open && !dragging ? id : current === id ? null : current
-      )
-    },
-    [dragging]
-  )
-  const hoverContext = useMemo(
-    () => ({
-      activeCardId: dragging ? null : value,
-      dragging,
-      onOpenChange,
-    }),
-    [value, dragging, onOpenChange]
-  )
-
-  return (
-    <RowHoverCardContext value={hoverContext}>
-      {props.children}
-    </RowHoverCardContext>
-  )
-}
-
-/** Rich preview beside a row; only one sidebar preview is open at a time. */
 function RowHoverCard({
   trigger,
   card,
@@ -1000,103 +941,21 @@ function RowHoverCard({
   card: React.ReactNode
   children?: React.ReactNode
 }) {
-  const id = useId()
-  const { activeCardId, dragging, onOpenChange } =
-    useContext(RowHoverCardContext)
-  const cardRef = useRef<HTMLDivElement>(null)
-  const safeAreaRef = useRef<SVGSVGElement>(null)
-  const triangleRef = useRef<SVGPolygonElement>(null)
-
-  useEffect(() => () => onOpenChange(id, false), [id, onOpenChange])
-
-  useEffect(() => {
-    if (activeCardId !== id) return
-    const abort = new AbortController()
-    const dismiss = () => onOpenChange(id, false)
-    document.addEventListener("scroll", dismiss, {
-      capture: true,
-      signal: abort.signal,
-    })
-    window.addEventListener("resize", dismiss, { signal: abort.signal })
-    window.addEventListener("blur", dismiss, { signal: abort.signal })
-    return () => abort.abort()
-  }, [activeCardId, id, onOpenChange])
-
-  const onPointerLeave = (event: React.PointerEvent) => {
-    if (activeCardId !== id || event.pointerType === "touch") return
-
-    const cardNode = cardRef.current?.getBoundingClientRect()
-    const svgNode = safeAreaRef.current?.getBoundingClientRect()
-    if (!cardNode || !svgNode) return
-
-    const row = event.currentTarget.getBoundingClientRect()
-
-    let points: string
-    if (cardNode.left >= row.right || cardNode.right <= row.left) {
-      const offset =
-        cardNode.left >= row.right
-          ? HOVER_TRIANGLE_EDGE_OFFSET
-          : -HOVER_TRIANGLE_EDGE_OFFSET
-      const edge = (offset > 0 ? cardNode.left : cardNode.right) + offset
-      points = `${event.clientX - offset - svgNode.left},${event.clientY - svgNode.top} ${edge - svgNode.left},${cardNode.top - HOVER_TRIANGLE_BASE_PADDING - svgNode.top} ${edge - svgNode.left},${cardNode.bottom + HOVER_TRIANGLE_BASE_PADDING - svgNode.top}`
-    } else {
-      const offset =
-        cardNode.top >= row.bottom
-          ? HOVER_TRIANGLE_EDGE_OFFSET
-          : -HOVER_TRIANGLE_EDGE_OFFSET
-      const edge = (offset > 0 ? cardNode.top : cardNode.bottom) + offset
-      points = `${event.clientX - svgNode.left},${event.clientY - offset - svgNode.top} ${cardNode.left - HOVER_TRIANGLE_BASE_PADDING - svgNode.left},${edge - svgNode.top} ${cardNode.right + HOVER_TRIANGLE_BASE_PADDING - svgNode.left},${edge - svgNode.top}`
-    }
-    triangleRef.current?.setAttribute("points", points)
-  }
-
   return (
-    <HoverCard
-      open={!dragging && activeCardId === id}
-      openDelay={activeCardId === null ? 500 : 0}
-      closeDelay={100}
-      onOpenChange={(open) => onOpenChange(id, open)}
-    >
-      <HoverCardTrigger
-        asChild
-        data-hover-preview={activeCardId === id ? "open" : "closed"}
-        onPointerEnter={(event) => {
-          if (dragging || event.pointerType === "touch") return
-          const title = event.currentTarget.querySelector<HTMLElement>(
-            "[data-sidebar-row-title]"
-          )
-          if (title && title.scrollWidth > title.clientWidth) {
-            onOpenChange(id, true)
-          }
-        }}
-        onPointerLeave={onPointerLeave}
-      >
+    <SidebarRowHoverCard
+      trigger={
         <div>
           {trigger}
           {children}
         </div>
-      </HoverCardTrigger>
-      <HoverCardContent
-        ref={cardRef}
-        side="right"
-        align="start"
-        sideOffset={8}
-        className="w-auto max-w-80 rounded-lg p-space-3"
-      >
-        {card}
-        <svg
-          ref={safeAreaRef}
-          aria-hidden="true"
-          data-hover-safe-area
-          className="text-brand pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-        >
-          <polygon
-            ref={triangleRef}
-            className="pointer-events-auto fill-transparent"
-          />
-        </svg>
-      </HoverCardContent>
-    </HoverCard>
+      }
+      card={card}
+      className="w-auto max-w-80 rounded-lg p-space-3"
+      openOnEnter={(row) => {
+        const title = row.querySelector<HTMLElement>("[data-sidebar-row-title]")
+        return title !== null && title.scrollWidth > title.clientWidth
+      }}
+    />
   )
 }
 
@@ -1111,7 +970,9 @@ function ThreadHoverCard({
   const prContent = item.pr && (
     <>
       <PullRequestIcon state={item.pr.state} live={live} />
-      <span className="min-w-0 truncate text-xxs">{item.pr.title}</span>
+      <span className="min-w-0 truncate text-xxs" title={item.pr.title}>
+        {item.pr.title}
+      </span>
     </>
   )
   const prClassName =
@@ -1138,7 +999,9 @@ function ThreadHoverCard({
       {item.repoLabel && (
         <div className="flex min-w-0 items-center gap-space-2 text-secondary">
           <FolderIcon size={ICON_SIZE} weight="regular" className="shrink-0" />
-          <span className="min-w-0 truncate text-xxs">{item.repoLabel}</span>
+          <span className="min-w-0 truncate text-xxs" title={item.repoLabel}>
+            {item.repoLabel}
+          </span>
         </div>
       )}
       {item.pr &&

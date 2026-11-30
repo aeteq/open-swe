@@ -131,24 +131,15 @@ function ReviewsPage() {
       <OpenPullRequestInput className="min-w-24 shrink" />
     </div>
   ) : (
-    <div
-      className={cn(
-        "flex flex-wrap items-center gap-space-3",
-        selection && "border-b border-muted px-space-3 py-space-2"
-      )}
-    >
+    <div className="flex flex-wrap items-center gap-space-3">
       {back}
       {heading}
       <ReviewTabs />
       <OpenPullRequestInput />
-      {!selection && (
-        <>
-          <ReviewBookmarklet />
-          <span className="hidden text-xs text-secondary lg:inline">
-            Drag to your bookmarks bar
-          </span>
-        </>
-      )}
+      <ReviewBookmarklet />
+      <span className="hidden text-xs text-secondary lg:inline">
+        Drag to your bookmarks bar
+      </span>
     </div>
   )
 
@@ -167,17 +158,15 @@ function ReviewsPage() {
             !selection && "max-w-6xl"
           )}
         >
-          {!isDesktop && header}
+          {!isDesktop && !selection && header}
 
-          {session.data &&
-            (tab === "all" ? (
-              <PullRequestWorkspace
-                pr={selection}
-                onClose={() =>
-                  changeFilters({ pr: undefined, queue: undefined })
-                }
-              >
-                {(onSelect) => (
+          {session.data && (
+            <PullRequestWorkspace
+              pr={selection}
+              onClose={() => changeFilters({ pr: undefined, queue: undefined })}
+            >
+              {(onSelect) =>
+                tab === "all" ? (
                   <ReviewedPullRequests
                     page={filters.page ?? 0}
                     selected={filters.pr}
@@ -189,23 +178,25 @@ function ReviewsPage() {
                       changeFilters({ page: page || undefined })
                     }
                   />
-                )}
-              </PullRequestWorkspace>
-            ) : (
-              <OpenPullRequests
-                key={`${tab}-${Boolean(filters.github)}`}
-                login={session.data.login}
-                scope={
-                  tab === "mine"
-                    ? "mine"
-                    : filters.github
-                      ? "review-requested"
-                      : "review-assigned"
-                }
-                filters={filters}
-                onFiltersChange={changeFilters}
-              />
-            ))}
+                ) : (
+                  <OpenPullRequests
+                    key={`${tab}-${Boolean(filters.github)}`}
+                    login={session.data!.login}
+                    scope={
+                      tab === "mine"
+                        ? "mine"
+                        : filters.github
+                          ? "review-requested"
+                          : "review-assigned"
+                    }
+                    filters={filters}
+                    onFiltersChange={changeFilters}
+                    onSelect={onSelect}
+                  />
+                )
+              }
+            </PullRequestWorkspace>
+          )}
         </div>
       </div>
     </main>

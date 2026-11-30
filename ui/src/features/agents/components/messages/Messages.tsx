@@ -1,7 +1,20 @@
 import { ChatMessage } from "@langchain/macaw-components/ChatMessage"
 import { Button } from "@langchain/macaw-components/Button"
-import { CaretDownIcon, XIcon } from "@langchain/macaw-components/icons"
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  ArrowUpIcon,
+  CaretDownIcon,
+  XIcon,
+} from "@langchain/macaw-components/icons"
+import { Kbd } from "@langchain/macaw-components/Kbd"
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { ConversationFind } from "./ConversationFind"
 import { ReviewChatActions } from "@/features/reviews/components/ReviewChatActions"
 import { ClockIcon } from "@phosphor-icons/react/dist/ssr/Clock"
@@ -13,14 +26,17 @@ import { AgentTurn } from "./timeline/AgentTurn"
 import { TurnFoldRow } from "./timeline/foldRows"
 import { groupQuietRuns } from "./quietRuns"
 import type { QuietStretch } from "./quietRuns"
-import { liveActivityLabel } from "./timeline/workEntry"
+import { LiveActivity } from "./timeline/workEntry"
+import { usePacedActivityLabel } from "./timeline/LiveActivityStatus"
 import { ThinkingSpinner } from "./ThinkingSpinner"
 import { SentReply, UserMessage } from "./UserMessage"
+import { EmbeddedThreadContext } from "@/features/agents/lib/embeddedThread"
 import type { Message } from "@/features/agents/lib/types"
 import { useTranscriptScroll } from "./useTranscriptScroll"
 import { turnCosts } from "@/features/agents/lib/contextUsage"
 import type { MessagesProps } from "./types"
-import { formatElapsed } from "@/lib/utils"
+import { cn, formatElapsed } from "@/lib/utils"
+import { useSubmitShortcutLabel } from "@/components/SubmitShortcut"
 import { SelectionReply } from "@/features/agents/components/SelectionReply"
 import { InlinePlanArtifact } from "@/features/agents/components/InlinePlanArtifact"
 import { WorkflowApprovalCard } from "@/features/agents/components/WorkflowApprovalCard"
@@ -31,10 +47,15 @@ import { WorkEntryRow } from "./timeline/WorkEntryRow"
 function QueuedMessages({
   queuedMessages,
   onRemove,
+  onSteer,
+  steerShortcutId,
 }: {
   queuedMessages: NonNullable<MessagesProps["queuedMessages"]>
   onRemove?: (id: string) => void
+  onSteer?: (id: string) => void
+  steerShortcutId?: string
 }) {
+  const steerShortcut = useSubmitShortcutLabel()
   if (queuedMessages.length === 0) return null
 
   return (
@@ -49,8 +70,9 @@ function QueuedMessages({
         const status = message.waitsForAgent
           ? "Waiting for the agent"
           : "Queued"
-        const actionable =
-          onRemove && message.mine !== false && !message.waitsForAgent
+        const own = message.mine !== false && !message.waitsForAgent
+        const removable = onRemove && own
+        const steerable = onSteer && own
         return (
           <ChatMessage
             key={message.id}
@@ -90,19 +112,48 @@ function QueuedMessages({
                 <span className="ml-space-1 size-1.5 animate-status-pulse rounded-full bg-current" />
               </span>
               {message.sender && <span>from {message.sender}</span>}
-              {actionable && (
+              {(removable || steerable) && (
                 <div className="ml-auto flex items-center gap-0.5">
-                  <IconButton
-                    icon={XIcon}
-                    label="Cancel and return to the composer"
-                    size="sm"
-                    color="secondary"
-                    variant="plain"
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => onRemove(message.id)}
-                    disabled={message.pending}
-                    data-testid="queued-message-cancel"
-                  />
+                  {steerable && (
+                    <IconButton
+                      icon={ArrowUpIcon}
+                      label="Steer now"
+                      tooltipProps={
+                        message.id === steerShortcutId
+                          ? {
+                              title: (
+                                <span className="inline-flex items-center gap-space-1">
+                                  Steer now <Kbd>{steerShortcut}</Kbd>
+                                </span>
+                              ),
+                            }
+                          : undefined
+                      }
+                      size="sm"
+                      color="secondary"
+                      variant="plain"
+                      className="disabled:bg-transparent"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => onSteer(message.id)}
+                      disabled={message.pending}
+                      loading={message.steering}
+                      data-testid="queued-message-steer"
+                    />
+                  )}
+                  {removable && (
+                    <IconButton
+                      icon={XIcon}
+                      label="Cancel and return to the composer"
+                      size="sm"
+                      color="secondary"
+                      variant="plain"
+                      className="disabled:bg-transparent"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => onRemove(message.id)}
+                      disabled={message.pending || message.steering}
+                      data-testid="queued-message-cancel"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -144,11 +195,14 @@ export const Messages = memo(function MessagesComponent({
   pollWorkflowApprovalsWhileActive = false,
   queuedMessages = [],
   onRemoveQueuedMessage,
+  onSteerQueuedMessage,
+  steerShortcutQueuedId,
   onReply,
   isStreaming,
   streamIsLoading,
   isThinking,
   isWaitingForDelegatedWork = false,
+  idleActivity,
   settingUpSandbox,
   isOffloading = false,
   reconnectLabel = null,
@@ -165,6 +219,7 @@ export const Messages = memo(function MessagesComponent({
   onAutoApprove,
   onOpenFile,
 }: MessagesProps) {
+  const embedded = useContext(EmbeddedThreadContext)
   const {
     scrollRef,
     contentRef,
@@ -239,20 +294,39 @@ export const Messages = memo(function MessagesComponent({
   const lastAgentIndex = visibleMessages.findLastIndex(
     (message) => message.author === "agent"
   )
-  const activityLabel = useMemo(() => {
-    if (!isStreaming) return undefined
-    const lastMessage = visibleMessages.at(-1)
-    if (!lastMessage || lastMessage.author !== "agent") return undefined
-    return liveActivityLabel(lastMessage.chunks, repoPath)
-  }, [isStreaming, repoPath, visibleMessages])
-  // Work on a message the user just sent counts from when it was sent, so the
-  // count carries on when a new thread's page hands over to the thread's own.
   const lastMessage = visibleMessages.at(-1)
+  const rawActivity = reconnectLabel
+    ? LiveActivity.status(reconnectLabel, true)
+    : isOffloading
+      ? LiveActivity.status("Offloading conversation...", true)
+      : isWaitingForDelegatedWork
+        ? LiveActivity.status("Waiting for delegated work…", true)
+        : settingUpSandbox
+          ? LiveActivity.status("Agent is setting up the environment…", true)
+          : isStreaming && lastMessage?.author === "agent"
+            ? LiveActivity.fromChunks(lastMessage.chunks, repoPath)
+            : LiveActivity.status("Thinking…")
   const workingSince =
     lastMessage?.author === "user" &&
     (lastMessage.optimistic || !lastMessage.timestampIsFallback)
       ? Date.parse(lastMessage.timestamp)
       : undefined
+
+  const activityActive =
+    !!reconnectLabel ||
+    isOffloading ||
+    isWaitingForDelegatedWork ||
+    (!!(isThinking || streamIsLoading || isStreaming) &&
+      !(
+        isStreaming &&
+        lastAgentIndex >= 0 &&
+        lastAgentIndex === visibleMessages.length - 1
+      ))
+  const activityLabel = usePacedActivityLabel(
+    rawActivity.label,
+    rawActivity.urgent,
+    Boolean(isStreaming || activityActive)
+  )
 
   const renderMessage = (message: Message, index: number) => {
     if (!renderableMessageIds.has(message.id)) return null
@@ -331,7 +405,10 @@ export const Messages = memo(function MessagesComponent({
           ref={scrollRef}
           // Gutter on both edges: the centered column keeps its position when the
           // scrollbar appears, so it stays aligned with the composer below it.
-          className="h-full min-h-0 min-w-0 [scrollbar-gutter:stable_both-edges] overflow-x-hidden overflow-y-auto py-space-5 text-sm leading-[1.6] antialiased"
+          className={cn(
+            "h-full min-h-0 min-w-0 [scrollbar-gutter:stable_both-edges] overflow-x-hidden overflow-y-auto py-space-5 text-sm leading-[1.6] antialiased",
+            embedded?.transcriptScrollClassName
+          )}
         >
           <div
             ref={contentRef}
@@ -419,33 +496,21 @@ export const Messages = memo(function MessagesComponent({
             )}
             {/* Above the queue: the live run's activity, then what waits for it. */}
             <ThinkingSpinner
-              isActive={
-                !!reconnectLabel ||
-                isOffloading ||
-                isWaitingForDelegatedWork ||
-                (!!(isThinking || streamIsLoading || isStreaming) &&
-                  !(
-                    isStreaming &&
-                    lastAgentIndex >= 0 &&
-                    lastAgentIndex === visibleMessages.length - 1
-                  ))
-              }
-              settingUpSandbox={
-                settingUpSandbox && !isOffloading && !reconnectLabel
-              }
-              label={
-                reconnectLabel ??
-                (isOffloading
-                  ? "Offloading conversation..."
-                  : isWaitingForDelegatedWork
-                    ? "Waiting for delegated work…"
-                    : activityLabel)
-              }
+              isActive={activityActive}
+              label={activityLabel}
               since={workingSince}
             />
+            {!(
+              activityActive ||
+              isThinking ||
+              streamIsLoading ||
+              isStreaming
+            ) && idleActivity}
             <QueuedMessages
               queuedMessages={queuedMessages}
               onRemove={onRemoveQueuedMessage}
+              onSteer={onSteerQueuedMessage}
+              steerShortcutId={steerShortcutQueuedId}
             />
             {footer}
           </div>

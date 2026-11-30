@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Annotated, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import agent
@@ -32,7 +32,7 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables.config import var_child_runnable_config
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, InjectedToolCallId, tool
 from langchain_core.tracers.langchain import LangChainTracer
 from langchain_quickjs._repl import _Slot, _SlotConfig
 from langchain_quickjs.middleware import REPLState
@@ -41,6 +41,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
 from langgraph_sdk.auth.types import AuthContext, BaseUser, ThreadsCreate, ThreadsRead
 from langgraph_sdk.runtime import _ExecutionRuntime, _ReadRuntime
 from langsmith import Client, tracing_context
@@ -67,7 +68,7 @@ from managed_deepagents.runtime import ManagedRunConfig, compile_managed_agent_a
 from managed_deepagents.sandbox import SandboxDefinition, SandboxMissingError
 from pydantic import BaseModel, JsonValue
 from rt import run_tools, search_tools
-from rt.backend import Run, current_run
+from rt.backend import OpenSweBackend, Run, current_run
 from rt.managed_sandbox import (
     EXECUTE_TIMEOUT_SECONDS,
     definition,
@@ -91,7 +92,7 @@ from runtime_api.endpoint import Endpoint
 from runtime_api.loop import SANDBOX_UNREACHABLE
 from runtime_api.operations import RunRequest
 from runtime_api.reports import Reports
-from runtime_api.tool_search import KeptTools, ResolvedTool, ToolSpecs
+from runtime_api.tool_search import KeptTools, ResolvedTool, ToolIndex, ToolSpecs
 
 _WORKERS = {"general-purpose": "open-swe--general-purpose"}
 # The proxy config the backend works out for a sandbox, which MDA writes there.
@@ -2026,6 +2027,37 @@ async def test_a_tool_result_the_interpreter_cannot_take_fails_the_eval_not_the_
         await slot.aclose()
 
 
+async def test_a_tool_error_rejects_only_its_own_call() -> None:
+    @tool
+    def lookup(
+        name: str, tool_call_id: Annotated[str, InjectedToolCallId]
+    ) -> ToolMessage | Command:
+        """Answer like a Robin tool, failing for some names."""
+        if name == "slow":
+            return ToolMessage("Error: timed out", tool_call_id=tool_call_id, status="error")
+        if name == "stateful":
+            failed = ToolMessage("Error: refused", tool_call_id=tool_call_id, status="error")
+            return Command(update={"messages": [failed]})
+        return ToolMessage(json.dumps({"name": name}), tool_call_id=tool_call_id)
+
+    slot = _Slot("lookup", _SlotConfig())
+    try:
+        outcome = await slot.eval_async(
+            "JSON.stringify(await Promise.allSettled("
+            "['a', 'slow', 'stateful', 'b'].map((name) => tools.lookup({ name }))))",
+            tools=[lookup],
+        )
+        assert outcome.result is not None, outcome.error_message
+        assert json.loads(outcome.result) == [
+            {"status": "fulfilled", "value": '{"name": "a"}'},
+            {"status": "rejected", "reason": "Error: timed out"},
+            {"status": "rejected", "reason": "Error: refused"},
+            {"status": "fulfilled", "value": '{"name": "b"}'},
+        ]
+    finally:
+        await slot.aclose()
+
+
 @pytest.mark.parametrize("explicit_tracer", [False, True])
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("worker", [False, True])
@@ -2079,3 +2111,27 @@ async def test_a_distributed_parent_keeps_graph_nodes_under_the_graph_run(
         ancestor = run
         while ancestor["id"] != root["id"]:
             ancestor = runs[ancestor["parent_run_id"]]
+
+
+async def test_search_tools_says_when_nothing_matches_and_lists_the_rest_briefly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def spec(name: str) -> ToolSpec:
+        return ToolSpec(
+            name=name,
+            description=f"Search {name}.\n" + "More detail. " * 100,
+            parameters={"type": "object", "properties": {"query": {"type": "string"}}},
+        )
+
+    index = ToolIndex([spec(f"datadog_search_{n}") for n in range(5)])
+
+    async def read(_: object) -> ToolIndex:
+        return index
+
+    monkeypatch.setattr(search_tools, "run_tool_index", read)
+    tool = search_tools.search_tools_tool(cast(OpenSweBackend, None))
+    missing = await tool.ainvoke({"query": "+linear search issues"})
+    assert isinstance(missing, str) and "+linear search issues" in missing
+    found = await tool.ainvoke({"query": "+datadog search"})
+    assert [("parameters" in match) for match in found] == [True] * 3 + [False] * 2
+    assert all("\n" not in match["description"] for match in found[3:])

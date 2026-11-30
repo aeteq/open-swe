@@ -122,6 +122,22 @@ describe("ChatComposer focus", () => {
     expect(document.activeElement).toBe(search)
   })
 
+  it("reports writing only while focus is in a composer holding text", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    render(<button>Elsewhere</button>)
+    const onWritingChange = vi.fn()
+    renderComposer(false, {
+      restoreDraft: { key: 1, text: "Draft", images: [] },
+      onWritingChange,
+    })
+    await waitFor(() => expect(onWritingChange).toHaveBeenLastCalledWith(true))
+    screen.getByRole("button", { name: "Elsewhere" }).focus()
+    await waitFor(() => expect(onWritingChange).toHaveBeenLastCalledWith(false))
+  })
+
   it("preserves focus inside a dialog", () => {
     render(
       <div role="dialog" aria-label="Settings">
@@ -368,6 +384,37 @@ describe("ChatComposer stop button", () => {
   })
 })
 
+describe("ChatComposer steering", () => {
+  it("steers the newest queued message on ⌘↵ only from an empty composer", async () => {
+    const onSteerQueued = vi.fn()
+    const onSubmit = vi.fn()
+    renderComposer(true, { busy: true, onSteerQueued, onSubmit })
+    const editor = screen.getByRole("textbox", { name: "Message" })
+
+    fireEvent.keyDown(editor, { key: "Enter" })
+    expect(onSteerQueued).not.toHaveBeenCalled()
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true })
+    expect(onSteerQueued).toHaveBeenCalledOnce()
+    cleanup()
+
+    renderComposer(true, {
+      busy: true,
+      onSteerQueued,
+      onSubmit,
+      restoreDraft: { key: 1, text: "Look at the logs", images: [] },
+    })
+    const drafted = screen.getByRole("textbox", { name: "Message" })
+    await waitFor(() => expect(drafted.textContent).toContain("Look at"))
+    fireEvent.keyDown(drafted, { key: "Enter", ctrlKey: true })
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(expect.anything(), {
+        alternate: true,
+      })
+    )
+    expect(onSteerQueued).toHaveBeenCalledOnce()
+  })
+})
+
 describe("ChatComposer drafts", () => {
   it("restores independent mode drafts and attachments across remounts, but not after sending", async () => {
     Object.defineProperty(Range.prototype, "getBoundingClientRect", {
@@ -568,7 +615,7 @@ describe("ChatComposer options", () => {
     fireEvent.click(screen.getByRole("button", { name: "Select repository" }))
 
     expect(
-      await screen.findByText("Link GitHub to work in a repository")
+      await screen.findByText("Connect GitHub to work in a repository")
     ).toBeTruthy()
     expect(screen.queryByText("acme/api")).toBeNull()
     expect(onRepoChange).not.toHaveBeenCalled()
@@ -656,6 +703,24 @@ describe("ChatComposer people autocomplete", () => {
     vi.restoreAllMocks()
   })
 
+  it("inserts a highlighted file mention on Enter instead of sending", async () => {
+    vi.spyOn(api, "listSlackUsers").mockResolvedValue({ users: [] })
+    const onSubmit = vi.fn()
+    renderComposer(false, {
+      onSubmit,
+      mentionPaths: ["docs/README.md"],
+      restoreDraft: { key: 1, text: "Review @README", images: [] },
+    })
+    await screen.findByRole("option", { name: /README\.md/ })
+    fireEvent.keyDown(screen.getByRole("textbox"), {
+      key: "Enter",
+      code: "Enter",
+    })
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull())
+    expect(onSubmit).not.toHaveBeenCalled()
+    vi.restoreAllMocks()
+  })
+
   it("ranks people whose names contain the query ahead of fuzzy matches", () => {
     const person = (id: string, name: string, realName: string) => ({
       id,
@@ -733,6 +798,50 @@ describe("ChatComposer skill autocomplete", () => {
     await waitFor(() => expect(editor.textContent).toContain("/patch-notes"))
     expect(onSubmit).not.toHaveBeenCalled()
   })
+
+  it("completes a non-prefix slash suggestion on Enter instead of sending", async () => {
+    const onSubmit = vi.fn()
+    renderComposer(false, {
+      onSubmit,
+      skills: [{ name: "baby-sit", description: "Watch CI", instructions: "" }],
+      restoreDraft: { key: 1, text: "/sit", images: [] },
+    })
+    await screen.findByRole("option", { name: /baby-sit/ })
+    const editor = screen.getByRole("textbox")
+    fireEvent.keyDown(editor, { key: "Enter", code: "Enter" })
+    await waitFor(() => expect(editor.textContent).toContain("/baby-sit"))
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["a path", "fix /src/models", {}],
+    ["Cmd+Enter", "/sit", { metaKey: true }],
+  ])(
+    "sends a non-prefix slash suggestion literally for %s",
+    async (_, text, modifiers) => {
+      const onSubmit = vi.fn()
+      renderComposer(false, {
+        onSubmit,
+        skills: [
+          { name: "baby-sit", description: "Watch CI", instructions: "" },
+          { name: "models", description: "List models", instructions: "" },
+        ],
+        restoreDraft: { key: 1, text, images: [] },
+      })
+      await screen.findByRole("option", { name: /baby-sit|models/ })
+      fireEvent.keyDown(screen.getByRole("textbox"), {
+        key: "Enter",
+        code: "Enter",
+        ...modifiers,
+      })
+      await waitFor(() =>
+        expect(onSubmit).toHaveBeenCalledWith(
+          expect.objectContaining({ text }),
+          expect.anything()
+        )
+      )
+    }
+  )
 
   it("ranks command names ahead of descriptions and tolerates typos", () => {
     const skills = [

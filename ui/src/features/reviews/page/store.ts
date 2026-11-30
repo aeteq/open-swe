@@ -14,14 +14,19 @@ import {
   writePreference,
 } from "@/features/reviews/lib/preferences"
 import type { PullRequestRef } from "@/features/reviews/lib/reviewKeys"
-import { findEntry, isRenderable, type DiffEntry } from "./diffEntries"
+import {
+  filterEntries,
+  findEntry,
+  isRenderable,
+  type DiffEntry,
+  type StepGroup,
+} from "./diffEntries"
 
 export const INLINE_NAVIGATOR_QUERY = "(min-width: 1000px)"
 export const INLINE_CHAT_QUERY = "(min-width: 1360px)"
 
 export type RailTab = "chat" | "discussion"
 export type DiffOrder = "files" | "guide"
-export type NavigatorLayout = "tabs" | "stacked"
 
 export type DiffTarget =
   | { kind: "top" }
@@ -48,8 +53,6 @@ export type PageEvent = "showFindings" | "showOpenConversations"
 
 /** The viewer's settings; they carry across pull requests, and some across reloads. */
 interface Preferences {
-  /** Whether the file list shows the walkthrough or the tree behind tabs, or both stacked. */
-  navigatorLayout: NavigatorLayout
   order: DiffOrder
   diffStyle: DiffStyle
 }
@@ -88,6 +91,8 @@ interface VisitState {
   /** The file, and its diff entry, under the top of the diff viewport. */
   activePath: string | null
   activeEntry: string | null
+  /** The current walkthrough step once its title has scrolled out of view. */
+  walkthroughToolbar: StepGroup | null
   /** Walkthrough steps the reader scrolled into, so passing one can suggest marking it read. */
   visitedSteps: ReadonlySet<number>
   /** Whether the end of the diff is on screen, which passes the last step. */
@@ -109,7 +114,7 @@ interface VisitState {
   findQuery: string
   /** The hit the find bar is on, in reading order. */
   findIndex: number
-  /** Whether the status card is on screen; when it isn't, the header carries its sentence. */
+  /** Whether the standing row is on screen; when it isn't, the header carries its sentence. */
   standingInView: boolean
   /** The finding or thread n/p last landed on, so they move on from it even after the list changes. */
   lastStop: string | null
@@ -137,13 +142,13 @@ interface ReviewPageActions {
   setNavigatorOpen: (open: boolean) => void
   isNavigatorOpen: (inline?: boolean) => boolean
   setPrListOpen: (open: boolean) => void
-  toggleNavigatorLayout: () => void
   openReview: (verdict?: PullRequestReviewEvent) => void
   setReviewOpen: (open: boolean) => void
   setOrder: (order: DiffOrder) => void
   setDiffStyle: (style: DiffStyle) => void
   /** What the scroll position shows: the entry under the top edge, and whether the end is in view. */
   setActive: (entry: DiffEntry | null, atEnd: boolean) => void
+  setWalkthroughToolbar: (step: StepGroup | null) => void
   /**
    * Scrolls to a target. Only `reveal` opens a folded file there; a line
    * target always does, since a folded file has no line to show.
@@ -185,15 +190,14 @@ interface ReviewPageActions {
   setStandingInView: (inView: boolean) => void
   /** Marks an entry viewed (or not); from the file being read, moves on to the next unread one. */
   markViewed: (id: string) => void
-  /** Marks every entry of a walkthrough step read, or all unread when they already are. */
-  markStepRead: (index: number) => void
+  /** Toggles a step's visible entries. The sidebar supplies the guide in either diff order. */
+  markStepRead: (index: number, guideEntries?: ReadonlyArray<DiffEntry>) => void
   /** The next file not yet viewed, in reading order, after the one being read. */
   jumpToUnviewed: () => void
 }
 
 const ORDER_KEY = "open-swe.review.view"
 const DIFF_STYLE_KEY = "open-swe.review.diffStyle"
-const NAVIGATOR_LAYOUT_KEY = "open-swe.review.navigatorLayout"
 
 function viewedKey(pr: PullRequestRef, headSha: string | null): string {
   return `open-swe.review.viewed.${pr.owner}/${pr.repo}/${pr.number}.${headSha ?? ""}`
@@ -271,8 +275,6 @@ export function isPassed(
 
 function storedPreferences(): Preferences {
   return {
-    navigatorLayout:
-      readPreference(NAVIGATOR_LAYOUT_KEY) === "stacked" ? "stacked" : "tabs",
     // A walkthrough, when one exists, is the default reading order.
     order: readPreference(ORDER_KEY) === "files" ? "files" : "guide",
     diffStyle: readPreference(DIFF_STYLE_KEY) === "split" ? "split" : "unified",
@@ -310,6 +312,7 @@ function freshVisit(): VisitState {
     reviewVerdict: "COMMENT",
     activePath: null,
     activeEntry: null,
+    walkthroughToolbar: null,
     visitedSteps: new Set(),
     atEnd: false,
     jump: null,
@@ -350,12 +353,16 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
   get
 ) => {
   // A file split across steps is viewed once every slice is; until then each slice is read alone.
-  const setRead = (targets: ReadonlyArray<DiffEntry>, read: boolean) => {
-    const { pr, viewed, viewedSha, collapsed, entryOrder } = get()
+  const setRead = (
+    targets: ReadonlyArray<DiffEntry>,
+    read: boolean,
+    siblingEntries = get().entryOrder
+  ) => {
+    const { pr, viewed, viewedSha, collapsed } = get()
     const next = new Set(viewed)
     const flips = new Set(collapsed)
     const slicesOf = new Map<string, Array<DiffEntry>>()
-    for (const other of entryOrder) {
+    for (const other of siblingEntries) {
       if (other.readKey === other.file.path) continue
       const slices = slicesOf.get(other.file.path) ?? []
       slices.push(other)
@@ -366,16 +373,17 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
       const slices = slicesOf.get(path) ?? []
       flips.delete(entry.readKey)
       if (read) {
+        if (next.has(path)) continue
         next.add(entry.readKey)
         if (slices.every((slice) => next.has(slice.readKey))) {
           next.add(path)
           for (const slice of slices) next.delete(slice.readKey)
         }
-      } else if (next.has(path)) {
-        next.delete(path)
-        for (const slice of slices)
-          if (slice.readKey !== entry.readKey) next.add(slice.readKey)
       } else {
+        if (next.delete(path)) {
+          for (const slice of slices)
+            if (slice.readKey !== entry.readKey) next.add(slice.readKey)
+        }
         next.delete(entry.readKey)
       }
     }
@@ -387,7 +395,6 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
     set({ events: new Set(get().events).add(event) })
 
   return {
-    navigatorLayout: "tabs",
     order: "files",
     diffStyle: "unified",
     railOpen: true,
@@ -438,18 +445,12 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
       !get().prListOpen &&
       (inline ? get().navigatorOpen : get().narrowNavigatorOpen),
     setPrListOpen: (prListOpen) => set({ prListOpen }),
-    toggleNavigatorLayout: () => {
-      const navigatorLayout =
-        get().navigatorLayout === "stacked" ? "tabs" : "stacked"
-      writePreference(NAVIGATOR_LAYOUT_KEY, navigatorLayout)
-      set({ navigatorLayout })
-    },
     openReview: (verdict = "COMMENT") =>
       set({ reviewOpen: true, reviewVerdict: verdict }),
     setReviewOpen: (reviewOpen) => set({ reviewOpen }),
     setOrder: (order) => {
       writePreference(ORDER_KEY, order)
-      set({ order })
+      set({ order, ...(order === "files" && { walkthroughToolbar: null }) })
     },
     setDiffStyle: (diffStyle) => {
       writePreference(DIFF_STYLE_KEY, diffStyle)
@@ -471,6 +472,11 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
         atEnd,
         ...(visit ? { visitedSteps: new Set(visitedSteps).add(step) } : {}),
       })
+    },
+    setWalkthroughToolbar: (step) => {
+      const { order, walkthroughToolbar } = get()
+      const next = order === "guide" ? step : null
+      if (walkthroughToolbar !== next) set({ walkthroughToolbar: next })
     },
     jumpTo: (target, { reveal = target.kind === "line" } = {}) => {
       // Claim the target now so a key pressed before the scroll settles moves on from it.
@@ -600,10 +606,18 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
         .find((candidate) => !isRead(viewed, candidate))
       if (next) jumpTo({ kind: "entry", id: next.id })
     },
-    markStepRead: (index) => {
-      const { entryOrder, viewed } = get()
-      const entries = entryOrder.filter((entry) => entry.step?.index === index)
-      setRead(entries, !entries.every((entry) => isRead(viewed, entry)))
+    markStepRead: (index, guideEntries) => {
+      const { entryOrder, fileFilter, viewed } = get()
+      const step = (guideEntries ?? entryOrder).filter(
+        (entry) => entry.step?.index === index
+      )
+      const entries = filterEntries(step, fileFilter)
+      if (entries.length === 0) return
+      setRead(
+        entries,
+        !entries.every((entry) => isRead(viewed, entry)),
+        guideEntries
+      )
     },
     jumpToUnviewed: () => {
       const { entryOrder, activeEntry, viewed, jumpTo } = get()

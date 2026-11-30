@@ -435,24 +435,28 @@ async def _account_gate(
     fields: dict[str, str],
     channel_context: SlackChannelContext,
 ) -> SlackTurnStarted | None:
-    """Gate account-required turns before claiming; public Ask questions need no linked person."""
+    """Gate account-required turns before claiming; public Ask questions need no signed-in person."""
     if turn.bot_id:
         return None
     needed = await service.account_link_needed(turn.user_id)
     if needed is None:
         return None
     if (
-        needed.reason == "unlinked"
-        and turn.kind in {"turn", "edit"}
+        turn.kind in {"turn", "edit"}
         and not turn.concierge
-        and await service.SlackAuthorization.allows_unlinked_ask(turn.channel_id, channel_context)
+        and await service.SlackAuthorization.allows_signed_out_ask(turn.channel_id, channel_context)
     ):
         return None
     if not await _first_decline(webhook_id, turn):
         _no_run("declined already", **fields)
         return SlackTurnStarted()
     _no_run("declined: sign in", **fields)
-    await needed.prompt(turn.channel_id, turn.thread_ts)
+    prompt_ts = turn.thread_ts
+    if (turn.concierge or is_dm_channel(channel_context)) and (
+        not turn.reply_thread_ts or turn.reply_thread_ts == turn.message_ts
+    ):
+        prompt_ts = CONCIERGE_TS
+    await needed.prompt(turn.channel_id, prompt_ts)
     return SlackTurnStarted()
 
 

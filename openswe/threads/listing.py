@@ -25,9 +25,9 @@ from openswe.threads.pins import list_thread_pin_ids, pin_thread, unpin_thread
 from openswe.threads.read_state import THREAD_READ_STATES
 from openswe.threads.store import THREADS
 from openswe.threads.summary import (
-    _SURFACED_SOURCES,
     DASHBOARD_SOURCE,
     SLACK_BOT_TRIGGER_KIND,
+    SURFACED_SOURCES,
     TRIGGERING_BOT_KEY,
     _is_automation_thread,
     _is_thread_resolved,
@@ -239,6 +239,7 @@ async def _search_threads_batch(
     offset: int,
     sort_by: _ThreadSortBy = "updated_at",
     text: str | None = None,
+    status: index.ThreadStatus | None = None,
 ) -> list[ThreadLike]:
     """A page of threads, best ``text`` matches first when there is one.
 
@@ -255,6 +256,7 @@ async def _search_threads_batch(
                 sort_by=sort_by,
                 activity_order=sort_by == "updated_at",
                 text=text,
+                status=status,
             )
         )
     ]
@@ -806,7 +808,21 @@ async def _collect_thread_candidates(
     if order_ids:
         workers = await sidebar_memberships(list(order_ids), workers_of=True)
         order_ids = list(dict.fromkeys([*order_ids, *workers]))
-    for search_filter in searches:
+    # A thread reads as running only while the index marks it busy, from its run's start
+    # until the run settles, or while it is a review chat whose walkthrough is building;
+    # searching those alone spares summarizing, and asking the runtime about, the rest.
+    passes: list[tuple[dict[str, object], index.ThreadStatus | None]] = (
+        [
+            *((search_filter, "busy") for search_filter in searches),
+            *(
+                ({**search_filter, "walkthrough_state": "building"}, None)
+                for search_filter in searches
+            ),
+        ]
+        if status == "running"
+        else [(search_filter, None) for search_filter in searches]
+    )
+    for search_filter, index_status in passes:
         matched_for_search: set[str] = set()
         offset = 0
         metadata_filter = _search_metadata_filter(
@@ -826,13 +842,19 @@ async def _collect_thread_candidates(
                 offset=offset,
                 sort_by=sort_by,
                 text=query,
+                status=index_status,
             )
             batch_size = len(batch)
             if offset == 0 and order_ids:
                 for start in range(0, len(order_ids), _PINNED_THREADS_BATCH_SIZE):
                     ids = list(order_ids[start : start + _PINNED_THREADS_BATCH_SIZE])
                     ordered = await THREADS.search(
-                        index.ThreadSearch(metadata=metadata_filter, ids=ids, limit=len(ids))
+                        index.ThreadSearch(
+                            metadata=metadata_filter,
+                            ids=ids,
+                            limit=len(ids),
+                            status=index_status,
+                        )
                     )
                     batch = [*batch, *(thread.as_langgraph() for thread in ordered)]
             if not batch:
@@ -850,7 +872,7 @@ async def _collect_thread_candidates(
                     or not thread_is_readable(metadata, viewer_login, viewer_email)
                 ):
                     continue
-                if surfaced_only and thread_source(metadata) not in _SURFACED_SOURCES:
+                if surfaced_only and thread_source(metadata) not in SURFACED_SOURCES:
                     continue
                 if not _metadata_matches_filters(
                     metadata,
@@ -961,7 +983,7 @@ async def list_unresolved_dashboard_threads(
                 thread_id = _thread_id(thread)
                 if (
                     thread_id
-                    and thread_source(thread_metadata) in _SURFACED_SOURCES
+                    and thread_source(thread_metadata) in SURFACED_SOURCES
                     and thread_is_readable(thread_metadata, login, email)
                     and not thread_is_unlisted(thread_metadata)
                     and not _is_thread_resolved(thread_metadata)
@@ -1264,8 +1286,7 @@ async def list_dashboard_threads_page(
                     filing=filing,
                 )
                 and (
-                    not surfaced_only
-                    or thread_source(_thread_metadata(thread)) in _SURFACED_SOURCES
+                    not surfaced_only or thread_source(_thread_metadata(thread)) in SURFACED_SOURCES
                 )
             ),
         )

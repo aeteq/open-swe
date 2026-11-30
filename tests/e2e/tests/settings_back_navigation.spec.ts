@@ -40,7 +40,10 @@ test("Settings Connections preserves Slack recovery and the main app has its own
   await expect(dialog.getByRole("alert")).toHaveText(error);
   await expect(page).toHaveURL(/\/my-settings\/connections$/);
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByRole("heading", { name: "Accounts" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Connections", level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("GitHub", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Back to app" }).click();
   const connections = page.getByRole("link", {
     name: "Connections",
@@ -49,11 +52,14 @@ test("Settings Connections preserves Slack recovery and the main app has its own
   await expect(connections).toHaveAttribute("href", "/agents/connections");
   await connections.click();
   await expect(page).toHaveURL(/\/agents\/connections$/);
-  await expect(page.getByRole("heading", { name: "Accounts" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Connections", level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("GitHub", { exact: true })).toBeVisible();
   await expect(connections).toHaveAttribute("aria-current", "page");
 });
 
-test("Connections search finds accounts, available tools, and custom servers", async ({
+test("Connections search finds built-in and custom integrations, leaving accounts in place", async ({
   page,
 }) => {
   await page.route("**/dashboard/api/my-managed-tools", (route) =>
@@ -86,28 +92,32 @@ test("Connections search finds accounts, available tools, and custom servers", a
   );
   await loginAs(page, SAME_USER);
   await page.goto("/agents/connections");
-  const search = page.getByRole("textbox", { name: "Search connections" });
+  const search = page.getByRole("textbox", { name: "Search integrations" });
   await expect(page.getByText("Linear", { exact: true })).toBeVisible();
   await page.keyboard.press("ControlOrMeta+f");
   await expect(search).toBeFocused();
   await search.fill("  LiNeAr  ");
   await expect(page.getByText("Linear", { exact: true })).toBeVisible();
   await expect(page.getByText("Linear workspace MCP")).toBeVisible();
-  await expect(page.getByText("No matching accounts.")).toBeVisible();
+  await expect(
+    page
+      .getByRole("region", { name: "Accounts" })
+      .getByText("GitHub", { exact: true }),
+  ).toBeVisible();
 
   await page.keyboard.press("ControlOrMeta+f");
-  await page.keyboard.type("github");
-  await expect(search).toHaveValue("github");
-  await expect(page.getByText("GitHub", { exact: true })).toBeVisible();
+  await page.keyboard.type("workspace");
+  await expect(search).toHaveValue("workspace");
+  await expect(page.getByText("Linear workspace MCP")).toBeVisible();
   await expect(page.getByText("Linear", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("No matching connections.")).toHaveCount(2);
 
   await search.press("Escape");
   await expect(search).toHaveValue("");
   await expect(page.getByText("Linear", { exact: true })).toBeVisible();
   await search.fill("no-such-connection");
-  await expect(page.getByText("No matching accounts.")).toBeVisible();
-  await expect(page.getByText("No matching connections.")).toHaveCount(2);
+  await expect(
+    page.getByText("No integrations match “no-such-connection”."),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Clear search" }).click();
   await expect(search).toBeFocused();
   await expect(page.getByText("Linear workspace MCP")).toBeVisible();

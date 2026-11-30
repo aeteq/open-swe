@@ -12,7 +12,6 @@ import { ChatDraftsProvider } from "@/features/reviews/lib/chatDrafts"
 import { githubUrls } from "@/features/reviews/lib/githubUrls"
 import { useReviewChat } from "@/features/reviews/lib/reviewKeys"
 import { Changes } from "./Changes"
-import { Header } from "./Header"
 import { reviewQueries, type PullRequestRef } from "./queries"
 import { Rail } from "./Rail"
 import { INLINE_CHAT_QUERY, useReviewPage } from "./store"
@@ -21,10 +20,10 @@ import { useReviewPageTools } from "./useReviewPageTools"
 /** The selected PR, with changes and chat. */
 export function ReviewPage({
   pr,
-  header = true,
+  onRailClose,
 }: {
   pr: PullRequestRef
-  header?: boolean
+  onRailClose?: () => void
 }) {
   const queryClient = useQueryClient()
   const detail = useQuery(reviewQueries.detail(pr))
@@ -37,7 +36,6 @@ export function ReviewPage({
   const railOpen = useReviewPage((state) =>
     wide ? state.railOpen : state.narrowRailOpen
   )
-  const setRailOpen = useReviewPage((state) => state.setRailOpen)
   const headSha = detail.data?.head_sha ?? null
 
   useLayoutEffect(() => open(pr, headSha), [open, pr, headSha])
@@ -81,7 +79,6 @@ export function ReviewPage({
   return (
     <ChatDraftsProvider>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface-level-1 text-primary">
-        {header && <Header pr={pr} leftInset="pl-space-3" />}
         {errorMessage !== null ? (
           <PullRequestUnavailable
             pr={pr}
@@ -110,8 +107,9 @@ export function ReviewPage({
               hidden={!railOpen}
               widthStorageKey="open-swe.review-panel.width"
               defaultWidth={420}
+              className="data-inline:border-secondary"
             >
-              <Rail pr={pr} onClose={() => setRailOpen(false)} />
+              <Rail pr={pr} onRailClose={onRailClose} />
             </RightPanelShell>
           </div>
         )}

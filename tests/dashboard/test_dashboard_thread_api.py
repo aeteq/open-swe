@@ -1394,14 +1394,24 @@ async def test_proxy_commands_steers_into_the_open_turn_or_waits_for_an_ending_r
         handled.append(("queue", None))
         return SentRun(run_id="run-2", queued=True)
 
+    mentioned_as: list[str] = []
     patch_thread_module(monkeypatch, "langgraph_client", lambda: BusyClient())
     monkeypatch.setattr(thread_proxy, "steer_target", fake_steer_target)
     monkeypatch.setattr(thread_proxy, "steer_running_thread", fake_steer)
     monkeypatch.setattr(thread_proxy, "queue_follow_up_run", fake_queue)
+    monkeypatch.setattr(
+        thread_proxy.ThreadMentions,
+        "dispatch",
+        lambda self: mentioned_as.append(self.message_id),
+    )
 
+    # Steering with a queued message keeps the identity its mentions were notified under.
     command = {
         "method": "run.start",
-        "params": {"input": {"messages": [{"role": "user", "content": "and this", "id": "m1"}]}},
+        "params": {
+            "input": {"messages": [{"role": "user", "content": "and this", "id": "m1"}]},
+            "config": {"configurable": {"promoted_message_id": "queued-1"}},
+        },
     }
     status_code, _, _ = await thread_proxy.proxy_dashboard_thread_commands(
         "tid", "owner", json.dumps(command).encode()
@@ -1409,6 +1419,7 @@ async def test_proxy_commands_steers_into_the_open_turn_or_waits_for_an_ending_r
 
     assert status_code == 200
     assert handled == ([("steer", turn)] if open_turn else [("queue", None)])
+    assert mentioned_as == ["queued-1"]
 
 
 async def test_run_cancel_lets_only_the_sender_withdraw_a_queued_follow_up(monkeypatch) -> None:
@@ -1433,6 +1444,13 @@ async def test_run_cancel_lets_only_the_sender_withdraw_a_queued_follow_up(monke
         await thread_proxy.proxy_dashboard_thread_run_cancel("tid", "run-2", "teammate")
     assert exc_info.value.status_code == 403
     assert "sender" in exc_info.value.detail
+
+    # Steer now withdraws it only before it starts, never interrupting a started one.
+    with pytest.raises(HTTPException) as exc_info:
+        await thread_proxy.proxy_dashboard_thread_run_cancel(
+            "tid", "run-2", "sender", pending_only=True
+        )
+    assert exc_info.value.status_code == 409
 
 
 async def _read_thread_state(
@@ -2169,6 +2187,44 @@ async def test_status_filter_refreshes_threads_missing_run_status(monkeypatch) -
     assert {item["id"] for item in result["items"]} == {"t0"}
     assert result["items"][0]["status"] == "finished"
     assert set(run_list_thread_ids) == {"t0", "t1"}
+
+
+async def test_running_filter_reads_only_threads_that_can_run(monkeypatch) -> None:
+    threads = _make_threads(3, resolved_before=0)
+    threads[2]["metadata"] = {
+        **cast(dict[str, object], threads[2]["metadata"]),
+        "source": "review_chat",
+        "github_login": "octocat",
+        "repo_owner": "acme",
+        "repo_name": "widgets",
+        "pr_number": 7,
+        "walkthrough_state": "building",
+    }
+    await _index_threads(threads)
+    await thread_index.set_status("t1", "busy")
+    run_list_thread_ids: list[str] = []
+
+    class FakeThreads:
+        async def update(self, *, thread_id, metadata):
+            return None
+
+    class FakeRuns:
+        async def list(self, thread_id, limit=1):
+            run_list_thread_ids.append(thread_id)
+            return [{"id": f"run-{thread_id}", "status": "running"}]
+
+    class FakeClient:
+        threads = FakeThreads()
+        runs = FakeRuns()
+
+    patch_thread_module(monkeypatch, "langgraph_client", lambda: FakeClient())
+
+    result = await thread_listing.list_dashboard_threads_page(
+        "octocat", email=None, include_all=True, status="running"
+    )
+
+    assert {item["id"] for item in result["items"]} == {"t1", "t2"}
+    assert "t0" not in run_list_thread_ids
 
 
 @pytest.mark.parametrize("status", ["interrupted", "error"])

@@ -2069,9 +2069,69 @@ async def test_a_command_the_guards_refuse_is_recorded_with_their_reason(
     assert recorded.content == "pr_creation_fallback_blocked"
 
 
-@pytest.mark.parametrize("timeout", [1500, 0])
+@pytest.mark.parametrize(
+    ("command", "timeout"),
+    [
+        ("make build", 1500),
+        ("make build", 1500.0),
+        ("make build", 0),
+        ("make build", 0.0),
+        ("sleep 295; cat /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("sleep 5m; cat /tmp/open-swe-background-tasks/cmd-1/output.log", 360),
+        ("sleep 295 >/dev/null 2>&1; cat output.log", 300),
+        ("sleep 295 | cat; cat output.log", 300),
+        ("sleep 295 # wait for output", 300),
+        ("sleep 60.5; cat output.log", 300),
+        ("sleep 30 30; cat output.log", 300),
+        ('sleep 60 >"&"; cat output.log', 300),
+        ("sleep 60 # wait\necho ready &", 300),
+        ("sleep 295 && (make test & wait)", 300),
+        (r"sleep 295 | echo \&", 300),
+        ("sleep 120 | (cat & wait)", 300),
+        ("sleep 120 && printf $'ready; done\\n' &", 300),
+        ("sleep 120 && printf $'ready & waiting\\n'", 300),
+        ("sleep 120 >$'ready & waiting'", 300),
+        ('sleep 120 >"run.log" &', 300),
+        ("sleep 120 >'unfinished &", 300),
+        ("cd /tmp/tri && sleep 60; cat output.log", 300),
+        (
+            "timeout 290 bash -c 'until grep -q EXIT "
+            "/tmp/open-swe-background-tasks/cmd-1/output.log; do sleep 5; done'",
+            300,
+        ),
+        (
+            "for i in $(seq 1 110); do rg -q done "
+            "/tmp/open-swe-background-tasks/cmd-2/output.log && break; sleep 5; done",
+            600,
+        ),
+        ("timeout 285 tail --pid=4242 -f /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("tail -n 50 --follow=name /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("tail -n 50 -f /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("watch cat /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("until grep -q done /tmp/open-swe-background-tasks/cmd-1/output.log; do :; done", 300),
+        ("bash -lc 'tail -f /tmp/open-swe-background-tasks/cmd-1/output.log'", 300),
+        ("timeout -k 5 285 tail -f /tmp/open-swe-background-tasks/cmd-1/output.log", 300),
+        ("bash -lc -- 'tail -f /tmp/open-swe-background-tasks/cmd-1/output.log'", 300),
+        ("bash 2>/dev/null -lc 'tail -f /tmp/open-swe-background-tasks/cmd-1/output.log'", 300),
+        (
+            "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log; "
+            "sleep 120 &&>/dev/null true",
+            300,
+        ),
+        ("bash -l -o pipefail -c 'tail -f /tmp/open-swe-background-tasks/cmd-1/output.log'", 300),
+        (
+            "sleep 120 2>&1; tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+            300,
+        ),
+        (
+            "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log; sleep 120; "
+            "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+            300,
+        ),
+    ],
+)
 async def test_a_foreground_command_past_the_limit_is_sent_to_the_background(
-    monkeypatch: pytest.MonkeyPatch, timeout: int
+    monkeypatch: pytest.MonkeyPatch, command: str, timeout: int | float
 ) -> None:
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     for module in ("rt.middleware", "rt.tools", "rt.file_tools"):
@@ -2082,7 +2142,7 @@ async def test_a_foreground_command_past_the_limit_is_sent_to_the_background(
     request = ToolCallRequest(
         tool_call={
             "name": "execute",
-            "args": {"command": "make build", "timeout": timeout},
+            "args": {"command": command, "timeout": timeout},
             "id": "call-1",
             "type": "tool_call",
         },
@@ -2106,6 +2166,60 @@ async def test_a_foreground_command_past_the_limit_is_sent_to_the_background(
     in_sandbox.assert_not_awaited()
     assert isinstance(refused, ToolMessage) and refused.status == "error"
     assert "background_execute" in str(refused.content)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sleep 59; echo ready",
+        "sleep 59 2>/dev/null; echo ready",
+        "sleep 120 & echo ready",
+        "sleep 120 &\necho ready",
+        "sleep 120 >/dev/null 2>&1 &\ncat x",
+        "sleep 120 >/tmp/run#42.log &",
+        "sleep 120 >/dev/null 2>&1 & echo $!",
+        "sleep 120 | cat & echo ready",
+        "sleep 1; echo ready &",
+        "tail -n 50 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "grep -n 'sleep' /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "rg -n watch /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "bash -c 'grep -n sleep /tmp/open-swe-background-tasks/cmd-1/output.log'",
+        "while IFS= read -r l; do printf '%s\\n' \"$l\"; done "
+        "< /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "sleep 2; tail -n 50 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "tail -- /tmp/open-swe-background-tasks/cmd-1/output.log -f",
+        "cat /tmp/open-swe-background-tasks/cmd-1/output.log # while sleep watch",
+        "cd /tmp/tri && sleep 2; cat output.log",
+        "sleep 120 & tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "sleep 120 >/dev/null &\ntail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "sleep 120 | cat & tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "sleep 58 2>&1; tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log > '/tmp/a b' 2>&1",
+        "timeout -k 5 285 tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+    ],
+)
+async def test_nonblocking_or_short_sleeps_reach_the_sandbox(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    backend = _run_backend(catalog=Catalog(sandbox=_IN_SANDBOX))
+    request = ToolCallRequest(
+        tool_call={
+            "name": "execute",
+            "args": {"command": command, "timeout": 300},
+            "id": "call-1",
+            "type": "tool_call",
+        },
+        tool=None,
+        state={"messages": []},
+        runtime=MagicMock(),
+    )
+    in_sandbox = AsyncMock(return_value=ToolMessage(content="ready", tool_call_id="call-1"))
+    files = FileToolsMiddleware(backend, 300)
+
+    result = await files._screened_run(request, in_sandbox)
+
+    assert isinstance(result, ToolMessage) and result.content == "ready"
 
 
 @pytest.mark.parametrize("excluded", [[], ["grep", "glob"]])
@@ -2139,13 +2253,192 @@ async def test_execute_searches_through_the_shell_where_grep_and_glob_are_exclud
     assert len(descriptions) == 2
     for description in descriptions:
         if excluded:
-            assert "`git grep -n` or `grep -rn`" in description
+            assert "`git grep -n`" in description
+            assert "never on the repository root" in description
             assert "no separate grep/glob tools" in description
             assert "Instead use the grep, glob tools" not in description
             assert "Use glob tool instead" not in description
             assert "Use grep tool instead" not in description
         else:
             assert description == original
+
+
+@pytest.mark.parametrize(
+    ("operations", "excluded", "disabled", "subagent", "expected"),
+    [
+        (
+            [ToolSpec(name="background_execute", description="Run", parameters={"type": "object"})],
+            [],
+            [],
+            False,
+            True,
+        ),
+        (
+            [ToolSpec(name="background_execute", description="Run", parameters={"type": "object"})],
+            ["background_execute"],
+            [],
+            False,
+            False,
+        ),
+        (
+            [ToolSpec(name="background_execute", description="Run", parameters={"type": "object"})],
+            [],
+            ["background_execute"],
+            False,
+            False,
+        ),
+        (
+            [ToolSpec(name="background_execute", description="Run", parameters={"type": "object"})],
+            [],
+            [],
+            True,
+            False,
+        ),
+        ([], [], [], False, False),
+    ],
+)
+async def test_execute_recommends_background_execute_only_when_offered(
+    monkeypatch: pytest.MonkeyPatch,
+    operations: list[ToolSpec],
+    excluded: list[str],
+    disabled: list[str],
+    subagent: bool,
+    expected: bool,
+) -> None:
+    """``execute`` points long commands to ``background_execute`` only when this call offers it."""
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+    from langchain.agents.middleware.types import ModelRequest
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.file_tools.namespace", lambda: ["subagent"] if subagent else [])
+    backend = _run_backend(
+        catalog=Catalog(operations=operations, excluded=excluded, disabled=disabled)
+    )
+    tools = {tool.name: tool for tool in FilesystemMiddleware().tools}
+    files = FileToolsMiddleware(backend, 300)
+    request = ModelRequest(
+        model=FakeListChatModel(responses=["done"]),
+        messages=[],
+        tools=list(tools.values()),
+        state={"messages": []},
+    )
+    received = AsyncMock()
+
+    await files.awrap_model_call(request, received)
+
+    [offered] = received.call_args.args
+    descriptions = [tool.description for tool in offered.tools if tool.name == "execute"]
+    descriptions.extend(tool.description for tool in files.code_tools(["execute"]))
+    assert len(descriptions) == 2
+    for description in descriptions:
+        if expected:
+            assert "background_execute" in description
+            assert "300s (max 600s)" in description
+        else:
+            assert "background_execute" not in description
+
+
+@pytest.mark.parametrize(
+    ("timeout_arg", "elapsed", "exit_code", "background_execute", "subagent", "expected_timeout"),
+    [
+        (None, 300.1, -1, True, False, 300),
+        (60.0, 60.1, -1, True, False, 60),
+        (60, 60.1, -1, True, True, 60),
+        (60, 60.1, -1, False, False, 60),
+        (600, 600.1, -1, False, False, 600),
+        (300, 2.0, -1, True, False, None),
+        (300, 300.1, 1, True, False, None),
+    ],
+)
+async def test_execute_explains_timeout_when_killed_at_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    timeout_arg: int | float | None,
+    elapsed: float,
+    exit_code: int,
+    background_execute: bool,
+    subagent: bool,
+    expected_timeout: int | None,
+) -> None:
+    """An ``execute`` killed with ``exit_code == -1`` at its deadline gets a timeout explanation."""
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+    from langchain.agents.middleware.types import ModelRequest
+    from rt.backend import subagent_of
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    for module in ("rt.middleware", "rt.tools", "rt.file_tools"):
+        monkeypatch.setattr(f"{module}.run_id", lambda: "run-1")
+    now = 1000.0
+    monkeypatch.setattr("rt.file_tools.monotonic", lambda: now)
+    operations = (
+        [ToolSpec(name="background_execute", description="Run", parameters={"type": "object"})]
+        if background_execute
+        else []
+    )
+    backend = _run_backend(catalog=Catalog(operations=operations, sandbox=_IN_SANDBOX))
+    monkeypatch.setattr(backend.outbox, "started", MagicMock())
+    monkeypatch.setattr(backend.outbox, "finished", MagicMock())
+    seen_timeouts: list[int | None] = []
+
+    class _TimedShell(LocalShellBackend):
+        def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+            nonlocal now
+            seen_timeouts.append(timeout)
+            now += elapsed
+            return ExecuteResponse(output="partial output", exit_code=exit_code, truncated=False)
+
+    tools = {
+        tool.name: tool
+        for tool in FilesystemMiddleware(backend=_TimedShell(root_dir=tmp_path)).tools
+    }
+    files = FileToolsMiddleware(backend, 300)
+    model_request = ModelRequest(
+        model=FakeListChatModel(responses=["done"]),
+        messages=[],
+        tools=list(tools.values()),
+        state={"messages": []},
+    )
+    await files.awrap_model_call(model_request, AsyncMock())
+    args: dict[str, object] = {"command": "python3 train.py"}
+    if timeout_arg is not None:
+        args["timeout"] = timeout_arg
+    runtime = ToolRuntime(
+        state={"messages": []},
+        context=None,
+        config={},
+        stream_writer=lambda event: None,
+        tool_call_id="call-1",
+        store=None,
+    )
+    request = ToolCallRequest(
+        tool_call={"name": "execute", "args": args, "id": "call-1", "type": "tool_call"},
+        tool=tools["execute"],
+        state={"messages": []},
+        runtime=runtime,
+    )
+
+    if subagent:
+        with subagent_of("task-1"):
+            result = await files.awrap_tool_call(request, files._run_own)
+    else:
+        result = await files.awrap_tool_call(request, files._run_own)
+
+    assert seen_timeouts == [None if timeout_arg is None else int(timeout_arg)]
+    expected_prefix = f"partial output\n[Command failed with exit code {exit_code}]"
+    assert isinstance(result, ToolMessage)
+    assert result.status == "success"
+    assert result.artifact == {"exit_code": exit_code, "truncated": False}
+    if expected_timeout is None:
+        assert result.content == expected_prefix
+    else:
+        assert isinstance(result.content, str)
+        assert result.content.startswith(expected_prefix)
+        assert f"timed out after {expected_timeout}s" in result.content
+        if background_execute and not subagent:
+            assert "background_execute" in result.content
+        else:
+            assert "background_execute" not in result.content
+            assert ("up to 600s" in result.content) is (expected_timeout < 600)
 
 
 async def test_a_command_code_mode_runs_is_put_to_the_guards_too(
@@ -2192,47 +2485,101 @@ async def test_a_command_code_mode_runs_is_put_to_the_guards_too(
     ran.assert_not_awaited()
 
 
-@pytest.mark.parametrize("bundled", [True, False])
-async def test_the_skills_open_swe_ships_are_served_from_this_deployment(
-    monkeypatch: pytest.MonkeyPatch, bundled: bool
+async def test_hub_skill_routes_recheck_scope_and_refresh_between_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    from deepagents.backends import CompositeBackend, FilesystemBackend
     from deepagents.middleware.skills import SkillsState
-    from rt.skills import RunSkillsMiddleware, SkillFiles
-    from runtime_api.skills import BUNDLED_SKILLS, RunSkills, SkillFile
+    from langgraph.runtime import Runtime
+    from langsmith.schemas import AgentContext, FileEntry
+    from rt.skills import HubSkillRoute, RunSkillRepos, RunSkillsMiddleware
+    from runtime_api.skills import RunSkills
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
-    sources = ["/organization-skills/", *([BUNDLED_SKILLS] if bundled else [])]
-    backend = _run_backend(catalog=Catalog(skill_sources=sources))
-    asked: list[dict[str, JsonValue]] = []
+    monkeypatch.setenv("LANGSMITH_API_KEY", "test-service-key")
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "https://smith.invalid")
+    monkeypatch.setenv("LANGSMITH_WORKSPACE_ID", "00000000-0000-0000-0000-000000000001")
+    current = _run_backend().run
+    monkeypatch.setattr("rt.backend.current_run", lambda: current)
+    backend = OpenSweBackend()
+    owner: UUID | None = UUID(int=1)
 
     async def answer(name: str, body: dict[str, JsonValue]) -> BaseModel:
-        asked.append(body)
-        deploy = "---\nname: deploy\ndescription: Ship it\n---\n\nRun make deploy.\n"
+        assert name == "skills"
+        # Mounted exactly as the backend names it, with no runtime configuration.
         return RunSkills(
-            files=[SkillFile(path="/organization-skills/deploy/SKILL.md", content=deploy)]
+            organization_repo="-/robin-test",
+            personal_repo=None if owner is None else f"-/robin-test-user-{owner}",
         )
 
     _answering(monkeypatch, backend, answer)
-    skill_files = SkillFiles(backend, lambda: "run-1")
-    empty = cast(SkillsState, {"messages": []})
-
-    listed = await RunSkillsMiddleware(backend, skill_files).abefore_agent(empty, MagicMock(), {})
-
-    # The backend leaves out what this deployment serves, and lists only PostgreSQL's skills.
-    assert [body["served"] for body in asked] == [[BUNDLED_SKILLS]]
-    assert listed is not None
-    names = {skill["name"] for skill in listed["skills_metadata"]}
-    if bundled:
-        assert {"deploy", "baby-sit"} <= names
-        read = await skill_files.aread(f"{BUNDLED_SKILLS}baby-sit/SKILL.md")
-        assert read.error is None
-    else:
-        assert names == {"deploy"}
+    client = MagicMock(spec=Client)
+    snapshot = AgentContext(
+        commit_id=UUID(int=1),
+        commit_hash="1" * 64,
+        files={
+            "deploy/SKILL.md": FileEntry(
+                content="---\nname: deploy\ndescription: First version\n---\nPrivate instructions"
+            ),
+            "deploy/reference.md": FileEntry(content="Private reference"),
+        },
+    )
+    client.pull_agent.return_value = snapshot
+    monkeypatch.setattr("rt.skills.Client", MagicMock(return_value=client))
+    monkeypatch.setattr("rt.skills.run_id", lambda: "run-1")
+    route = HubSkillRoute(RunSkillRepos(backend), personal=True)
+    native = CompositeBackend(
+        default=FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True),
+        routes={"/my-skills/": route},
+    )
+    middleware = RunSkillsMiddleware(native)
+    previous: SkillsState = {"messages": [], "skills_metadata": []}
+    for index, next_owner in enumerate((UUID(int=1), None, UUID(int=2), UUID(int=1))):
+        owner = next_owner
+        current = _run_backend().run
+        snapshot.files["deploy/SKILL.md"] = FileEntry(
+            content=f"---\nname: deploy\ndescription: Version {index}\n---\nPrivate instructions"
+        )
+        discovered = await middleware.abefore_agent(previous, Runtime(), {})
+        assert discovered is not None
+        metadata = discovered["skills_metadata"]
+        assert len(metadata) == (1 if owner is not None else 0)
+        if owner is not None:
+            assert metadata[0]["description"] == f"Version {index}"
+        previous["skills_metadata"] = metadata
+        listed = await native.als("/my-skills/")
+        read = await native.aread("/my-skills/deploy/SKILL.md")
+        reference = await native.aread("/my-skills/deploy/reference.md")
+        [downloaded] = await native.adownload_files(["/my-skills/deploy/reference.md"])
+        if owner is None:
+            assert listed.entries == []
+            assert read.error and reference.error and downloaded.error == "permission_denied"
+            assert (await native.agrep("Private", "/my-skills/")).matches == []
+            assert (await native.aglob("**", "/my-skills/")).matches == []
+        else:
+            assert listed.entries
+            assert read.file_data is not None
+            assert f"Version {index}" in read.file_data["content"]
+            assert read.file_data is not None and reference.file_data is not None
+            assert downloaded.content == b"Private reference"
+            assert client.pull_agent.call_args.args[0] == f"-/robin-test-user-{owner}"
+        assert (await route.awrite("/deploy/SKILL.md", "overwrite")).error
+        assert (await route.aedit("/deploy/SKILL.md", "Private", "Public")).error
+        assert (await route.adelete("/deploy/SKILL.md")).error
+        assert (await route.aupload_files([("/deploy/SKILL.md", b"overwrite")]))[
+            0
+        ].error == "permission_denied"
+    assert client.pull_agent.call_count == 3
+    client.push_agent.assert_not_called()
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
-async def test_memory_files_stay_in_mda_without_a_sandbox(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code_mode: bool
+@pytest.mark.parametrize(
+    "source", ["/memories/user/projects", "/skills/deploy", "/organization-skills/review"]
+)
+async def test_native_files_stay_in_mda_without_a_sandbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code_mode: bool, source: str
 ) -> None:
     from deepagents.backends import FilesystemBackend
     from deepagents.middleware.filesystem import FilesystemMiddleware
@@ -2268,13 +2615,13 @@ async def test_memory_files_stay_in_mda_without_a_sandbox(
     for name, args in (
         (
             "write_file",
-            {"file_path": "/memories/user/projects/AGENTS.md", "content": "Remember 731"},
+            {"file_path": f"{source}/AGENTS.md", "content": "Remember 731"},
         ),
         (
             "write_file",
-            {"file_path": "/memories/user/projects/notes.md", "content": "Project notes"},
+            {"file_path": f"{source}/notes.md", "content": "Project notes"},
         ),
-        ("read_file", {"file_path": "/memories/user/projects/notes.md"}),
+        ("read_file", {"file_path": f"{source}/notes.md"}),
     ):
         if code_mode:
             [code_tool] = files.code_tools([name])
@@ -2289,58 +2636,45 @@ async def test_memory_files_stay_in_mda_without_a_sandbox(
             result = await files.awrap_tool_call(request, files._run_own)
         assert isinstance(result, ToolMessage) and result.status != "error"
     assert "Project notes" in result.text
-    assert "Instructions from: /memories/user/projects/AGENTS.md\nRemember 731" in result.text
-    assert (tmp_path / "memories/user/projects/AGENTS.md").read_text() == "Remember 731"
+    assert f"Instructions from: {source}/AGENTS.md\nRemember 731" in result.text
+    assert (tmp_path / source.lstrip("/") / "AGENTS.md").read_text() == "Remember 731"
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
 async def test_each_run_lists_only_the_skills_it_may_see_and_reads_them_here(
-    monkeypatch: pytest.MonkeyPatch, code_mode: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code_mode: bool
 ) -> None:
+    from deepagents.backends import CompositeBackend, FilesystemBackend
     from deepagents.middleware.filesystem import FilesystemMiddleware
-    from deepagents.middleware.skills import SkillsState
-    from rt.skills import RunSkillsMiddleware, SkillFiles
     from runtime_api.loop import Done
-    from runtime_api.skills import RunSkills, SkillFile
+    from runtime_api.skills import RunSkills
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     for module in ("rt.middleware", "rt.tools", "rt.file_tools"):
         monkeypatch.setattr(f"{module}.run_id", lambda: "run-1")
-    backend = _run_backend(
-        catalog=Catalog(skill_sources=["/skills/", "/organization-skills/"], sandbox=_IN_SANDBOX)
-    )
+    backend = _run_backend(catalog=Catalog(skill_sources=["/my-skills/"], sandbox=_IN_SANDBOX))
     asked: list[str] = []
 
     async def answer(name: str, body: dict[str, JsonValue]) -> BaseModel:
         asked.append(name)
         if name != "skills":
             return Done()
-        deploy = "---\nname: deploy\ndescription: Ship it\n---\n\nRun make deploy.\n"
-        return RunSkills(
-            files=[SkillFile(path="/organization-skills/deploy/SKILL.md", content=deploy)]
-        )
+        return RunSkills()
 
     _answering(monkeypatch, backend, answer)
-    skill_files = SkillFiles(backend, lambda: "run-1")
-    # A run that acted for someone listed their skill; this thread's checkpoint kept it.
-    kept = cast(
-        SkillsState,
-        {
-            "messages": [],
-            "skills_metadata": [
-                {"name": "personal", "description": "private", "path": "/skills/personal/SKILL.md"}
-            ],
-        },
+    folder = tmp_path / "deploy"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: Ship it\n---\n\nRun make deploy.\n"
     )
-
-    listed = await RunSkillsMiddleware(backend, skill_files).abefore_agent(kept, MagicMock(), {})
-
-    assert listed is not None
-    assert [skill["name"] for skill in listed["skills_metadata"]] == ["deploy"]
+    (folder / "reference.md").write_text("Reference")
+    native = CompositeBackend(
+        default=FilesystemBackend(root_dir=str(tmp_path / "absent"), virtual_mode=True),
+        routes={"/my-skills/": FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)},
+    )
     files = FileToolsMiddleware(
         backend,
         300,
-        skills={tool.name: tool for tool in FilesystemMiddleware(backend=skill_files).tools},
     )
     runtime = ToolRuntime(
         state={"messages": []},
@@ -2350,7 +2684,10 @@ async def test_each_run_lists_only_the_skills_it_may_see_and_reads_them_here(
         tool_call_id="call-1",
         store=None,
     )
-    in_sandbox = AsyncMock()
+    tools = {tool.name: tool for tool in FilesystemMiddleware(backend=native).tools}
+    request = MagicMock()
+    request.tools = list(tools.values())
+    await files.awrap_model_call(request, AsyncMock())
     collector = RunCollectorCallbackHandler()
 
     async def read_skill(path: str) -> ToolMessage | Command:
@@ -2369,7 +2706,7 @@ async def test_each_run_lists_only_the_skills_it_may_see_and_reads_them_here(
                 state={"messages": []},
                 runtime=runtime,
             ),
-            in_sandbox,
+            files._run_own,
         )
 
     reader = RunnableLambda(read_skill)
@@ -2377,9 +2714,9 @@ async def test_each_run_lists_only_the_skills_it_may_see_and_reads_them_here(
     tracer = LangChainTracer(client=client, project_name="test")
     config: RunnableConfig = {"callbacks": [tracer, collector]}
     with tracing_context(enabled=True):
-        read = await reader.ainvoke("/organization-skills/deploy/SKILL.md", config=config)
-        await reader.ainvoke("/organization-skills/deploy/reference.md", config=config)
-        missing = await reader.ainvoke("/organization-skills/deleted/SKILL.md", config=config)
+        read = await reader.ainvoke("/my-skills/deploy/SKILL.md", config=config)
+        await reader.ainvoke("/my-skills/deploy/reference.md", config=config)
+        missing = await reader.ainvoke("/my-skills/deleted/SKILL.md", config=config)
     assert isinstance(missing, ToolMessage) and missing.status == "error"
     await backend.outbox.drain()
     assert len(collector.traced_runs) == 3
@@ -2399,9 +2736,7 @@ async def test_each_run_lists_only_the_skills_it_may_see_and_reads_them_here(
         assert "ls_skill_name" not in _run_metadata(patches[root.id])
 
     assert isinstance(read, ToolMessage) and "Run make deploy." in read.text
-    in_sandbox.assert_not_awaited()
-    # Listed once for the run, and no file was read through the backend's files.
-    assert asked.count("skills") == 1
+    assert "skills" not in asked
     assert not [name for name in asked if name.startswith("files.")]
 
 
@@ -2716,6 +3051,7 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
                 "thread_id": "worker-thread",
                 "run_id": "worker-run",
                 "instructions": "Fix login",
+                "invocation_id": None,
             }
             adopted = {
                 "run_token": "worker-token",
@@ -2749,6 +3085,141 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
     assert all(bearer == "Bearer worker-token" for _, bearer in seen[1:])
     # Its replies are stamped with its own invocation, which its usage counts them by.
     assert backend.invocation_id == "worker-invocation"
+
+
+async def test_a_resumed_worker_readopts_without_before_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+    from rt.file_tools import FileToolsMiddleware
+    from rt.run_tools import RunToolsets
+    from runtime_api.catalog import ToolSpec
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "worker-run")
+    request = httpx2.Request("POST", "https://backend.invalid")
+    seen: list[tuple[str, str, dict[str, object]]] = []
+    worker_tool = ToolSpec(name="ping", description="Ping", parameters={"type": "object"})
+
+    async def post(
+        url: str, *, headers: dict[str, str], json: dict[str, object], **kwargs: object
+    ) -> httpx2.Response:
+        hook = url.rsplit("/", 1)[-1]
+        seen.append((hook, headers["Authorization"], json))
+        if hook == "adopt":
+            adopted = {
+                "run_token": "worker-token",
+                "catalog": Catalog(operations=[worker_tool], inbox=_INBOX).model_dump(mode="json"),
+                "invocation_id": json["invocation_id"],
+            }
+            return httpx2.Response(200, request=request, json=adopted)
+        if hook == "inbox":
+            return httpx2.Response(200, request=request, json={})
+        return httpx2.Response(403, request=request, json={"detail": "unexpected"})
+
+    client = MagicMock(is_closed=False)
+    client.post = AsyncMock(side_effect=post)
+    monkeypatch.setattr("rt.backend.httpx2.AsyncClient", lambda **kwargs: client)
+
+    coordinator_catalog = Catalog(operations=[worker_tool], inbox=_INBOX).names_only()
+    backend = _run_backend(None, worker_grant="worker-grant", catalog=coordinator_catalog)
+    middleware = BackendRunMiddleware(backend)
+    toolsets = RunToolsets(backend, FileToolsMiddleware(backend, 300))
+    state: RunState = {
+        "messages": [HumanMessage(content="Fix login")],
+        "open_swe_prepared_for": "worker-invocation",
+    }
+    tool_request = ToolCallRequest(
+        tool_call={"name": "ping", "args": {}, "id": "call-1", "type": "tool_call"},
+        tool=None,
+        state=state,
+        runtime=MagicMock(),
+    )
+
+    async def run_tool(_req: ToolCallRequest) -> ToolMessage:
+        tools = await toolsets.ready()
+        assert "ping" in tools.by_name
+        return ToolMessage(content="ok", tool_call_id="call-1", name="ping")
+
+    token = var_child_runnable_config.set(
+        {"configurable": {"thread_id": "worker-thread", "run_id": "worker-run"}}
+    )
+    try:
+        # Parallel tool calls on a resumed worker adopt once, then inbox uses the adopted token.
+        await asyncio.gather(
+            middleware.awrap_tool_call(tool_request, run_tool),
+            middleware.awrap_tool_call(tool_request, run_tool),
+        )
+        await middleware.abefore_model(state, MagicMock())
+    finally:
+        var_child_runnable_config.reset(token)
+
+    assert [(hook, bearer) for hook, bearer, _ in seen] == [
+        ("adopt", "Bearer worker-grant"),
+        ("inbox", "Bearer worker-token"),
+    ]
+    assert seen[0][2]["invocation_id"] == "worker-invocation"
+    assert backend.invocation_id == "worker-invocation"
+
+
+async def test_a_resumed_worker_preserves_invocation_when_inner_middleware_runs_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_quickjs.middleware import REPLState
+    from rt.file_tools import FileToolsMiddleware
+    from rt.run_tools import RunCodeInterpreter, RunToolsets, RunToolsMiddleware
+    from runtime_api.catalog import ToolSpec
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    request = httpx2.Request("POST", "https://backend.invalid")
+    worker_tool = ToolSpec(name="ping", description="Ping", parameters={"type": "object"})
+    coordinator_catalog = Catalog(operations=[worker_tool]).names_only()
+    seen: list[dict[str, object]] = []
+
+    async def post(
+        url: str, *, headers: dict[str, str], json: dict[str, object], **kwargs: object
+    ) -> httpx2.Response:
+        assert url.rsplit("/", 1)[-1] == "adopt"
+        assert headers["Authorization"] == "Bearer worker-grant"
+        seen.append(json)
+        adopted = {
+            "run_token": "worker-token",
+            "catalog": Catalog(operations=[worker_tool]).model_dump(mode="json"),
+            "invocation_id": json["invocation_id"],
+        }
+        return httpx2.Response(200, request=request, json=adopted)
+
+    client = MagicMock(is_closed=False)
+    client.post = AsyncMock(side_effect=post)
+    monkeypatch.setattr("rt.backend.httpx2.AsyncClient", lambda **kwargs: client)
+
+    state: RunState = {
+        "messages": [HumanMessage(content="Fix login")],
+        "open_swe_prepared_for": "worker-invocation",
+    }
+    token = var_child_runnable_config.set(
+        {"configurable": {"thread_id": "worker-thread", "run_id": "worker-run"}}
+    )
+    try:
+        tools_backend = _run_backend(None, worker_grant="worker-grant", catalog=coordinator_catalog)
+        tools_sets = RunToolsets(tools_backend, FileToolsMiddleware(tools_backend, 300))
+        await RunToolsMiddleware(tools_sets).abefore_model(state, MagicMock())
+
+        code_backend = _run_backend(None, worker_grant="worker-grant", catalog=coordinator_catalog)
+        code_sets = RunToolsets(code_backend, FileToolsMiddleware(code_backend, 300))
+        await RunCodeInterpreter(code_sets, active=lambda _tools: False).aafter_agent(
+            cast(REPLState, state), MagicMock()
+        )
+    finally:
+        var_child_runnable_config.reset(token)
+
+    assert [body["invocation_id"] for body in seen] == ["worker-invocation", "worker-invocation"]
+    assert tools_backend.invocation_id == "worker-invocation"
+    assert code_backend.invocation_id == "worker-invocation"
 
 
 @pytest.mark.parametrize(

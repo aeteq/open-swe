@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from xml.etree import ElementTree
 
 import httpx
@@ -358,6 +358,33 @@ async def test_schedule_timezone_survives_updates_and_reenabling(
     await schedules.update_agent_schedule(created["id"], "alice", ScheduleUpdateBody(enabled=False))
     await schedules.update_agent_schedule(created["id"], "alice", ScheduleUpdateBody(enabled=True))
     assert fake_client.jobs.created[-1].timezone == "America/New_York"
+
+
+@pytest.mark.parametrize(
+    "prompt,warned",
+    [
+        ("Summarize merged PRs, then use manage_thread with send_message to report back.", True),
+        ("Summarize merged PRs and post them to #eng with slack_post_message.", False),
+        ("Summarize merged PRs and send_message nothing; just open an issue.", False),
+    ],
+)
+async def test_saving_an_automation_warns_about_thread_message_delivery(
+    fake_client: _FakeClient, auth: None, prompt: str, warned: bool
+) -> None:
+    created = await schedules.create_agent_schedule(
+        "alice",
+        ScheduleCreateBody(
+            prompt="Summarize merged PRs", triggers=[ScheduleTrigger(cron="0 9 * * *")]
+        ),
+    )
+    assert "warnings" not in created
+
+    updated = await schedules.update_agent_schedule(
+        created["id"], "alice", ScheduleUpdateBody(prompt=prompt)
+    )
+
+    assert updated["prompt"] == prompt
+    assert ("manage_thread" in " ".join(updated.get("warnings", []))) is warned
 
 
 @pytest.mark.parametrize("timezone", ["Eastern", "Mars/Olympus", "../UTC", ""])
@@ -1389,6 +1416,14 @@ async def test_admin_schedule_keeps_tools_without_personal_execution_identity(
     from openswe.tools import automations, organization_skills
     from openswe.users import User
 
+    skills = MagicMock()
+    skills.get = AsyncMock(return_value=None)
+    skills.save = AsyncMock(return_value={"name": "system-check"})
+    skills.delete = AsyncMock()
+    opened = MagicMock()
+    opened.__aenter__ = AsyncMock(return_value=skills)
+    opened.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr(organization_skills.store.HubSkills, "open", lambda *args: opened)
     monkeypatch.setenv("CONFIGURED_ADMINS", "alice")
     monkeypatch.setattr(User, "email_for_login", AsyncMock(return_value=None))
     record = {
