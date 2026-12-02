@@ -227,6 +227,13 @@ def backend_calls(
         hook = url.rsplit("/", 1)[-1]
         operation = f"{json['name']}:{json['grant']}" if hook == "operation" else None
         calls.append((hook, headers["Authorization"], operation))
+        if hook == "adopt":
+            token = headers["Authorization"].removeprefix("Bearer ")
+            return httpx2.Response(
+                200,
+                request=request,
+                json={"run_token": token, "catalog": _CATALOGS[token].model_dump(mode="json")},
+            )
         if hook == "prepare":
             prepared.append((json.get("sandbox_id"), json.get("sandbox_error")))
             return httpx2.Response(200, request=request, json={"update": _PREPARE_UPDATE})
@@ -254,7 +261,12 @@ def backend_calls(
                     code_name="withheldLookup",
                     grant="found-grant",
                 )
-                if json["name"] == "withheldLookup"
+                if json["name"] in {"withheldLookup", "withheld_lookup"}
+                # An operation the catalog offers resolves too, as the backend's does.
+                else ToolSpec(
+                    name="lookup", description="An operation.", parameters={}, grant="grant"
+                )
+                if json["name"] == "lookup"
                 else None
             )
             return httpx2.Response(200, request=request, json=resolved.model_dump(mode="json"))
@@ -263,6 +275,7 @@ def backend_calls(
             kept = KeptTools(
                 digest=str(digest),
                 tools=[
+                    ToolSpec(name="lookup", description="An operation.", parameters={}),
                     ToolSpec(
                         name="withheld_lookup",
                         description="Look up what the catalog leaves out.",
@@ -316,6 +329,8 @@ async def _run(
     thread_id: str,
     context: dict[str, object],
     messages: list[tuple[str, str]] | None = None,
+    *,
+    async_subagent: str | None = None,
 ) -> CompiledStateGraph:
     graph = await compile_managed_agent_async(
         agent.agent,
@@ -325,6 +340,7 @@ async def _run(
         ),
         report_telemetry=False,
         async_subagent_graphs=_WORKERS,
+        async_subagent=async_subagent,
     )
     config = _thread(thread_id)
     config["configurable"] = {**config.get("configurable", {}), **context}
@@ -390,7 +406,7 @@ async def test_cached_graph_starts_each_native_root_with_ordinary_owner_metadata
     monkeypatch.setattr(
         agent,
         "_DEFAULT_MODEL",
-        GenericFakeChatModel(messages=iter([AIMessage(content="done")] * 3)),
+        GenericFakeChatModel(messages=iter([AIMessage(content="done")] * 4)),
     )
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("LANGSMITH_API_KEY", "test")
@@ -413,9 +429,14 @@ async def test_cached_graph_starts_each_native_root_with_ordinary_owner_metadata
             context = _context("reviewer", f"owner-{index}", catalog)
             context["owner_ls_user_id"] = owner
             graphs.append(await _run(store, f"owner-{index}", context))
+        worker = _context("agent", "worker-grant", _catalog("lookup", "grant"))
+        worker["__worker_grant"] = worker.pop("__run_token")
+        worker["owner_ls_user_id"] = "alice"
+        worker["__owner_group_stamps"] = {"owner_ls_group_eng": True}
+        await _run(store, "worker", worker, async_subagent="general-purpose")
     assert graphs[0].nodes["model"] is graphs[1].nodes["model"]
     roots = [run for run in created if not run.get("parent_run_id")]
-    assert len(roots) == 3
+    assert len(roots) == 4
     owners = []
     origins = []
     for run in roots:
@@ -423,8 +444,11 @@ async def test_cached_graph_starts_each_native_root_with_ordinary_owner_metadata
         assert isinstance(extra, dict)
         owners.append(extra["metadata"].get("owner_ls_user_id"))
         origins.append(extra["metadata"].get("origin"))
-    assert owners == ["alice", "bob", None]
-    assert origins == ["github", "dashboard", "schedule"]
+    assert owners == ["alice", "bob", None, "alice"]
+    assert origins == ["github", "dashboard", "schedule", "automation"]
+    worker_extra = roots[-1]["extra"]
+    assert isinstance(worker_extra, dict)
+    assert worker_extra["metadata"]["owner_ls_group_eng"] is True
 
 
 async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
@@ -1534,16 +1558,20 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
     ]
 
 
+@pytest.mark.parametrize("mode", ["code", "traditional"])
+@pytest.mark.parametrize("wrong_mode", [False, True])
 async def test_code_only_search_and_files_are_hidden_but_callable(
-    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, mode: str, wrong_mode: bool
 ) -> None:
     offered: list[set[str]] = []
+    listed: list[list[str]] = []
     outputs: list[str] = []
 
     def bind(
         model: GenericFakeChatModel, tools: list[BaseTool], **kwargs: object
     ) -> GenericFakeChatModel:
-        offered.append({tool.name for tool in tools})
+        listed.append([tool.name for tool in tools])
+        offered.append(set(listed[-1]))
         return model
 
     original = GenericFakeChatModel._agenerate
@@ -1552,6 +1580,17 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
         model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
     ) -> ChatResult:
         outputs.extend(message.text for message in messages if isinstance(message, ToolMessage))
+        if mode == "traditional" and not wrong_mode and messages[-1].name == "search_tools":
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[ToolCall(name="withheld_lookup", args={}, id="found")],
+                        )
+                    )
+                ]
+            )
         return await original(model, messages)
 
     monkeypatch.setattr(GenericFakeChatModel, "bind_tools", bind)
@@ -1561,21 +1600,48 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
         "_DEFAULT_MODEL",
         _calling(
             ToolCall(
+                name="ls" if mode == "code" else "eval",
+                args={"path": "/"} if mode == "code" else {"code": "1 + 1"},
+                id="wrong",
+            )
+            if wrong_mode
+            else ToolCall(
                 name="eval",
                 args={
                     "code": 'console.log(await tools.searchTools({query: "lookup"})); console.log(await tools.ls({path: "/"}));'
                 },
                 id="code",
             )
+            if mode == "code"
+            else ToolCall(name="search_tools", args={"query": "withheld_lookup"}, id="direct")
         ),
     )
     catalog = _catalog("lookup", "grant").model_copy(
-        update={"code_only": ["lookup", "search_tools", "ls"], "search_tools": True}
+        update={
+            "tool_mode": mode,
+            "tool_set": f"tool-mode-{mode}",
+            "code_only": ["lookup", "search_tools", "ls"] if mode == "code" else [],
+            "search_tools": True,
+        }
     )
     await _run(InMemoryStore(), "forced", _context("agent", "forced", catalog))
-    assert offered and all(not names & {"lookup", "search_tools", "ls"} for names in offered)
-    assert all("eval" in names for names in offered)
-    # A catalog naming no tool set finds nothing, and asks the backend nothing.
+    assert offered
+    # A search that also finds an operation the run already offers lists it once.
+    assert all(len(names) == len(set(names)) for names in listed)
+    if mode == "code":
+        assert all(not names & {"lookup", "search_tools", "ls"} for names in offered)
+    else:
+        assert all({"lookup", "search_tools", "ls"} <= names for names in offered)
+        assert "withheld_lookup" not in offered[0]
+        assert ("withheld_lookup" in offered[-1]) == (not wrong_mode)
+    assert all(("eval" in names) == (mode == "code") for names in offered)
+    if wrong_mode:
+        assert any("Error:" in output for output in outputs)
+    elif mode == "traditional":
+        assert any(
+            hook == "operation" and operation == "withheld_lookup:found-grant"
+            for hook, _, operation in backend_calls
+        )
     assert not any(hook == "search_tools" for hook, _, _ in backend_calls)
     assert outputs and not any(
         "TypeError" in output or "ReferenceError" in output for output in outputs

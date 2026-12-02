@@ -15,9 +15,8 @@ import {
 } from "@langchain/macaw-components/DropdownMenu"
 import { IconButton } from "@langchain/macaw-components/IconButton"
 import { Skeleton } from "@/components/Skeleton"
-import { Spinner, SpinnerIcon } from "@langchain/macaw-components/Spinner"
+import { Spinner } from "@langchain/macaw-components/Spinner"
 import { TooltipProvider } from "@langchain/macaw-components/Tooltip"
-import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/ssr/DownloadSimple"
 import { FolderIcon } from "@phosphor-icons/react/dist/ssr/Folder"
 import { FolderOpenIcon } from "@phosphor-icons/react/dist/ssr/FolderOpen"
 import { PushPinSlashIcon } from "@phosphor-icons/react/dist/ssr/PushPinSlash"
@@ -29,7 +28,6 @@ import {
 } from "@tanstack/react-query"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
-import type { DesktopUpdateState } from "@/desktop"
 import type { SessionUser } from "@/lib/api"
 import { useProfile } from "@/lib/profile"
 import type {
@@ -113,6 +111,7 @@ import {
   pinnedThreadShortcuts,
 } from "@/features/agents/lib/sidebarThreads"
 import {
+  type AppCommand,
   useAppCommandControls,
   useRegisterAppCommands,
 } from "@/lib/appCommands"
@@ -238,24 +237,6 @@ export function AgentsSidebar({
   const newThreadShortcut = useShortcutLabel(
     isDesktop ? "mod+n" : "mod+shift+o"
   )
-  const [updateState, setUpdateState] = useState<DesktopUpdateState>({
-    status: "idle",
-  })
-  useEffect(() => {
-    if (!desktop) return
-    void desktop.getUpdateState().then(setUpdateState)
-    return desktop.onUpdateState(setUpdateState)
-  }, [desktop])
-  const installUpdate = useCallback(async () => {
-    if (!desktop || updateState.status !== "ready") return
-    const readyState = updateState
-    setUpdateState({ ...readyState, status: "installing" })
-    if (await desktop.installUpdate().catch(() => false)) return
-    setUpdateState((current) =>
-      current.status === "installing" ? readyState : current
-    )
-  }, [desktop, updateState])
-  const updateInstalling = updateState.status === "installing"
   const repoMode = prefs.organize === "repo"
   const includeAutomations =
     prefs.filters.includeAutomations ||
@@ -386,9 +367,10 @@ export function AgentsSidebar({
   const allItems = [...pinnedItems, ...threadItems]
   const filteredPinnedItems = filterThreads(
     pinnedItems,
-    { ...prefs.filters, includeResolved: true },
+    prefs.filters,
     activeThreadId,
-    user.user_id
+    user.user_id,
+    { keepTopLevel: true }
   )
   const hydrateRepoThreads = (threads: Array<AgentThread>) => {
     const items = threads
@@ -560,6 +542,77 @@ export function AgentsSidebar({
         },
       ]
 
+  // Steps through the thread rows the sidebar shows. While the open conversation's row is
+  // hidden in a collapsed section, or the sidebar is closed, it keeps its place in pinned
+  // and recent order instead, and with the sidebar open still lands only on shown rows.
+  const stepThread = (delta: -1 | 1) => {
+    const viewport = scrollViewport.current
+    // Section links such as Skills also carry aria-current; only thread rows count.
+    const links = Array.from(
+      viewport?.querySelectorAll<HTMLElement>(
+        'a[data-selectable-thread], a[aria-current="page"]'
+      ) ?? []
+    ).filter((link) => link.dataset.selectableThread || !link.closest("nav"))
+    const shown = new Set(links.map((link) => link.dataset.selectableThread))
+    const activeLink = links.findIndex(
+      (link) =>
+        link.getAttribute("aria-current") === "page" ||
+        (focusedThreadId !== undefined &&
+          link.dataset.selectableThread === focusedThreadId)
+    )
+    const items = [...filteredPinnedItems, ...recents]
+    const itemIndex = items.findIndex((item) =>
+      sidebarItemContains(item, activeKey)
+    )
+    const byRows = viewport !== null && (activeLink >= 0 || itemIndex < 0)
+    const ids = byRows
+      ? links.map((link) => link.dataset.selectableThread)
+      : items.map((item) => item.id)
+    const index = byRows ? activeLink : itemIndex
+    let target: string | undefined
+    for (
+      let i = index < 0 ? (delta > 0 ? 0 : ids.length - 1) : index + delta;
+      i >= 0 && i < ids.length;
+      i += delta
+    ) {
+      const id = ids[i]
+      if (id && (viewport === null || shown.has(id))) {
+        target = id
+        break
+      }
+    }
+    if (target) openThread(target)
+    else if (
+      delta > 0 &&
+      recentsQuery.hasMore &&
+      !recentsQuery.isFetchingNextPage
+    )
+      recentsQuery.fetchNextPage()
+  }
+  const stepThreadRef = useRef(stepThread)
+  useEffect(() => {
+    stepThreadRef.current = stepThread
+  })
+  const [threadNavigationCommands] = useState<ReadonlyArray<AppCommand>>(() => [
+    {
+      id: "previous-thread",
+      label: "Previous thread",
+      shortcuts: ["mod+alt+arrowup"],
+      enableInFormFields: true,
+      group: "Navigation",
+      run: () => stepThreadRef.current(-1),
+    },
+    {
+      id: "next-thread",
+      label: "Next thread",
+      shortcuts: ["mod+alt+arrowdown"],
+      enableInFormFields: true,
+      group: "Navigation",
+      run: () => stepThreadRef.current(1),
+    },
+  ])
+  useRegisterAppCommands(threadNavigationCommands)
+
   const renderRow = (
     item: SidebarThreadItem,
     { live, indent = false, hidden = false, onActive }: SidebarRowOptions = {}
@@ -679,7 +732,7 @@ export function AgentsSidebar({
             onToggleCollapsed={() => toggleSectionCollapsed(group.key)}
             menu={
               index === 0 && (
-                <SidebarSectionMenu label="Recents options">
+                <SidebarSectionMenu label="Recent options">
                   {viewMenuItems}
                 </SidebarSectionMenu>
               )
@@ -973,28 +1026,6 @@ export function AgentsSidebar({
               className="w-full"
             >
               Sign in for cloud mode
-            </Button>
-          )
-        }
-        action={
-          (updateState.status === "ready" || updateInstalling) && (
-            <Button
-              color="primary"
-              size="md"
-              title={
-                updateInstalling ? "Installing update…" : "Restart to update"
-              }
-              aria-label={
-                updateInstalling ? "Installing update" : "Restart to update"
-              }
-              disabled={updateInstalling}
-              onClick={() => void installUpdate()}
-              leftDecorator={
-                updateInstalling ? SpinnerIcon : DownloadSimpleIcon
-              }
-              className="shrink-0 rounded-full"
-            >
-              {updateInstalling ? "Installing…" : "Restart to update"}
             </Button>
           )
         }
@@ -1455,7 +1486,7 @@ export function AgentsShell({
 
   return (
     <SidebarLayoutProvider value={layout}>
-      <TooltipProvider delayDuration={500} skipDelayDuration={100}>
+      <TooltipProvider>
         <SidebarRowHoverProvider>
           <div className="agents-ui flex h-svh overflow-hidden bg-surface-level-1">
             <AgentsSidebar

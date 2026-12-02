@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from typing import Literal
 
 import jwt
 import pytest
@@ -34,6 +35,8 @@ from openswe.agent_api.tokens import (
     verify_worker_grant,
 )
 from openswe.input_messages import human_input
+from openswe.run_auth import RunAuth, RunPerson
+from openswe.run_config import RunConfig
 from openswe.sandboxes.managed import ManagedSandbox
 from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions
 from openswe.sandboxes.tool_runtime import ToolSurface
@@ -203,6 +206,7 @@ def test_a_tools_parameters_are_worked_out_once_while_it_lives() -> None:
     assert key not in tool_runtime._parameters_of
 
 
+@pytest.mark.usefixtures("registry_db")
 async def test_an_agent_turn_is_prepared_from_its_token_and_its_start_recorded_off_its_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -277,9 +281,6 @@ async def test_an_agent_turn_is_prepared_from_its_token_and_its_start_recorded_o
     bound.assert_awaited_once_with("thread-1", "sandbox-1", open_error=None)
     updated.assert_not_awaited()
     usage.assert_not_awaited()
-    assert prepared["notices"] == []
-    queued = MagicMock()
-    monkeypatch.setattr(run_calls, "queue_run_notice", queued)
 
     await TokenRun.answer(
         parts,
@@ -291,12 +292,10 @@ async def test_an_agent_turn_is_prepared_from_its_token_and_its_start_recorded_o
             "model_id": "openai:gpt-6.1-sol",
             "effort": "high",
             "model_route": "default",
-            "notices": prepared["notices"],
             "sender": prepared["sender"],
         },
     )
 
-    queued.assert_not_called()
     [metadata] = [call.kwargs["metadata"] for call in updated.await_args_list]
     assert metadata["model"] == "openai:gpt-6.1-sol"
     assert metadata["model_route"] == "default"
@@ -339,7 +338,7 @@ async def test_a_run_still_opening_its_sandbox_prepares_without_it_and_binds_it_
     from openswe.agent_api import agent, run_calls, run_sandbox
     from openswe.agent_api.tokens import AgentTurnSettings, RunSettings
     from openswe.prompt import SystemPrompt
-    from openswe.sandboxes.state import SandboxUnreachableError
+    from openswe.sandboxes.errors import SandboxUnreachableError
 
     def never_reached(thread_id: str) -> object:
         raise AssertionError("Preparing a turn never reaches a sandbox MDA is still opening")
@@ -473,30 +472,15 @@ async def test_a_runs_task_context_is_worked_out_as_it_starts_and_a_cancelled_wo
 async def test_a_batch_of_reports_claims_keeps_and_writes_its_reports_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each report is recorded in order, but the batch's keys are claimed and kept, and
-    what its reports queued written, once for the batch rather than once per report."""
+    """Each report is recorded in order, but the batch's keys are claimed and kept once
+    for the batch rather than once per report."""
     from runtime_api.loop import TOOL_STARTED, ToolCallReport
     from runtime_api.reports import Reports, ReportsTaken, item
 
     from openswe.database import postgres
 
-    heard: list[str] = []
-
-    class Recorder(AgentMiddleware):
-        async def aresume_run(self, state: object, runtime: object) -> None:
-            heard.append("resumed")
-
-        async def aflush_run(self, runtime: object) -> None:
-            heard.append("written")
-
-        async def atool_started(self, tool_call: dict, message_id: str | None) -> None:
-            heard.append(f"started {tool_call['id']}")
-
-        async def atool_finished(self, result: object) -> None:
-            raise AssertionError("No result was reported")
-
     class Kind(RunKind):
-        reporters = (Recorder(),)
+        reporters = ()
 
     transactions = 0
     transaction = postgres.transaction
@@ -527,15 +511,48 @@ async def test_a_batch_of_reports_claims_keeps_and_writes_its_reports_once(
     # Delivered again, it answers from what was kept, read as its keys are claimed.
     assert transactions == 3
     assert first == again == ReportsTaken(replies=[{}, {}, {}])
-    assert heard == [
-        "resumed",
-        "started call-0",
-        "resumed",
-        "started call-1",
-        "resumed",
-        "started call-2",
-        "written",
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_a_threads_own_subagents_are_kept_for_its_sidebar_row() -> None:
+    from langchain_core.messages import ToolMessage, message_to_dict
+    from runtime_api.loop import ToolCallReport, ToolResultReport
+
+    from openswe.threads import index
+    from openswe.threads.subagents import ThreadSubagents
+
+    await index.create(RUN.thread_id, runtime="mda", metadata={"source": "dashboard"})
+    kind = AgentKind()
+    task = {"description": "Audit the login flow\nin detail", "subagent_type": "general"}
+    for name, call_id, namespace in [
+        ("task", "call-1", []),
+        ("task", "call-2", []),
+        # A subagent's own subagent, and any other tool, stay off the sidebar.
+        ("task", "call-3", ["call-1"]),
+        ("ls", "call-4", []),
+    ]:
+        report = ToolCallReport(
+            run_id="run-1", name=name, arguments=task, tool_call_id=call_id, namespace=namespace
+        )
+        await TokenRun.answer(kind, RUN, "tool_started", report.model_dump(mode="json"))
+    failed = ToolMessage(content="boom", tool_call_id="call-2", status="error")
+    finished = ToolResultReport(
+        run_id="run-1",
+        name="task",
+        arguments=task,
+        tool_call_id="call-2",
+        result=message_to_dict(failed),
+    )
+    await TokenRun.answer(kind, RUN, "tool_result", finished.model_dump(mode="json"))
+
+    thread = await index.get(RUN.thread_id)
+    assert thread is not None
+    rows = ThreadSubagents.listed(thread.metadata)
+    assert [(r["toolCallId"], r["title"], r["subagentType"], r["status"]) for r in rows] == [
+        ("call-1", "Audit the login flow", "general", "in_progress"),
+        ("call-2", "Audit the login flow", "general", "error"),
     ]
+    assert rows[0]["endedAt"] is None and rows[1]["endedAt"] is not None
 
 
 async def test_an_operation_that_joins_a_task_hands_the_run_its_context(
@@ -913,7 +930,7 @@ async def test_reviewer_tools_get_a_github_token_on_a_replica_that_did_not_prepa
 
 
 @pytest.mark.usefixtures("registry_db")
-async def test_reviewer_runs_record_transcript_model_and_usage(
+async def test_reviewer_runs_record_model_and_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import AsyncMock, MagicMock
@@ -925,7 +942,6 @@ async def test_reviewer_runs_record_transcript_model_and_usage(
     from openswe.agent_api.reviewer import ReviewerKind
     from openswe.database import analytics
     from openswe.sandboxes.managed import ManagedSandbox
-    from openswe.transcript.snapshot import load_snapshot
 
     monkeypatch.setattr(analytics, "_WORKSPACE_ID", None)
     await analytics.load_workspace()
@@ -941,7 +957,6 @@ async def test_reviewer_runs_record_transcript_model_and_usage(
         "update",
         AsyncMock(side_effect=lambda _id, update: metadata.update(update)),
     )
-    monkeypatch.setattr("openswe.middleware.transcript.get_client", lambda: client)
     monkeypatch.setattr(reviewer, "prepare_reviewer_run", AsyncMock(return_value={}))
     monkeypatch.setattr(ManagedSandbox, "for_thread", AsyncMock(return_value=_MANAGED))
     monkeypatch.setattr(RunSandbox, "git_identity", AsyncMock(return_value=GitIdentity()))
@@ -964,9 +979,6 @@ async def test_reviewer_runs_record_transcript_model_and_usage(
     await TokenRun.answer(parts, run, "run_ended", {"run_id": run_id})
 
     assert metadata["agent_kind"] == "reviewer" and metadata["model"]
-    snapshot = await load_snapshot(thread_id)
-    assert snapshot is not None and snapshot.turns[0].state == "completed"
-    assert snapshot.messages[-1].usage["invocation_id"] == run_id
     assert schedule.await_args.args[0]["invocation_id"] == run_id
 
 
@@ -1206,8 +1218,11 @@ async def test_an_integration_code_cannot_call_is_still_left_to_search() -> None
     assert catalog.search_tools
 
 
+@pytest.mark.parametrize("tool_mode", [None, "code", "traditional"])
 async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
-    monkeypatch: pytest.MonkeyPatch, registry_db: None
+    monkeypatch: pytest.MonkeyPatch,
+    registry_db: None,
+    tool_mode: Literal["code", "traditional"] | None,
 ) -> None:
     """Seldom-needed tools go to MDA's code mode, not the model's schemas; the graph's own stays here.
 
@@ -1243,6 +1258,7 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
                 **config.get("metadata", {}),
                 "user_model_choice": "anthropic:claude-opus-5-5",
                 "user_effort_choice": "high",
+                "proactive_review": "checking_in",
             }
             search = integration("mcp_search")
             search.metadata = {
@@ -1263,7 +1279,8 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
                     "excluded_tool",
                 )
             ]
-            surface.code_mode = True
+            surface.tool_mode = tool_mode
+            surface.code_mode = tool_mode != "traditional"
             surface.excluded = frozenset({"grep", "glob", "excluded_tool"})
             surface.delegates = True
             surface.model_call_limit = 20
@@ -1286,6 +1303,9 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     metadata = catalog["trace_metadata"]
     assert isinstance(metadata, dict)
     assert metadata["LANGSMITH_AGENT_VERSION"] == "current-backend-sha"
+    assert metadata["feature_flags"]["instance"]["model_routing_enabled"] is True
+    assert metadata["feature_flags"]["instance"]["model_routing_split"] is False
+    assert "personal" not in metadata["feature_flags"]
     assert metadata["ls_git_repo"] == "acme/widgets"
     # Traces split by the thread's visibility.
     assert metadata["visibility"] == "private"
@@ -1294,7 +1314,17 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
         "anthropic:claude-opus-5-5",
         "high",
     )
-    assert catalog["trace_tags"] == ["model_routing:inactive", "model_experiment:performance"]
+    # Proactive check-ins can be found in traces.
+    assert metadata["proactive_review"] == "checking_in"
+    assert catalog["trace_tags"] == [
+        "model_routing:inactive",
+        "model_experiment:performance",
+        *([f"tool_mode:{tool_mode}"] if tool_mode else []),
+    ]
+    if tool_mode:
+        assert (metadata["tool_mode_experiment"], metadata["tool_mode"]) == ("v1", tool_mode)
+    else:
+        assert "tool_mode_experiment" not in metadata
     assert (metadata["model_routing"], metadata["model_experiment"]) == ("inactive", "performance")
     operations = catalog["operations"]
     assert isinstance(operations, list)
@@ -1327,17 +1357,30 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
         "search_tools",
         "write_file",
     ]
-    assert catalog["code_only"] == ["manage_thread"]
+    assert catalog["code_only"] == (
+        sorted(["manage_thread", *(name for name in direct_tools if name != "read_file")])
+        if tool_mode == "code"
+        else []
+        if tool_mode == "traditional"
+        else ["manage_thread"]
+    )
     # MDA runs the graph's cap on model calls, such as an incident policy's.
     assert catalog["model_call_limit"] == 20
     # Code mode calls the file and shell tools too, through MDA's own with their checks,
     # but never one the graph excludes.
-    assert catalog["also_from_code"] == direct_tools
+    # The code arm reads files directly too, so an image read reaches the model.
+    assert catalog["also_from_code"] == (
+        direct_tools if tool_mode is None else ["read_file"] if tool_mode == "code" else []
+    )
     assert catalog["search_tools"] is True
     # MDA's search_tools reads as the backend describes it, with how to call what it finds.
     from openswe.prompts import prompt
 
-    assert catalog["search_tools_description"] == prompt("tools/search_tools")
+    assert catalog["search_tools_description"] == (
+        prompt("tools/search_tools_traditional")
+        if tool_mode == "traditional"
+        else prompt("tools/search_tools")
+    )
     # What planning decided for the run rides in its settings, and each operation is
     # granted to the run under its grant id.
     assert started.settings.draft_prs is False
@@ -1364,7 +1407,10 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     index = ToolIndex(kept.tools, kept.excluded)
     # The run's search and code mode reach what its catalog leaves out.
     [match, *_] = [ToolIndex.match(tool) for tool in index.search("mcp search")]
-    assert (match.name, match.code_name) == ("mcp_search", "mcpSearch")
+    assert (match.name, match.code_name) == (
+        "mcp_search",
+        None if tool_mode == "traditional" else "mcpSearch",
+    )
     expected = {
         "connection_name": "lmt",
         "scope": "managed",
@@ -1372,7 +1418,12 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     }
     assert json.dumps(expected, separators=(",", ":")) in match.description
     looked_up = ResolvedTool.model_validate(
-        await TokenRun.answer(parts, started_run, "resolve_tool", {"name": "mcpSearch"})
+        await TokenRun.answer(
+            parts,
+            started_run,
+            "resolve_tool",
+            {"name": "mcp_search" if tool_mode == "traditional" else "mcpSearch"},
+        )
     )
     assert looked_up.tool is not None and looked_up.tool.name == "mcp_search"
     assert RUN.granted("mcp_search", looked_up.tool.grant)
@@ -1392,8 +1443,12 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     # What the graph excludes is never found, so the run cannot call it either.
     assert ResolvedTool.model_validate(unknown).tool is None
 
+    # A run with no code mode has no code names to resolve.
     resolved = index.resolve("mcpSearch")
-    assert resolved is not None and resolved.name == "mcp_search"
+    if tool_mode == "traditional":
+        assert resolved is None
+    else:
+        assert resolved is not None and resolved.name == "mcp_search"
     assert index.resolve("excluded_tool") is None
 
 
@@ -1701,6 +1756,13 @@ async def test_a_worker_grant_only_adopts_a_run_token(
 ) -> None:
     coordinator = RemoteRun(thread_id="coordinator", assistant_id="agent", configurable={})
     grant = sign_worker_grant(WorkerGrant(coordinator=coordinator, request_id="call-1"))
+    assert verify_worker_grant(grant).model_id is None
+    # The model the coordinator picked for its worker rides in the grant, signed.
+    picked = WorkerGrant(
+        coordinator=coordinator, request_id="call-1", model_id="openai:gpt-6.2-sol", effort="high"
+    )
+    verified = verify_worker_grant(sign_worker_grant(picked))
+    assert (verified.model_id, verified.effort) == ("openai:gpt-6.2-sol", "high")
     with pytest.raises(RuntimeTokenError):
         verify_runtime_token(grant)
     with pytest.raises(RuntimeTokenError):
@@ -1719,6 +1781,47 @@ async def test_a_worker_grant_only_adopts_a_run_token(
     # A run token never adopts: only a launched worker's grant does.
     status, _ = await _call_status(monkeypatch, sign_runtime_token(coordinator), "adopt")
     assert status == 404
+
+
+@pytest.mark.parametrize("endpoint", ["prepare", "gateway_credential"])
+async def test_a_call_answers_under_the_auth_its_run_token_signed(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    """The owner check compares with the auth the token signed, also in ``prepare``, which
+    answers in a task of its own so a caller hanging up can cancel it."""
+    from openswe.agent_api import server
+
+    auth = RunAuth(thread_id="t", person=RunPerson(user_id="user-1", github_login="alice"))
+    run = RemoteRun(
+        thread_id="t",
+        assistant_id="agent",
+        configurable={"thread_id": "t", "github_login": "alice"},
+        settings=RunSettings(auth=auth),
+    )
+    seen: list[RunAuth | None] = []
+
+    async def graph(run: RemoteRun, called: str, body: object) -> dict[str, object]:
+        seen.append(RunAuth.current(RunConfig.parse(run.configurable)))
+        return {}
+
+    monkeypatch.setattr(server, "_graphs", lambda: {"agent": graph})
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": f"/agent-api/{endpoint}",
+        "path_params": {"endpoint": endpoint},
+        "headers": [(b"authorization", f"Bearer {sign_runtime_token(run)}".encode())],
+    }
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await server.API(scope, _asgi_receive(b"{}"), send)
+
+    assert sent[0]["status"] == 200
+    assert seen == [auth]
+    assert RunAuth.current(RunConfig.parse(run.configurable)) is None
 
 
 async def test_only_a_body_unlike_its_request_is_refused_and_a_failure_inside_is_logged(
@@ -1771,6 +1874,38 @@ async def test_only_a_body_unlike_its_request_is_refused_and_a_failure_inside_is
     assert "Agent API call failed" in caplog.text
 
 
+async def test_a_launch_grants_the_worker_the_model_its_coordinator_picked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from runtime_api.workers import Launch
+
+    from openswe.agent_api import async_workers
+    from openswe.tasks.service import Delegation
+
+    coordinator = RemoteRun(thread_id="coordinator", assistant_id="agent", configurable={})
+    authorize = AsyncMock(
+        return_value=Delegation(MagicMock(), MagicMock(), "openai:gpt-6.2-sol", "high")
+    )
+    monkeypatch.setattr(async_workers.service, "authorize_async_worker", authorize)
+    monkeypatch.setattr(async_workers.service.Actor, "resolve", AsyncMock(return_value="actor"))
+
+    reply = await async_workers.launch(
+        coordinator,
+        Launch(tool_call_id="call-1", instructions="Review", model_id="openai:gpt-6.2-sol"),
+    )
+
+    authorize.assert_awaited_once_with(
+        "actor", "call-1", "Review", model="openai:gpt-6.2-sol", effort=None
+    )
+    # The model as resolved, effort included, in the reply and the signed grant alike.
+    assert (reply.model_id, reply.effort) == ("openai:gpt-6.2-sol", "high")
+    assert reply.grant is not None
+    grant = verify_worker_grant(reply.grant)
+    assert (grant.model_id, grant.effort) == ("openai:gpt-6.2-sol", "high")
+
+
 async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1789,7 +1924,12 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
         configurable={"github_login": "owner", "source": "slack", "origin": "github"},
         metadata={"origin": "github"},
     )
-    grant = WorkerGrant(coordinator=coordinator, request_id="call-1")
+    grant = WorkerGrant(
+        coordinator=coordinator,
+        request_id="call-1",
+        model_id="google_genai:gemini-4-carbon",
+        effort="high",
+    )
     register = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(async_workers.service, "register_async_worker", register)
     monkeypatch.setattr(
@@ -1821,7 +1961,10 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
     assert starting.await_args.args[1].thread_id == "worker"
     # The settings the worker's run starts with ride in its token.
     assert adopted.settings == RunSettings(draft_prs=True)
-    register.assert_awaited_once_with("actor", "call-1", "worker", "Fix it")
+    # Registered on the model its coordinator picked, whichever side registers it first.
+    register.assert_awaited_once_with(
+        "actor", "call-1", "worker", "Fix it", model="google_genai:gemini-4-carbon", effort="high"
+    )
 
     # Re-adopting after a drain preserves invocation_id and allows empty instructions.
     resumed = await async_workers.adopt(
@@ -2335,3 +2478,39 @@ async def test_an_unindexed_threads_run_names_no_visibility(
     monkeypatch.setattr(run_catalog, "read_thread", missing)
 
     assert await run_catalog.RunCatalog.thread_visibility("t") is None
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_a_tool_results_images_are_kept_once_for_the_state_read_to_link() -> None:
+    import base64
+
+    from langchain_core.messages import ToolMessage, message_to_dict
+    from runtime_api.loop import ToolResultReport
+
+    from openswe.threads import index
+    from openswe.threads.attachments import ThreadAttachments
+
+    shot = b"\x89PNG" + bytes(range(256)) * 32
+    result = ToolMessage(
+        content=[
+            {"type": "text", "text": "Screenshot of the page."},
+            {"type": "image", "base64": base64.b64encode(shot).decode(), "mime_type": "image/png"},
+        ],
+        tool_call_id="shot-1",
+    )
+    report = ToolResultReport(
+        run_id="run-1", name="screenshot", tool_call_id="shot-1", result=message_to_dict(result)
+    )
+    # A report that lands after its thread was deleted keeps nothing.
+    await TokenRun.answer(AgentKind(), RUN, "tool_result", report.model_dump(mode="json"))
+    assert (await ThreadAttachments.of(RUN.thread_id)).listed == {}
+
+    await index.create(RUN.thread_id, runtime="mda", metadata={"source": "dashboard"})
+    # A report delivered again stores nothing new.
+    for _ in range(2):
+        await TokenRun.answer(AgentKind(), RUN, "tool_result", report.model_dump(mode="json"))
+
+    stored = await ThreadAttachments.of(RUN.thread_id)
+    [(key, [copy])] = stored.listed.items()
+    assert key == ("shot-1", 0)
+    assert (copy.mime_type, copy.size) == ("image/png", len(shot))

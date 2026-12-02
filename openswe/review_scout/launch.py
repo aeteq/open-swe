@@ -5,6 +5,7 @@ from typing import ClassVar, Self
 import httpx2
 from langgraph_sdk.errors import NotFoundError
 from pydantic import BaseModel, ValidationError
+from runtime_api.model_errors import is_model_failure_reply
 
 from openswe.dispatch import create_durable_run, dispatch_client
 from openswe.github.http import GitHubError
@@ -14,6 +15,7 @@ from openswe.invocation import new_invocation_id, with_invocation_id
 from openswe.jobs import queue
 from openswe.jobs.queue import Job
 from openswe.prompts import prompt
+from openswe.review.model_access import BlockedReview
 from openswe.run_config import RunConfig
 from openswe.thread_ids import review_scout_thread_id
 from openswe.threads import index, succession
@@ -75,6 +77,7 @@ class _ScoutMessage(BaseModel):
     content: str | list[object] = ""
     tool_call_id: str | None = None
     tool_calls: list[_ToolCall] = []
+    response_metadata: dict[str, object] = {}
 
     def planned(self) -> bool:
         if (
@@ -238,7 +241,11 @@ class ReviewScoutTarget(BaseModel):
         )
 
     async def last_failure(self) -> str | None:
-        """The error that ended the latest scout run on this head, when it failed."""
+        """The error that ended the latest scout run on this head, when it failed.
+
+        A run that couldn't call models (a login to sign in again with, an outage) ends
+        with a reply saying so rather than an error; that reply is the failure too.
+        """
         client = dispatch_client()
         thread_id = await self.current_thread_id()
         try:
@@ -248,14 +255,33 @@ class ReviewScoutTarget(BaseModel):
         if not runs:
             return None
         run = _ScoutRun.model_validate(runs[0])
-        if (
-            run.status not in _FAILED_STATUSES
-            or run.metadata.get(_HEAD_METADATA_KEY) != self.head_sha
-        ):
+        if run.metadata.get(_HEAD_METADATA_KEY) != self.head_sha:
+            return None
+        if run.status == "success":
+            blocked = await BlockedReview.ended(thread_id, run.run_id)
+            if blocked is not None:
+                return (
+                    f"The review scout stopped because {blocked.reason}. "
+                    "Robin will run it again by itself once its model calls get through."
+                )
+            return await self._failure_reply(thread_id)
+        if run.status not in _FAILED_STATUSES:
             return None
         if run.status == "timeout":
             return "The review scout run timed out."
         return await thread_run_error(thread_id) or "The review scout run ended with an error."
+
+    @staticmethod
+    async def _failure_reply(thread_id: str) -> str | None:
+        """The runtime's reply for a model call it couldn't make, when it ended the run."""
+        try:
+            state = _ScoutState.model_validate(await dispatch_client().threads.get_state(thread_id))
+        except NotFoundError:
+            return None
+        last = state.values.messages[-1] if state.values.messages else None
+        if last is None or last.type != "ai" or not is_model_failure_reply(last):
+            return None
+        return last.content if isinstance(last.content, str) and last.content else None
 
     async def start(self, *, origin: str = "automation") -> str:
         """The scout run for this head, started when none is already running.
@@ -269,7 +295,7 @@ class ReviewScoutTarget(BaseModel):
             )
         client = dispatch_client()
         thread_id = await succession.succeed(
-            review_scout_thread_id(self.owner, self.repo, self.pr_number)
+            review_scout_thread_id(self.owner, self.repo, self.pr_number), restart_deleted=True
         )
         await ensure_titled_thread(
             client, thread_id, title=f"Walkthrough: {self.pr_title} #{self.pr_number}"

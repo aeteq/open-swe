@@ -45,10 +45,18 @@ from openswe.input_messages import (
     build_run_input,
 )
 from openswe.invocation import new_invocation_id, resolve_invocation_id, with_invocation_id
+from openswe.run_auth import RunPerson
 from openswe.run_config import RunConfig
 from openswe.source_context import SourceContext
 from openswe.threads.creation import ensure_titled_thread
-from openswe.trace_metadata import ATTRIBUTION_FIELD, BILLING_FIELDS, BILLING_USER_FIELDS, RunOrigin
+from openswe.trace_metadata import (
+    ATTRIBUTION_FIELD,
+    BILLING_FIELDS,
+    BILLING_USER_FIELDS,
+    MODEL_KEY_FIELD,
+    ROBIN_MODEL_KEY,
+    RunOrigin,
+)
 from openswe.ui_invalidations import Topic
 from openswe.users import User
 
@@ -126,8 +134,6 @@ class RunMetadata(BaseModel):
 
 # The server's legacy-named marker for the v3 stream path, which every run turns off.
 V3_STREAMING_CONFIG_KEY = "__event_streaming_v2"
-# Run metadata ``kind`` of a run started only to deliver store leftovers.
-FOLLOW_UP_PICKUP_KIND = "follow_up_pickup"
 #: Names the MDA channel (``linear``, ``github``, ...) that owns a thread or started a
 #: run, in run metadata and in the thread index's metadata alike. The channel answers
 #: in its conversation, failures included, and starts every run on its threads, so the
@@ -356,14 +362,12 @@ def follow_up_configurable(metadata: Mapping[str, Any], thread_id: str) -> dict[
             configurable["user_email" if key == "triggering_user_email" else key] = value
     owner = metadata.get("owner_login")
     if isinstance(owner, str) and owner.startswith("user:"):
-        configurable.update(
-            user_id=owner.removeprefix("user:"),
-            github_linked=False,
-            auth_provider="langsmith",
-            repo_explicitly_none=True,
-        )
-        configurable.pop("github_login", None)
+        RunPerson(user_id=owner.removeprefix("user:"), github_linked=False).configure(configurable)
         configurable.pop("repo", None)
+    elif isinstance(owner, str) and owner and metadata.get("visibility") == "private":
+        # Dashboard threads save no github_login, and a private thread's credentials
+        # are checked against the GitHub-linked owner, so act as them.
+        configurable.setdefault("github_login", owner)
     configurable.update(SourceContext.from_metadata(metadata).dump())
     return configurable
 
@@ -459,7 +463,8 @@ async def prepare_durable_run(
 
     Origin names this trigger, or the captured cause of deferred work, never the thread.
     ``origin`` overrides an execution source inherited from another turn.
-    Reviews are attributed to the PR author; other runs to the config's person.
+    Reviews are attributed to the PR author but call models on Robin's key; other runs are
+    attributed to the config's person.
     A run acts as the config's person (``ACTING_USER_KEY``) only when they started it:
     ``as_sender`` for a message they
     sent from the dashboard, and a channel's own run, which MDA starts as its verified
@@ -484,6 +489,8 @@ async def prepare_durable_run(
         for key in (*BILLING_USER_FIELDS, ATTRIBUTION_FIELD):
             run_metadata.pop(key, None)
         run_metadata.update(billing)
+        # Reviews count as shared spend: attributed to the PR author, paid with Robin's key.
+        run_metadata[MODEL_KEY_FIELD] = ROBIN_MODEL_KEY
     elif (
         channel_of(run_metadata) is not None
         and run_metadata["billing_bucket"] != "user"

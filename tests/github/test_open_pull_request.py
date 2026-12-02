@@ -9,9 +9,17 @@ from runtime_api.operations import PullRequestHead
 
 import openswe.tools.open_pull_request  # noqa: F401
 from openswe.agent_api.git_metadata import collect_pr_targets
+from openswe.routing.store import INTEGRATIONS
 from tests.conftest import serve_threads_from
 
 opr = sys.modules["openswe.tools.open_pull_request"]
+
+# A thread in a public Slack channel; whether Robin listens there is each test's choice.
+_SLACK_CHANNEL = {"source_context": {"slack_thread": {"channel_id": "CASK", "thread_ts": "1.0"}}}
+
+
+def _listens(monkeypatch: pytest.MonkeyPatch, listens: bool) -> None:
+    monkeypatch.setattr(INTEGRATIONS, "listens_to_channel", AsyncMock(return_value=listens))
 
 
 class _FakeRequest:
@@ -300,13 +308,16 @@ def test_person_authored_pr_requires_user_token(monkeypatch: pytest.MonkeyPatch,
     _set_config(
         monkeypatch,
         {"source": "slack", "github_login": "johannes117"},
-        metadata={"visibility": "public", "owner_type": "user", "owner_login": "johannes117"}
+        metadata={
+            "visibility": "public",
+            "owner_type": "user",
+            "owner_login": "johannes117",
+            **_SLACK_CHANNEL,
+        }
         if ask
         else None,
     )
-    monkeypatch.setattr(
-        opr.GitHubCredentialScope, "is_public_listening_channel", AsyncMock(return_value=ask)
-    )
+    _listens(monkeypatch, ask)
 
     from openswe.dashboard import profiles
 
@@ -465,9 +476,7 @@ async def _passthrough_body(body: str, _state: dict[str, Any] | None = None) -> 
 
 
 def _stub_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        opr.GitHubCredentialScope, "is_public_listening_channel", AsyncMock(return_value=False)
-    )
+    _listens(monkeypatch, False)
     monkeypatch.setattr(opr, "private_credential_login", AsyncMock(return_value="test-owner"))
     monkeypatch.setattr(opr, "pr_author_login", AsyncMock(return_value="alice"))
     monkeypatch.setattr(opr, "_resolve_pr_author_token", lambda *_a, **_k: _coro(("tok", "user")))
@@ -782,11 +791,14 @@ def test_an_accountless_ask_request_cannot_borrow_a_participant_or_use_the_app(
     _set_config(
         monkeypatch,
         {"thread_id": "guest-thread", "source": "slack", "background_task_completion": background},
-        metadata={"visibility": "public", "owner_type": "system", "participant_logins": ["bob"]},
+        metadata={
+            "visibility": "public",
+            "owner_type": "system",
+            "participant_logins": ["bob"],
+            **_SLACK_CHANNEL,
+        },
     )
-    monkeypatch.setattr(
-        opr.GitHubCredentialScope, "is_public_listening_channel", AsyncMock(return_value=True)
-    )
+    _listens(monkeypatch, True)
     personal = AsyncMock(return_value="bob-token")
     app = AsyncMock(return_value="app-token")
     monkeypatch.setattr("openswe.dashboard.profiles.get_valid_access_token", personal)
@@ -812,17 +824,19 @@ def test_ask_pr_uses_requesters_authorization(
             "github_login": login,
             "draft_prs": False,
             "background_task_completion": background,
+            "background_requester_id": "22de45b4-a7bf-4da1-a5ff-14d5263b713c"
+            if background
+            else None,
         },
         metadata={
             "visibility": "public",
             "owner_type": "user",
             "owner_login": "alice",
             "participant_logins": ["alice", "bob"],
+            **_SLACK_CHANNEL,
         },
     )
-    monkeypatch.setattr(
-        opr.GitHubCredentialScope, "is_public_listening_channel", AsyncMock(return_value=True)
-    )
+    _listens(monkeypatch, True)
     monkeypatch.setattr(
         "openswe.dashboard.profiles.get_valid_access_token",
         AsyncMock(side_effect={"alice": "alice-token", "bob": "bob-token"}.get),
@@ -876,21 +890,35 @@ def test_ask_pr_uses_requesters_authorization(
 
 @pytest.mark.asyncio
 async def test_link_pr_reads_as_the_thread_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_config(monkeypatch, {"thread_id": "thread-1", "background_task_completion": True})
-    _stub_token(monkeypatch)
-    token = AsyncMock(return_value=("owner-token", "user"))
-    monkeypatch.setattr(opr, "_resolve_pr_author_token", token)
-    monkeypatch.setattr(
-        opr,
-        "_fetch_pr_details",
-        AsyncMock(
-            return_value={
-                "html_url": "https://github.com/langchain-ai/open-swe/pull/3",
-                "number": 3,
-            }
-        ),
+    _set_config(
+        monkeypatch,
+        {
+            "source": "slack",
+            "github_login": "bob",
+            "user_id": "22de45b4-a7bf-4da1-a5ff-14d5263b713c",
+            "slack_option_selection": True,
+        },
+        metadata={
+            "visibility": "public",
+            "owner_type": "user",
+            "owner_login": "alice",
+            **_SLACK_CHANNEL,
+        },
     )
+    _listens(monkeypatch, False)
+    monkeypatch.setattr(opr, "_installation_has_repository", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "openswe.dashboard.profiles.get_valid_access_token",
+        AsyncMock(side_effect={"alice": "owner-token", "bob": "clicker-token"}.get),
+    )
+    fetch = AsyncMock(
+        return_value={
+            "html_url": "https://github.com/langchain-ai/open-swe/pull/3",
+            "number": 3,
+        }
+    )
+    monkeypatch.setattr(opr, "_fetch_pr_details", fetch)
     monkeypatch.setattr(opr, "_record_pr_telemetry", AsyncMock())
     result = await opr.link_pull_request("https://github.com/langchain-ai/open-swe/pull/3")
     assert result["success"] is True
-    token.assert_awaited_once_with()
+    assert fetch.await_args.args[1] == "owner-token"

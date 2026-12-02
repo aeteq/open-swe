@@ -174,6 +174,7 @@ async def publish_review(
             severity_threshold=severity_threshold,
             is_re_review=is_re_review,
             langgraph_run_id=_current_run_id(config),
+            reviewer_run_id=cfg.run_id,
             trace_link_config_override=cfg.review_trace_link_enabled,
             state=state,
             assessment=assessment,
@@ -335,6 +336,7 @@ async def _publish_review_async(
     severity_threshold: Severity,
     is_re_review: bool,
     langgraph_run_id: str | None = None,
+    reviewer_run_id: str | None = None,
     trace_link_config_override: bool | None = None,
     state: dict[str, Any] | None = None,
     assessment: ReviewAssessment | None = None,
@@ -496,7 +498,10 @@ async def _publish_review_async(
             reviewer_thread_id=thread_id, head_sha=head_sha, finding_count=0
         )
         await set_reviewer_thread_metadata(
-            thread_id, last_reviewed_sha=head_sha, last_reviewed_base_sha=base_sha
+            thread_id,
+            last_reviewed_sha=head_sha,
+            last_reviewed_base_sha=base_sha,
+            last_reviewed_run_id=reviewer_run_id,
         )
         await _record_reviewer_usage(
             thread_id=thread_id,
@@ -828,7 +833,10 @@ async def _publish_review_async(
         )
 
     await set_reviewer_thread_metadata(
-        thread_id, last_reviewed_sha=head_sha, last_reviewed_base_sha=base_sha
+        thread_id,
+        last_reviewed_sha=head_sha,
+        last_reviewed_base_sha=base_sha,
+        last_reviewed_run_id=reviewer_run_id,
     )
     await _record_reviewer_usage(
         thread_id=thread_id,

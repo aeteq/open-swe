@@ -25,6 +25,7 @@ from openswe.merge_queue.routes import router as merge_queue_router
 from openswe.notifications.routes import router as notifications_router
 from openswe.page_commands.routes import router as page_commands_router
 from openswe.plugins.routes import router as plugins_router
+from openswe.proactivity.routes import router as proactivity_router
 from openswe.projects.routes import router as projects_router
 from openswe.review.conversation import router as review_conversation_router
 from openswe.review.routes import router as review_router
@@ -35,7 +36,6 @@ from openswe.slack.dashboard_routes import router as slack_router
 from openswe.tasks.routes import router as tasks_router
 from openswe.threads.routes import router as threads_router
 from openswe.trace_flight.routes import router as trace_flight_router
-from openswe.transcript.routes import router as transcript_router
 from openswe.ui_invalidations.routes import router as ui_invalidations_router
 from openswe.users.routes import router as users_router
 from openswe.webhooks.routes import router as event_log_router
@@ -52,6 +52,7 @@ router.include_router(user_instructions_router)
 router.include_router(user_preferences_router)
 router.include_router(options_router)
 router.include_router(profiles_router)
+router.include_router(proactivity_router)
 router.include_router(users_router)
 router.include_router(announcements_router)
 router.include_router(slack_router)
@@ -73,7 +74,6 @@ router.include_router(schedules_router)
 router.include_router(projects_router)
 router.include_router(threads_router)
 router.include_router(tasks_router)
-router.include_router(transcript_router)
 router.include_router(bridge_router)
 router.include_router(ui_invalidations_router)
 router.include_router(plugins_router)

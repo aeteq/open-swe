@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -227,15 +227,13 @@ async def test_worker_text_cannot_close_its_untrusted_boundary(
     assert len(enclosed) == 0
 
 
-async def test_persistence_failure_fails_webhook_after_usage_and_transcript_settlement(
+async def test_persistence_failure_fails_webhook_after_usage_telemetry(
     worker_context: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openswe.tasks import service
 
     finalized = AsyncMock()
-    settled = AsyncMock()
     monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", finalized)
-    monkeypatch.setattr(completion, "_settle_transcript_turn", settled)
     monkeypatch.setattr(service, "notify", AsyncMock(side_effect=ConnectionError("database down")))
     with pytest.raises(ConnectionError, match="database down"):
         await completion.handle_run_completion(
@@ -247,7 +245,6 @@ async def test_persistence_failure_fails_webhook_after_usage_and_transcript_sett
             }
         )
     finalized.assert_awaited_once()
-    settled.assert_awaited_once()
 
 
 async def test_a_worker_run_paused_for_a_person_is_not_reported_as_finished(
@@ -293,7 +290,6 @@ async def test_cancelled_worker_only_reports_interruption_without_restarting_owe
     notify = AsyncMock()
     monkeypatch.setattr(service, "notify", notify)
     monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", AsyncMock())
-    monkeypatch.setattr(completion, "_settle_transcript_turn", AsyncMock())
     result = await completion.handle_run_completion(
         {"thread_id": _WORKER, "run_id": "run", "status": status, "error": "Cancelled"}
     )
@@ -326,8 +322,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     client.threads.get_history.return_value = []
     monkeypatch.setattr(events, "langgraph_client", lambda: client)
     dispatched: list[dict[str, object]] = []
-    attempted_turns: list[object] = []
-    inherited_turn = str(uuid4())
     fail_first_wake = not busy
 
     async def dispatch(thread_id: str, assistant_id: str, **kwargs: object) -> dict[str, str]:
@@ -338,7 +332,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         assert isinstance(config, dict)
         assert config["configurable"]["origin"] == "github"
         assert config["configurable"]["source"] == "slack"
-        attempted_turns.append(config["configurable"]["transcript_turn_id"])
         if fail_first_wake:
             fail_first_wake = False
             raise ConnectionError("temporary dispatch failure")
@@ -353,7 +346,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         "recipient_config",
         AsyncMock(
             return_value={
-                "transcript_turn_id": inherited_turn,
                 "source": "slack",
                 "origin": "slack",
             }
@@ -393,8 +385,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     if busy:
         client.threads.get.return_value = {"status": "idle"}
         monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", AsyncMock())
-        monkeypatch.setattr(completion, "_settle_transcript_turn", AsyncMock())
-        monkeypatch.setattr(completion, "_start_run_for_pending_follow_ups", AsyncMock())
         monkeypatch.setattr(completion, "_handle_successful_run", AsyncMock())
         subscriptions = AsyncMock()
         monkeypatch.setattr(events.EventSubscription, "deliver_to", subscriptions)
@@ -403,8 +393,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         )
         subscriptions.assert_awaited_once_with(_COORDINATOR, "enqueue")
     assert len(dispatched) == 1
-    assert inherited_turn not in attempted_turns
-    assert len(set(attempted_turns)) == len(attempted_turns)
     display = TaskEventMetadata.model_validate(retried.task_event)
     assert display.content == _RESULT
     assert display.status == "success"
@@ -421,7 +409,6 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     assert len(dispatched) == 1
     assert await events.worker_finished(_WORKER, "next-run", "success", payload)
     assert len(dispatched) == 2
-    assert attempted_turns[-1] != attempted_turns[-2]
 
 
 @pytest.mark.parametrize("failure", ["lookup", "dispatch"])
@@ -574,11 +561,11 @@ async def test_repaired_task_thread_checkpoints_owed_messages_once(
     inbox = ThreadInbox(thread_id)
     spec = InboxSpec(events=True)
 
-    taken = await inbox.read("run-1", spec)
+    taken = await inbox.read(spec)
     assert taken.messages[-1]["id"] == f"event-match:{message.id}"
     assert "Check logout too" in taken.messages[-1]["content"]
     await inbox.receive(events=taken.events)
-    assert (await inbox.read("run-1", spec)).messages == []
+    assert (await inbox.read(spec)).messages == []
     async with postgres.session() as session:
         saved = await session.get_one(TaskMessage, message.id)
         assert saved.delivered_at is not None
@@ -641,7 +628,6 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
     monkeypatch.setattr(service, "owned_worker", AsyncMock(return_value=(task, delegation)))
     monkeypatch.setattr(service, "live_runs", live_runs)
     monkeypatch.setattr(service, "worker_status", AsyncMock(return_value={}))
-    monkeypatch.setattr(service, "interrupt_transcript_turns", AsyncMock())
     monkeypatch.setattr(service, "cancel_thread_wakeups", AsyncMock())
 
     await service.control_worker(service.Actor(_COORDINATOR, "owner"), _WORKER, "cancel")
@@ -653,8 +639,9 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
     assert await EventSubscription.for_thread(_WORKER) == []
 
 
+@pytest.mark.parametrize("scoped, wake_budget", [(False, True), (True, True), (True, False)])
 async def test_event_match_run_records_what_woke_the_thread(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, scoped: bool, wake_budget: bool
 ) -> None:
     from openswe.webhooks import event_matches
     from openswe.webhooks.event_matches import EventMatch
@@ -675,6 +662,19 @@ async def test_event_match_run_records_what_woke_the_thread(
         )
         for source, delivery_id in [("sandbox", "monitor-1"), ("github", "ci-done")]
     ]
+    bob, carol = str(uuid4()), str(uuid4())
+    if scoped:
+        owed[0].run_config["background_requester_id"] = bob
+        owed.extend(
+            EventMatch(
+                thread_id=_WORKER,
+                source="sandbox",
+                delivery_id=f"monitor-{number}",
+                content="Command finished",
+                run_config={"thread_id": _WORKER, "background_requester_id": requester},
+            )
+            for number, requester in [(2, carol), (3, bob)]
+        )
     for match in owed:
         match.delivery_attempts = 0
     dispatch = AsyncMock()
@@ -684,8 +684,103 @@ async def test_event_match_run_records_what_woke_the_thread(
     monkeypatch.setattr(EventMatch, "owed", AsyncMock(return_value=owed))
     monkeypatch.setattr(EventMatch, "_pending", AsyncMock(return_value=owed))
     monkeypatch.setattr(event_matches, "create_durable_run", dispatch)
+    monkeypatch.setattr(
+        event_matches.MONITOR_WAKES,
+        "used",
+        AsyncMock(return_value=("human-turn", 0 if wake_budget else 10)),
+    )
+    monkeypatch.setattr(event_matches.MONITOR_WAKES, "record", AsyncMock())
 
-    assert await EventMatch.deliver(_WORKER, "enqueue") is True
-    metadata = dispatch.await_args.kwargs["metadata"]
-    assert metadata["kind"] == "event_match"
-    assert metadata["event_source"] == "github"
+    scopes = [bob, None, carol] if scoped and wake_budget else [None]
+    for scope in scopes:
+        expected = [m for m in owed if m.run_config.get("background_requester_id") == scope]
+        assert await EventMatch.deliver(_WORKER, "enqueue") is True
+        delivered = dispatch.await_args.kwargs
+        metadata = delivered["metadata"]
+        assert metadata["kind"] == "event_match"
+        assert metadata["event_source"] == expected[-1].source
+        assert metadata["event_match_ids"] == [str(match.id) for match in expected]
+        assert delivered["input"]["messages"] == EventMatch.messages(expected)
+        assert delivered["config"]["configurable"].get("background_requester_id") == scope
+        owed[:] = [match for match in owed if match not in expected]
+    assert await EventMatch.deliver(_WORKER, "enqueue") is False
+
+
+@pytest.mark.parametrize("case", ["interrupt", "refused", "uncertain"])
+async def test_event_match_delivery_starts_the_scope_that_can_run(
+    monkeypatch: pytest.MonkeyPatch, case: Literal["interrupt", "refused", "uncertain"]
+) -> None:
+    """An interrupt starts the scope whose event asked for it, not an older one; a scope
+    whose requester is refused does not strand the scopes behind it."""
+    from fastapi import HTTPException
+
+    from openswe.webhooks import event_matches
+    from openswe.webhooks.event_matches import EventMatch
+
+    @asynccontextmanager
+    async def transaction() -> AsyncGenerator[AsyncMock]:
+        yield AsyncMock()
+
+    client = SimpleNamespace(threads=AsyncMock())
+    metadata = {"monitor_wake_generation": "human-turn", "monitor_wake_count": 9}
+    client.threads.get.return_value = {
+        "status": "busy" if case == "interrupt" else "idle",
+        "metadata": metadata,
+    }
+    client.threads.update.side_effect = lambda **kwargs: metadata.update(kwargs["metadata"])
+    monkeypatch.setattr(
+        "openswe.threads.wake_budget.OsweThreadState.get",
+        AsyncMock(return_value=SimpleNamespace(latest_human_message_key="human-turn")),
+    )
+    bob, carol = str(uuid4()), str(uuid4())
+    # Bob's monitor output has waited longest; then Carol's, then a PR that closed.
+    owed = [
+        EventMatch(
+            thread_id=_WORKER,
+            source=source,
+            delivery_id=delivery_id,
+            content="happened",
+            run_config={"thread_id": _WORKER}
+            | ({"background_requester_id": requester} if requester else {}),
+        )
+        for source, delivery_id, requester in [
+            ("sandbox", "monitor-bob", bob),
+            ("sandbox", "monitor-carol", carol),
+            ("github", "pr-closed", None),
+        ]
+    ]
+    for match in owed:
+        match.delivery_attempts = 0
+    started: list[str] = []
+
+    async def dispatch(*_: object, **kwargs: object) -> None:
+        metadata = kwargs["metadata"]
+        assert isinstance(metadata, dict)
+        [match_id] = metadata["event_match_ids"]
+        delivery = next(match.delivery_id for match in owed if str(match.id) == match_id)
+        if delivery == "monitor-bob":
+            if case == "refused":
+                raise HTTPException(403, "your GitHub account is not authorized")
+            if case == "uncertain":
+                raise TimeoutError("Run creation response lost")
+        started.append(delivery)
+
+    monkeypatch.setattr(postgres, "transaction", transaction)
+    monkeypatch.setattr(postgres, "session", transaction)
+    monkeypatch.setattr(event_matches, "dispatch_client", lambda: client)
+    monkeypatch.setattr(EventMatch, "owed", AsyncMock(return_value=owed))
+    monkeypatch.setattr(EventMatch, "_pending", AsyncMock(return_value=owed))
+    monkeypatch.setattr(event_matches, "create_durable_run", dispatch)
+
+    if case == "interrupt":
+        assert await EventMatch.deliver(_WORKER, "interrupt", interrupting={None}) is True
+        assert started == ["pr-closed"]
+    elif case == "uncertain":
+        with pytest.raises(TimeoutError, match="Run creation response lost"):
+            await EventMatch.deliver(_WORKER, "enqueue")
+        assert started == []
+        assert (await event_matches.MONITOR_WAKES.used(client, _WORKER))[1] == 10
+    else:
+        assert await EventMatch.deliver(_WORKER, "enqueue") is True
+        assert started == ["monitor-carol"]
+        assert (await event_matches.MONITOR_WAKES.used(client, _WORKER))[1] == 10

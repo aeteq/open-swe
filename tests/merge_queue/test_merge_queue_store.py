@@ -1743,6 +1743,7 @@ async def test_native_partial_batches_obey_collection_without_expiring_backlog(
         "batch_deadline",
         "rewound_main",
         "deferred",
+        "reordered",
     ],
 )
 async def test_native_success_cannot_authorize_stale_or_paused_work(queue, fault):
@@ -1754,7 +1755,7 @@ async def test_native_success_cannot_authorize_stale_or_paused_work(queue, fault
         lease,
         policy=policy,
         trust="trusted-policy",
-        allow_main_advance=fault in {"rewound_main", "deferred"},
+        allow_main_advance=fault in {"review", "reordered", "rewound_main", "deferred"},
     )
     assert work is not None
     await queue.bind_validation_run(work.attempt.id, 42, lease)
@@ -1788,6 +1789,8 @@ async def test_native_success_cannot_authorize_stale_or_paused_work(queue, fault
                 )
             }
         )
+    elif fault == "reordered":
+        snapshot = native_snapshot((2, 1, 3))
     elif fault == "base":
         snapshot = native_snapshot(main="f" * 40)
     elif fault == "pause":
@@ -1820,6 +1823,18 @@ async def test_native_success_cannot_authorize_stale_or_paused_work(queue, fault
     assert not await queue.authorize_native_result(
         work, snapshot, lease, main_advance_from="a" * 40 if fault == "deferred" else None
     )
+    if fault in {"review", "reordered"}:
+        await queue.prepare_native_validation(
+            snapshot,
+            600,
+            lease,
+            policy=policy,
+            trust="trusted-policy",
+            allow_main_advance=True,
+            main_advance_from=work.batch.base_sha,
+            recovery_enabled=True,
+        )
+        assert (await queue.history(work.batch.id)).batch.state == "invalidated"
 
 
 @pytest.mark.parametrize(
@@ -2774,8 +2789,26 @@ class TestNativeRecovery:
             work, advanced, lease, main_advance_from=work.batch.base_sha
         )
 
-    async def test_retry_is_fresh_idempotent_and_keeps_budgets(self, queue):
-        policy, lease, _, snapshot, work, proposal = await self.failed(queue)
+    @pytest.mark.parametrize("main_advanced", [False, True])
+    async def test_retry_is_fresh_idempotent_and_keeps_budgets(self, queue, main_advanced):
+        policy, lease, _, snapshot, work, proposal = await self.failed(
+            queue, allow_main_advance=main_advanced
+        )
+        if main_advanced:
+            snapshot = native_snapshot((1, 2, 3, 4, 5, 6), main="d" * 40)
+        assert (
+            await queue.prepare_native_validation(
+                snapshot,
+                600,
+                lease,
+                policy=policy,
+                trust="trusted-policy",
+                allow_main_advance=main_advanced,
+                recovery_enabled=True,
+                main_advance_from=work.batch.base_sha if main_advanced else None,
+            )
+            is None
+        )
         saved = await queue.decide_native_recovery(
             proposal, "recovery-thread", snapshot, lease, trust="trusted-policy"
         )
@@ -2784,13 +2817,20 @@ class TestNativeRecovery:
         restarted = await MergeQueue.load(queue.id, queue.bound_routing_id)
         assert restarted is not None
         retry = await restarted.prepare_native_validation(
-            snapshot, 600, lease, policy=policy, trust="trusted-policy"
+            snapshot,
+            600,
+            lease,
+            policy=policy,
+            trust="trusted-policy",
+            allow_main_advance=main_advanced,
+            recovery_enabled=True,
+            main_advance_from=work.batch.base_sha if main_advanced else None,
         )
         assert retry is not None and retry.dispatch
         assert retry.request.attempt_id != work.request.attempt_id
-        assert retry.request.candidate_sha == work.request.candidate_sha
+        assert retry.request.candidate_sha == list(snapshot.candidates)[2]
         assert retry.request.expected_jobs == work.request.expected_jobs
-        assert retry.request.workflow_sha == work.request.workflow_sha
+        assert retry.request.workflow_sha == snapshot.main_sha
         assert retry.attempt.number == 2 and retry.batch.deadline == work.batch.deadline
         assert retry.batch.max_attempts == work.batch.max_attempts
         assert retry.batch.max_plans == work.batch.max_plans
@@ -2908,6 +2948,7 @@ class TestNativeRecovery:
             "multi_removed",
             "multi_partial",
             "mergeability_refreshed",
+            "review_threads_changed",
             "head_changed_during_checks",
             "lost_response",
             "publication_timeout",
@@ -2962,6 +3003,13 @@ class TestNativeRecovery:
                 node["pull"]["mergeable"] = "MERGEABLE"
                 if outcome == "head_changed_during_checks":
                     node["pull"]["head_sha"] = "f" * 40
+            current = NativeQueueSnapshot.model_validate(data)
+        elif outcome == "review_threads_changed":
+            data = snapshot.model_dump()
+            data["queue"]["entries"]["nodes"][-1]["pull"]["review_threads"] = {
+                "nodes": [{"resolved": False}],
+                "has_next": False,
+            }
             current = NativeQueueSnapshot.model_validate(data)
         repo.native_queue = AsyncMock(
             side_effect=[current, snapshot if outcome == "publication_timeout" else after]
@@ -3055,6 +3103,7 @@ class TestNativeRecovery:
                 trust="trusted-policy",
                 allow_main_advance=True,
                 main_advance_from=snapshot.main_sha,
+                recovery_enabled=True,
             )
             assert replacement is not None and replacement.request.workflow_sha == after.main_sha
             assert replacement.batch.id == work.batch.id
@@ -3582,7 +3631,19 @@ async def test_operator_controls_preserve_active_batch_and_reject_stale_changes(
     assert current.paused and current.recovery_pause_id is None
 
 
-@pytest.mark.parametrize("state", ["CONFLICTING", "UNKNOWN", "MERGEABLE", "stack", "paused"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "CONFLICTING",
+        "UNKNOWN",
+        "MERGEABLE",
+        "stack",
+        "paused",
+        "REVIEW_REQUIRED",
+        "CHANGES_REQUESTED",
+        "unresolved_threads",
+    ],
+)
 async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
     from openswe.jobs import queue as jobs
     from tests.merge_queue.test_queue_controller import native_response
@@ -3591,7 +3652,18 @@ async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
     response = native_response((1,), "a" * 40)
     entry = response["mergeQueue"]["entries"]["nodes"][0]
     entry["pullRequest"].update(
-        mergeable="CONFLICTING" if state == "stack" else state,
+        reviewDecision=state if state in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"} else "APPROVED",
+        reviewThreads={
+            "nodes": [{"isResolved": state != "unresolved_threads"}],
+            "pageInfo": {"hasNextPage": False},
+        },
+        mergeable=(
+            state
+            if state in {"CONFLICTING", "UNKNOWN", "MERGEABLE"}
+            else "CONFLICTING"
+            if state == "stack"
+            else "MERGEABLE"
+        ),
         baseRefName="lower-pr" if state == "stack" else "main",
     )
     snapshot = NativeQueueSnapshot.model_validate(response)
@@ -3610,16 +3682,22 @@ async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
     queue = await MergeQueue.load(queue.id, queue.bound_routing_id)
     assert queue is not None
     await worker._schedule_conflict(queue, snapshot, lease)
-    key = f"merge-queue-conflict:{queue.id}:{entry['id']}:{entry['pullRequest']['headRefOid']}:{snapshot.main_sha}"
+    reason = "conflict" if state == "CONFLICTING" else state.lower()
+    key = f"merge-queue-{reason}:{queue.id}:{entry['id']}:{entry['pullRequest']['headRefOid']}:{snapshot.main_sha}"
     job = await jobs.get(key)
-    if state != "CONFLICTING":
+    if state in {"UNKNOWN", "MERGEABLE", "stack", "paused"}:
         assert job is None
         await queue.release(lease)
         return
     assert job is not None
+    payload = QueueJob.model_validate(job.payload)
+    assert payload.conflict is not None
+    if reason != "conflict":
+        assert job.due_at == payload.conflict.expires_at - timedelta(minutes=4)
+        assert await jobs.claim_due(1) == []
     await worker._schedule_conflict(queue, snapshot, lease)
     assert (await jobs.get(key)).payload == job.payload
-    payload = QueueJob.model_validate(job.payload)
+    assert (await jobs.get(key)).due_at == job.due_at
     with pytest.raises(LeaseLost):
         await worker.reconcile(payload)
     gateway.remove_conflict.assert_not_called()

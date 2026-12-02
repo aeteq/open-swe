@@ -36,10 +36,7 @@ from openswe.dashboard.settings import (
 )
 from openswe.dashboard.user_preferences import get_user_preferences
 from openswe.dispatch import (
-    FOLLOW_UP_PICKUP_KIND,
-    SERVER_STREAM,
     TURN_ATTRIBUTION_FIELDS,
-    RunFormat,
     _run_user_metadata,
     create_durable_run,
     dispatch_agent_run,
@@ -55,11 +52,11 @@ from openswe.input_messages import (
     injected_dynamic_context_hashes_from_metadata,
 )
 from openswe.invocation import new_invocation_id, with_invocation_id
-from openswe.message_queue import QueuedMessage
 from openswe.page_commands.offers import PageSession
 from openswe.plugins.records import PluginChat
 from openswe.projects.store import PROJECT_ID_KEY, PROJECTS, ProjectError
 from openswe.prompts import prompt
+from openswe.run_auth import RunPerson
 from openswe.run_config import PluginChatConfig
 from openswe.sandboxes.external import ExternalSandbox
 from openswe.slack.client import (
@@ -76,14 +73,14 @@ from openswe.threads.access import (
     agent_version_metadata,
     resolve_run_email,
 )
+from openswe.threads.attachments import PendingAttachment
 from openswe.threads.creation import create_thread
 from openswe.threads.identity import ThreadIdentity
 from openswe.threads.principals import STARTED_BY_ID, STARTED_BY_NAME, Principal, ThreadType
-from openswe.threads.start_request import SentRun
+from openswe.threads.start_request import StartRequest
 from openswe.threads.store import MAC_THREAD, THREADS
 from openswe.threads.summary import (
     DASHBOARD_SOURCE,
-    TRANSCRIPT_VERSION,
     _is_thread_resolved,
     _now_ms,
     _parse_repo,
@@ -94,18 +91,6 @@ from openswe.threads.summary import (
     thread_source,
 )
 from openswe.trace_metadata import RunOrigin
-from openswe.transcript.attachments import PendingAttachment
-from openswe.transcript.engine import Command, append
-from openswe.transcript.events import (
-    MessageAttachment,
-    MessageCompleted,
-    MessageSender,
-    ThreadCreated,
-    TurnFailed,
-    TurnQueued,
-    TurnRequested,
-)
-from openswe.transcript.turns import OpenTurn, recorded_turn_id
 from openswe.users import User
 from openswe.users.repository_defaults import RepositoryDefaults
 from openswe.utils.dashboard_handoff import (
@@ -117,8 +102,8 @@ from openswe.utils.dashboard_handoff import (
     passage_replies,
 )
 from openswe.utils.dashboard_links import dashboard_thread_url
-from openswe.utils.json_types import as_thread_dict, thread_metadata
-from openswe.utils.thread_ops import langgraph_client, queue_message_for_thread
+from openswe.utils.json_types import as_json_object, as_thread_dict, thread_metadata
+from openswe.utils.thread_ops import langgraph_client
 from openswe.utils.thread_participants import participant_metadata
 from openswe.utils.thread_settings import thread_model_choice
 
@@ -393,8 +378,6 @@ async def create_dashboard_thread_record(
     if extra_metadata:
         metadata.update(extra_metadata)
 
-    metadata["transcript"] = TRANSCRIPT_VERSION
-
     client = langgraph_client()
     await create_thread(
         client,
@@ -404,28 +387,6 @@ async def create_dashboard_thread_record(
         if_exists=if_exists,
     )
     thread = await client.threads.get(thread_id)
-    await append(
-        thread_id,
-        [
-            Command(
-                command_id=f"thread:{thread_id}:created",
-                event=ThreadCreated(
-                    title=initial_title,
-                    source=DASHBOARD_SOURCE,
-                    owner_login=login.strip(),
-                    visibility=visibility,
-                    repo_owner=repo_config["owner"] if has_repo else None,
-                    repo_name=repo_config["name"] if has_repo else None,
-                    model_id=resolved_model,
-                    effort=resolved_effort,
-                    # The mirror the transcript read path authorizes against, so
-                    # it is LangGraph's own metadata rather than a rebuild of it.
-                    metadata=thread_metadata(thread),
-                ),
-                actor_kind="user",
-            )
-        ],
-    )
     return as_thread_dict(thread)
 
 
@@ -445,22 +406,19 @@ async def _build_dashboard_configurable(
     """
     profile = profile if profile is not None else await get_profile(login) or {}
     source = thread_source(metadata)
+    identity = ThreadIdentity(login)
     configurable: dict[str, Any] = {
         "thread_id": thread_id,
         "source": source,
-        **(
-            {"github_login": login}
-            if ThreadIdentity(login).github_login
-            else {
-                "user_id": str(ThreadIdentity(login).user_id),
-                "github_linked": False,
-                "auth_provider": "langsmith",
-            }
-        ),
         "user_email": await resolve_run_email(login, profile),
         "background_task_completion": False,
     }
-    if ThreadIdentity(login).github_login:
+    person = (
+        RunPerson(github_login=login)
+        if identity.github_login
+        else RunPerson(user_id=str(identity.user_id), github_linked=False)
+    )
+    if identity.github_login:
         from openswe.dashboard.profiles import get_valid_access_token
 
         try:
@@ -471,20 +429,18 @@ async def _build_dashboard_configurable(
             )
             github_token = None
         if not github_token:
-            user = await ThreadIdentity(login).user()
+            user = await identity.user()
             if user is None:
                 raise HTTPException(401, "Sign in with LangSmith to use Robin")
-            configurable.pop("github_login", None)
-            configurable.update(user_id=str(user.id), github_linked=False)
+            person = RunPerson.of(user, github_linked=False)
+    person.configure(configurable)
     schedule_id = metadata.get("schedule_id")
     if source == "schedule" and isinstance(schedule_id, str) and schedule_id:
         configurable["schedule_id"] = schedule_id
     repo_config = repo_config_from_metadata(metadata)
-    if configurable.get("github_linked") is False:
-        configurable["repo_explicitly_none"] = True
-    elif repo_config:
+    if person.github_linked and repo_config:
         configurable["repo"] = repo_config
-    elif metadata.get("repo_explicitly_none") is True:
+    elif person.github_linked and metadata.get("repo_explicitly_none") is True:
         configurable["repo_explicitly_none"] = True
     for key, value in SourceContext.from_metadata(metadata).dump().items():
         configurable.setdefault(key, value)
@@ -604,10 +560,13 @@ async def start_dashboard_thread(
     unlisted: bool = False,
     context: InputMessageContext | None = None,
     systems: list[SystemIdentity] | None = None,
+    run_metadata: dict[str, str] | None = None,
+    run_configurable: dict[str, Any] | None = None,
 ) -> str:
     """Start a person's dashboard thread; the first repo is the one its sandbox opens in.
 
     ``context`` sends ``prompt`` as someone other than the person, such as a system.
+    ``run_metadata`` and ``run_configurable`` are added to the first run's.
     """
     identity = ThreadIdentity(login)
     if identity.user_id is not None and repos:
@@ -637,11 +596,15 @@ async def start_dashboard_thread(
     await dispatch_agent_run(
         thread_id,
         prompt,
-        await _build_dashboard_configurable(thread_id, login, thread_metadata(thread)),
+        {
+            **await _build_dashboard_configurable(thread_id, login, thread_metadata(thread)),
+            **(run_configurable or {}),
+        },
         source=DASHBOARD_SOURCE,
         thread_title=None,
         context=context,
         systems=systems,
+        metadata=run_metadata,
         client=client,
     )
     return thread_id
@@ -794,36 +757,25 @@ def _dashboard_images_from_content(content: Any) -> list[DashboardImageBody]:
     return images
 
 
-def _transcript_attachments(
+def _pending_attachments(
     images: list[DashboardImageBody], message_id: str
-) -> tuple[list[MessageAttachment], tuple[PendingAttachment, ...]]:
-    """Attachment rows for a command's images, and the metadata the event carries.
+) -> list[PendingAttachment]:
+    """The rows that keep a command's images and files under its message.
 
     ``_decode_dashboard_image`` re-applies the type allowlist and the 10MB cap
     the run already validated, so nothing reaches the database unchecked.
     """
-    metadata: list[MessageAttachment] = []
-    pending: list[PendingAttachment] = []
-    for position, image in enumerate(images):
-        attachment_id = image.attachment_id
-        pending.append(
-            PendingAttachment(
-                attachment_id=attachment_id,
-                message_id=message_id,
-                position=position,
-                mime_type=image.mime_type,
-                file_name=image.file_name,
-                data=_decode_dashboard_image(image),
-            )
+    return [
+        PendingAttachment(
+            attachment_id=image.attachment_id,
+            message_id=message_id,
+            position=position,
+            mime_type=image.mime_type,
+            file_name=image.file_name,
+            data=_decode_dashboard_image(image),
         )
-        metadata.append(
-            MessageAttachment(
-                mime_type=image.mime_type,
-                file_name=image.file_name,
-                attachment_id=attachment_id,
-            )
-        )
-    return metadata, tuple(pending)
+        for position, image in enumerate(images)
+    ]
 
 
 def requested_thread_type(configurable: Mapping[str, Any]) -> ThreadType | None:
@@ -960,42 +912,34 @@ async def _attributed_run_messages(
 
 
 MAX_PLUGIN_CONTEXT = 8_000
-PLUGIN_CONTEXT_MIME = "application/vnd.open-swe.plugin-context"
-"""A message's attachment that marks the plugin context sent with it; its name is the label shown."""
 
 
 def _plugin_context(
     metadata: Mapping[str, object],
     client_configurable: Mapping[str, object],
     chat: PluginChatConfig,
-) -> tuple[list[RunMessage], list[MessageAttachment]]:
+) -> list[RunMessage]:
     """What the plugin beside a chat says when the person writes from its dock: how it
     describes its tools, and what it has open.
 
     Its author wrote both, so the agent reads them in a message ahead of the person's,
-    never in its system prompt. The person's message carries an attachment naming the
-    context, which the thread shows in place of it.
+    never in its system prompt.
     """
     if not chats_beside_plugin(metadata) or client_configurable.get("plugin_dock") is not True:
-        return [], []
+        return []
     context = client_configurable.get("plugin_context")
     context = context[:MAX_PLUGIN_CONTEXT] if isinstance(context, str) and context.strip() else ""
     instructions = chat.instructions.strip()
     if not context and not instructions:
-        return [], []
-    label = client_configurable.get("plugin_context_label")
-    label = label.strip()[:120] if isinstance(label, str) and label.strip() else "Plugin context"
-    return (
-        [
-            {
-                "role": "user",
-                "id": f"plugin-context:{uuid.uuid7()}",
-                "content": prompt("plugins/context", instructions=instructions, context=context),
-                "additional_kwargs": Provenance.harness("plugin_context").stamp(),
-            }
-        ],
-        [MessageAttachment(mime_type=PLUGIN_CONTEXT_MIME, file_name=label)] if context else [],
-    )
+        return []
+    return [
+        {
+            "role": "user",
+            "id": f"plugin-context:{uuid.uuid7()}",
+            "content": prompt("plugins/context", instructions=instructions, context=context),
+            "additional_kwargs": Provenance.harness("plugin_context").stamp(),
+        }
+    ]
 
 
 async def _enrich_run_start_command(
@@ -1070,17 +1014,14 @@ async def _enrich_run_start_command(
             if plugin_user and plugin_chat and not offloading
             else []
         )
-        context_messages, context_attachments = (
-            _plugin_context(metadata, client_configurable, plugin_chat) if plugin_chat else ([], [])
+        context_messages = (
+            _plugin_context(metadata, client_configurable, plugin_chat) if plugin_chat else []
         )
         command_images = _dashboard_images_from_content(content)
         command_files = DashboardImageBody.files_in(content)
         command_attachments = [*command_images, *command_files]
-        if command_files:
-            if not creating and metadata.get("transcript") != TRANSCRIPT_VERSION:
-                raise HTTPException(422, "this thread is too old to accept files")
-            for file in command_files:
-                _decode_dashboard_image(file)
+        for file in command_files:
+            _decode_dashboard_image(file)
         invocation_id = new_invocation_id()
         invocation_started_at = datetime.now(UTC).isoformat()
         overrides = with_invocation_id(None, invocation_id)
@@ -1200,17 +1141,15 @@ async def _enrich_run_start_command(
         replies=replies,
         attached_paths=attached_paths,
     )
-    # The transcript keys a human message by the id the graph will carry, so the
-    # id is minted here when the client did not send a usable one.
-    transcribed = creating or metadata.get("transcript") == TRANSCRIPT_VERSION
+    # Attachments are kept under the id the graph will carry, so the id is minted here
+    # when the client did not send a usable one.
     client_message_id = _command_message_id(params)
-    message_id: str | None = None
-    if client_message_id and client_message_id not in prior.message_ids:
-        message_id = client_message_id
-    elif transcribed:
-        message_id = str(uuid.uuid7())
-    if message_id:
-        structured[-1]["id"] = message_id
+    message_id = (
+        client_message_id
+        if client_message_id and client_message_id not in prior.message_ids
+        else str(uuid.uuid7())
+    )
+    structured[-1]["id"] = message_id
     run_input = params.get("input")
     if isinstance(run_input, dict):
         run_input["messages"] = [*held_results, *context_messages, *structured]
@@ -1243,44 +1182,11 @@ async def _enrich_run_start_command(
     metadata = {**metadata, **metadata_update}
     await THREADS.update(thread_id, metadata_update)
 
-    # Offloading starts a run with no human message, so it has no turn to
-    # request; the middleware's ``turn.started`` opens that turn instead.
-    if transcribed:
-        turn_id = uuid.uuid7()
-        if message_id is not None and not offloading:
-            # Keyed by the message, not the turn: a retried ``run.start`` mints
-            # a new turn id but asks for the same message, so its receipt
-            # deduplicates it — and the run then has to join the turn that was
-            # recorded the first time rather than one nothing was written under.
-            command_id = f"message:{message_id}:requested"
-            attachments, pending = _transcript_attachments(command_attachments, message_id)
-            attachments.extend(context_attachments)
-            appended = await append(
-                thread_id,
-                [
-                    Command(
-                        command_id=command_id,
-                        event=TurnRequested(
-                            turn_id=turn_id,
-                            message_id=message_id,
-                            # The envelope, not the bare prompt: it is what
-                            # carries the sender and surface a reader attributes
-                            # the message by.
-                            text=_command_prompt_text(structured[-1].get("content")),
-                            sender=MessageSender(login=login, kind=DASHBOARD_SOURCE),
-                            attachments=attachments,
-                            model_id=run_model,
-                            effort=run_effort,
-                        ),
-                        actor_kind="user",
-                        turn_id=turn_id,
-                        attachments=pending,
-                    )
-                ],
-            )
-            if not any(event.command_id == command_id for event in appended.events):
-                turn_id = await recorded_turn_id(thread_id, command_id) or turn_id
-        overrides["transcript_turn_id"] = str(turn_id)
+    # Offloading starts a run with no human message of its own.
+    if not offloading:
+        await PendingAttachment.store(
+            thread_id, _pending_attachments(command_attachments, message_id)
+        )
 
     overrides["model_selection"] = model_selection
     review_page_pr_url = client_configurable.get("review_chat_pr_url")
@@ -1304,35 +1210,9 @@ async def _enrich_run_start_command(
         plugin_tools=client_configurable.get("plugin_dock") is True,
     )
 
-    run_metadata = params.get("metadata")
-    if not isinstance(run_metadata, dict):
-        run_metadata = {}
     run_metadata = with_invocation_id(
         {
-            **{
-                key: value
-                for key, value in run_metadata.items()
-                if key not in TURN_ATTRIBUTION_FIELDS
-                and key
-                not in {
-                    "visibility",
-                    "owner_type",
-                    "owner_login",
-                    "owner_user_id",
-                    "system_authorization",
-                    "automation_creator_user_id",
-                    "automation_system",
-                    "automation_scope",
-                    "schedule_id",
-                    "thread_category",
-                    "source",
-                    "origin",
-                    "created_by",
-                    "admin_thread",
-                    "workspace",
-                    "environment",
-                }
-            },
+            **StartRequest.of_command(params).custom_metadata,
             **agent_version_metadata(),
             "invocation_started_at": invocation_started_at,
             **(
@@ -1390,333 +1270,6 @@ def offload_requested(params: dict[str, Any]) -> bool:
     return (
         isinstance(configurable, dict) and configurable.get("offload_conversation") is True
     ) or (isinstance(content, str) and content.strip() == "/offload")
-
-
-async def steer_running_thread(
-    thread_id: str,
-    login: str,
-    command: dict[str, Any],
-    *,
-    metadata: dict[str, Any],
-    turn: OpenTurn | None,
-    email: str | None = None,
-    relayed_origin: RunOrigin | None = None,
-    run_format: RunFormat = SERVER_STREAM,
-) -> SentRun:
-    """Deliver a ``run.start`` sent while a run is live into that run.
-
-    The message joins ``turn`` instead of opening a new one: it is recorded on
-    the transcript right away and left for the run to pick up before its next
-    model call. A run started for the message because the live one ended meanwhile
-    streams in ``run_format``.
-    """
-    params = command.get("params")
-    if not isinstance(params, dict):
-        params = {}
-    content = _command_message_content(params)
-    replies = _command_message_replies(params)
-    relayed_from = _relayed_from(params)
-    command_images = _dashboard_images_from_content(content)
-    if DashboardImageBody.files_in(content):
-        raise HTTPException(409, "files can be attached once the agent has finished its run")
-    if not _command_prompt_text(content) and not command_images and not replies:
-        raise HTTPException(422, "a follow-up needs a message")
-
-    client = langgraph_client()
-    latest_run_id = metadata.get("latest_run_id")
-    # A turn learns its run id only once the run starts or is queued.
-    live_run_id = turn.run_id if turn is not None else None
-    if live_run_id is None and isinstance(latest_run_id, str) and latest_run_id:
-        live_run_id = latest_run_id
-    # The run keeps the model it started with, so images are held to it. Thread
-    # metadata may already name the model of a follow-up queued behind it.
-    live_run_metadata, history = await asyncio.gather(
-        _run_metadata(client, thread_id, live_run_id), _ThreadHistory.of(thread_id)
-    )
-    run_model = live_run_metadata.get(RUN_MODEL_KEY)
-    image_blocks = _image_blocks(
-        command_images,
-        model_id=run_model if isinstance(run_model, str) else thread_model_choice(metadata)[0],
-    )
-
-    structured, _ = await _attributed_run_messages(
-        login,
-        metadata=metadata,
-        history=history,
-        content=content,
-        email=email,
-        relayed_from=relayed_from,
-        replies=replies,
-    )
-    client_message_id = _command_message_id(params)
-    message_id = (
-        client_message_id
-        if client_message_id and client_message_id not in history.message_ids
-        else str(uuid.uuid7())
-    )
-    structured[-1]["id"] = message_id
-
-    if turn is not None:
-        turn_id = turn.turn_id
-        attachments, pending = _transcript_attachments(command_images, message_id)
-        await append(
-            thread_id,
-            [
-                Command(
-                    command_id=f"human:{message_id}",
-                    event=MessageCompleted(
-                        turn_id=turn_id,
-                        message_id=message_id,
-                        role="human",
-                        text=_command_prompt_text(structured[-1].get("content")),
-                        sender=MessageSender(login=login, kind=DASHBOARD_SOURCE),
-                        attachments=attachments or None,
-                        created_at=datetime.now(UTC),
-                    ),
-                    actor_kind="user",
-                    turn_id=turn_id,
-                    attachments=pending,
-                )
-            ],
-        )
-
-    payload: dict[str, Any] = {
-        "text": _command_prompt_text(content),
-        "images": list(image_blocks),
-        "sender": {
-            **ThreadIdentity(login).person,
-            "platform": "langsmith" if ThreadIdentity(login).user_id else "github",
-            **({"email": email} if email else {}),
-        },
-        "queue_id": message_id,
-        REPLIES_KEY: [reply.model_dump() for reply in replies],
-        "surface": "automation" if relayed_from else "web",
-        "created_at_ms": _now_ms(),
-    }
-    if relayed_from:
-        payload[RELAYED_FROM_KEY] = relayed_from
-        payload["origin"] = RunOrigin.resolve(relayed_origin).value
-    elif metadata.get("source") == "slack":
-        payload["source"] = DASHBOARD_SOURCE
-    if not await queue_message_for_thread(thread_id, payload):
-        raise HTTPException(502, "failed to deliver the follow-up to the running agent")
-    # The run may have ended between the busy check and the store write, past
-    # the completion hook's own look at the store. ``reject`` keeps the two
-    # from racing each other into a second run.
-    if not await _run_is_live(client, thread_id, live_run_id):
-        try:
-            dispatched = await dispatch_pending_follow_ups(
-                thread_id,
-                login,
-                metadata,
-                client=client,
-                multitask_strategy="reject",
-                run_format=run_format,
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Could not start a run for a follow-up steered after the run ended",
-                exc_info=True,
-                extra={"steer": {"thread_id": thread_id, "message_id": message_id}},
-            )
-        else:
-            live_run_id = dispatched or live_run_id
-
-    now_ms = _now_ms()
-    await client.threads.update(
-        thread_id=thread_id,
-        metadata={
-            "updated_at_ms": now_ms,
-            **await participant_metadata(metadata, login=login, email=email),
-        },
-    )
-    if not relayed_from:
-        await _SlackWebHandoff(thread_id, metadata).notify()
-    return SentRun(thread_id=thread_id, run_id=live_run_id, message_id=message_id, steered=True)
-
-
-async def _run_is_live(client: Any, thread_id: str, run_id: str | None) -> bool:
-    if run_id is None:
-        return False
-    try:
-        run = await client.runs.get(thread_id, run_id)
-    except Exception:  # noqa: BLE001
-        logger.debug("Could not read run %s after steering", run_id, exc_info=True)
-        return False
-    status = run.get("status") if isinstance(run, Mapping) else getattr(run, "status", None)
-    return status in {"pending", "running"}
-
-
-async def _run_metadata(client: Any, thread_id: str, run_id: str | None) -> Mapping[str, Any]:
-    if run_id is None:
-        return {}
-    try:
-        run = await client.runs.get(thread_id, run_id)
-    except Exception:  # noqa: BLE001
-        logger.debug("Could not read run %s before steering", run_id, exc_info=True)
-        return {}
-    metadata = run.get("metadata") if isinstance(run, Mapping) else None
-    return metadata if isinstance(metadata, Mapping) else {}
-
-
-async def queue_follow_up_run(
-    thread_id: str,
-    login: str,
-    command: dict[str, Any],
-    *,
-    metadata: dict[str, Any],
-    email: str | None = None,
-    relayed_origin: RunOrigin | None = None,
-    run_format: RunFormat = SERVER_STREAM,
-) -> SentRun:
-    """Hold a ``run.start`` sent while a run is live until that run ends.
-
-    The message gets its own run, created with LangGraph's ``enqueue`` strategy
-    so the platform starts it when the thread goes idle, from any client and
-    with this browser long gone. The transcript records the turn as requested
-    right away and learns the run id so it can be cancelled before it starts.
-    The run streams in ``run_format``.
-    """
-    params = command.get("params")
-    # An agent's relayed message is not its sender's own: it acts as no one.
-    relayed = isinstance(params, dict) and bool(params.get(RELAYED_FROM_KEY))
-    handoff = _SlackWebHandoff(thread_id, metadata)
-    enriched = await _enrich_run_start_command(
-        thread_id,
-        login,
-        command,
-        metadata=metadata,
-        email=email,
-        relayed_origin=relayed_origin,
-    )
-    enriched_params: dict[str, Any] = enriched["params"]
-    configurable: dict[str, Any] = enriched_params["config"]["configurable"]
-    run_input = enriched_params.get("input")
-    turn_id_raw = configurable.get("transcript_turn_id")
-    turn_id = (
-        uuid.UUID(turn_id_raw)
-        if isinstance(turn_id_raw, str) and metadata.get("transcript") == TRANSCRIPT_VERSION
-        else None
-    )
-
-    try:
-        run = await create_durable_run(
-            thread_id,
-            _ASSISTANT_ID,
-            input=run_input if isinstance(run_input, dict) else {},
-            config={"configurable": configurable},
-            # Only its sender may withdraw it (``proxy_dashboard_thread_run_cancel``).
-            metadata={**enriched_params["metadata"], QUEUED_BY_KEY: login},
-            source=DASHBOARD_SOURCE,
-            origin=configurable["origin"],
-            thread_title=None,
-            client=langgraph_client(),
-            multitask_strategy="enqueue",
-            # On a channel's thread it starts as its sender, as their message would.
-            as_sender=not relayed,
-            run_format=run_format,
-        )
-        run_id = run.get("run_id") if isinstance(run, dict) else None
-        if not isinstance(run_id, str) or not run_id:
-            raise HTTPException(502, "LangGraph did not return a run id for the queued follow-up")
-    except Exception:
-        # No run will ever start the requested turn; left open, it would read
-        # as queued (and the thread as busy) forever.
-        if turn_id is not None:
-            try:
-                await append(
-                    thread_id,
-                    [
-                        Command(
-                            command_id=f"turn:{turn_id}:failed",
-                            event=TurnFailed(
-                                turn_id=turn_id, error="the follow-up could not be queued"
-                            ),
-                            actor_kind="system",
-                            turn_id=turn_id,
-                        )
-                    ],
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "Could not close the turn of a follow-up that failed to queue",
-                    exc_info=True,
-                    extra={"queue": {"thread_id": thread_id, "turn_id": str(turn_id)}},
-                )
-        raise
-
-    if chats_beside_plugin(metadata):
-        user = await User.for_person(ThreadIdentity(login).person)
-        if user:
-            await PluginChat.deliver_input(thread_id, user.id, run_input)
-
-    if turn_id is not None:
-        # The run exists and will start on its own, so failing the request here
-        # would only invite a retry that queues the message twice. Until this
-        # lands, the row shows as pending and its run's ``turn.started`` fills
-        # the run id in.
-        try:
-            await append(
-                thread_id,
-                [
-                    Command(
-                        command_id=f"turn:{turn_id}:queued",
-                        event=TurnQueued(turn_id=turn_id, run_id=run_id),
-                        actor_kind="user",
-                        run_id=run_id,
-                        turn_id=turn_id,
-                    )
-                ],
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Could not record the queued run of a follow-up",
-                exc_info=True,
-                extra={"queue": {"thread_id": thread_id, "run_id": run_id}},
-            )
-    if not relayed:
-        await handoff.notify()
-    return SentRun(thread_id=thread_id, run_id=run_id, queued=True)
-
-
-async def dispatch_pending_follow_ups(
-    thread_id: str,
-    login: str,
-    metadata: Mapping[str, Any],
-    *,
-    client: Any,
-    multitask_strategy: str = "interrupt",
-    run_format: RunFormat = SERVER_STREAM,
-) -> str | None:
-    """Start a run for follow-ups a finished run never got to.
-
-    A message steered into a run after its last model call is still waiting in
-    the store; the new run's first model call picks it up. Returns the run id,
-    or ``None`` when nothing was waiting. The run answers, and acts as, the person
-    who sent the newest of them from the web; otherwise it is ``login``'s and acts
-    as no one.
-    """
-    queued = await QueuedMessage.for_thread(thread_id)
-    if not queued:
-        return None
-    sender = queued[-1].web_sender
-    configurable = await _build_dashboard_configurable(thread_id, sender or login, metadata)
-    run = await dispatch_agent_run(
-        thread_id,
-        None,
-        configurable,
-        source=DASHBOARD_SOURCE,
-        origin=queued[-1].origin.value,
-        thread_title=None,
-        input={"messages": []},
-        metadata={"kind": FOLLOW_UP_PICKUP_KIND},
-        client=client,
-        multitask_strategy=multitask_strategy,
-        as_sender=sender is not None,
-        run_format=run_format,
-    )
-    run_id = run.get("run_id") if isinstance(run, dict) else None
-    return run_id if isinstance(run_id, str) else None
 
 
 class _SlackWebHandoff:
@@ -1996,7 +1549,13 @@ async def _enrich_system_run_start_command(
     params["assistant_id"] = _ASSISTANT_ID
     params["config"] = {**client_config, "configurable": configurable}
     params["metadata"] = with_invocation_id(
-        {**agent_version_metadata(), "origin": API_SOURCE}, invocation_id
+        {
+            **StartRequest.of_command(as_json_object(params)).custom_metadata,
+            **agent_version_metadata(),
+            "origin": API_SOURCE,
+            "invocation_started_at": configurable["invocation_started_at"],
+        },
+        invocation_id,
     )
     command["params"] = params
     return command

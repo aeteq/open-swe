@@ -755,7 +755,7 @@ async def _link_interaction_authors(session: AsyncSession, rows: list[FindingRow
         return
     matches = await session.execute(
         select(func.lower(UserIdentity.login), UserIdentity.user_id)
-        .where(UserIdentity.provider == "github", func.lower(UserIdentity.login).in_(logins))
+        .where(UserIdentity.provider == "github", UserIdentity.login_in(logins))
         .order_by(UserIdentity.last_seen_at)
     )
     user_ids = dict(matches.tuples().all())
@@ -1110,6 +1110,7 @@ async def set_reviewer_thread_metadata(
     pr: ReviewerPRMeta | None = None,
     last_reviewed_sha: str | None = None,
     last_reviewed_base_sha: str | None = None,
+    last_reviewed_run_id: str | None = None,
     head_sha: str | None = None,
     watch: bool | None = None,
     slack_thread: ReviewerSlackThread | None = None,
@@ -1124,6 +1125,8 @@ async def set_reviewer_thread_metadata(
         metadata["last_reviewed_sha"] = last_reviewed_sha
     if last_reviewed_base_sha is not None:
         metadata["last_reviewed_base_sha"] = last_reviewed_base_sha
+    if last_reviewed_run_id is not None:
+        metadata["last_reviewed_run_id"] = last_reviewed_run_id
     if head_sha is not None:
         metadata["head_sha"] = head_sha
     if watch is not None:

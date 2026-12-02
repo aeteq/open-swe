@@ -24,6 +24,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import time
 from collections.abc import (
     Awaitable,
     Callable,
@@ -68,7 +69,7 @@ from langgraph.types import Command
 from langgraph_sdk.errors import APIConnectionError, APIStatusError
 from langsmith import trace
 from pydantic import BaseModel, JsonValue, TypeAdapter
-from runtime_api.catalog import JOINED_TASK_CONTEXT, InboxSpec
+from runtime_api.catalog import JOINED_TASK_CONTEXT, Catalog, InboxSpec, ModelSpec
 from runtime_api.endpoint import call
 from runtime_api.loop import (
     INBOX,
@@ -87,7 +88,8 @@ from runtime_api.loop import (
     RunStarted,
 )
 from runtime_api.model_errors import classify_exception, is_model_failure_reply
-from runtime_api.workers import LAUNCH_WORKER, WORKER_LAUNCHED, Launch, Launched
+from runtime_api.models import FABLE_MODEL_IDS, chosen_model
+from runtime_api.workers import LAUNCH_WORKER, WORKER_LAUNCHED, Launch, Launched, LaunchReply
 
 from rt.backend import (
     BackendCallError,
@@ -108,8 +110,9 @@ from rt.loop import RunLoop
 from rt.managed_sandbox import OpenedSandbox
 from rt.model_calls import OutputLimitContinuationMiddleware, call_with_fallback
 from rt.models import build_model
-from rt.offload import OFFLOADING_KEY, RequestedOffload
+from rt.offload import RequestedOffload
 from rt.outbox import OUTBOX_KEY, carry
+from rt.routing_cache import RoutingCache
 from rt.sandbox_binding import SandboxBinding
 from rt.sandbox_setup import sandbox_setup
 from rt.tools import STATE_KEY, run_id, tool_report
@@ -131,6 +134,25 @@ _TRACKED_BY_OPEN_SWE: Final = frozenset(
 WORKER_GRANT_KEY: Final = "__worker_grant"
 # The catalog a run's graph is built from, planned by the backend as the run starts.
 CATALOG_KEY: Final = "__catalog"
+# What ``start_async_task`` takes besides deepagents' own arguments: the worker's model.
+_WORKER_MODEL_PROPERTIES: Final[Mapping[str, JsonValue]] = {
+    "model_id": {
+        "type": "string",
+        "description": (
+            "The model the worker runs on, as a Robin model id (`provider:model`). "
+            "Omit it for the model workers get by default, normally this thread's; an "
+            "unavailable id is refused with the ids that are available."
+        ),
+    },
+    "effort": {
+        "type": "string",
+        "description": (
+            "The reasoning effort of the worker's model. Omit it for this thread's effort "
+            "when the worker keeps this thread's model, otherwise the model's default; an "
+            "effort the model does not support is refused with the ones it does."
+        ),
+    },
+}
 # Waits before launching again a worker MDA failed to start for a reason that may pass.
 _LAUNCH_RETRY_SECONDS: Final = (4.0, 12.0)
 
@@ -180,6 +202,62 @@ def _apply(reply: PhaseResult) -> dict[str, object]:
     return update
 
 
+class OfferedTools:
+    """Tools as the model is offered them, with arguments of Robin's own in their schema.
+
+    Each tool's copy is made once per run, so every model call offers the same object
+    and a tool call can tell the copy from the tool it runs.
+    """
+
+    def __init__(self, backend: OpenSweBackend) -> None:
+        self._backend = backend
+        self._offered = RunLocal[dict[tuple[int, str], tuple[BaseTool, BaseTool]]](dict)
+
+    def extended(
+        self,
+        tool: BaseTool,
+        properties: Mapping[str, JsonValue],
+        *,
+        required: Sequence[str] = (),
+        first: bool = False,
+    ) -> BaseTool:
+        """``tool`` taking ``properties`` too, before its own if ``first``; itself if it already does."""
+        key = (id(tool), json.dumps([properties, required, first], sort_keys=True))
+        cache = self._offered.get(self._backend.run)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is tool:
+            return cached[1]
+        schema = tool.tool_call_schema
+        parameters = (
+            schema
+            if isinstance(schema, dict)
+            else schema.model_json_schema()
+            if issubclass(schema, BaseModel)
+            else schema.schema()
+        )
+        found = parameters.get("properties")
+        own = found if isinstance(found, dict) else {}
+        if properties.keys() <= own.keys():
+            cache[key] = (tool, tool)
+            return tool
+        own_required = parameters.get("required")
+        offered = tool.model_copy(
+            update={
+                "args_schema": {
+                    **parameters,
+                    "type": "object",
+                    "properties": {**properties, **own} if first else {**own, **properties},
+                    "required": [
+                        *required,
+                        *(own_required if isinstance(own_required, list) else []),
+                    ],
+                }
+            }
+        )
+        cache[key] = (tool, offered)
+        return offered
+
+
 class DescribedToolsMiddleware(AgentMiddleware):
     """Have the model label its calls of the named tools, for the dashboard to show.
 
@@ -193,52 +271,17 @@ class DescribedToolsMiddleware(AgentMiddleware):
 
     def __init__(self, backend: OpenSweBackend) -> None:
         self._backend = backend
-        self._offered = RunLocal[dict[tuple[int, str], tuple[BaseTool, BaseTool]]](dict)
+        self._tools = OfferedTools(backend)
 
     @property
     def _described(self) -> Mapping[str, str]:
         return self._backend.run.catalog.described
 
     def _offered_as(self, tool: BaseTool) -> BaseTool:
-        label = self._described[tool.name]
-        offered_cache = self._offered.get(self._backend.run)
-        cached = offered_cache.get((id(tool), label))
-        if cached is not None and cached[0] is tool:
-            return cached[1]
-        schema = tool.tool_call_schema
-        parameters = (
-            schema
-            if isinstance(schema, dict)
-            else schema.model_json_schema()
-            if issubclass(schema, BaseModel)
-            else schema.schema()
+        label = {"type": "string", "description": self._described[tool.name]}
+        return self._tools.extended(
+            tool, {DISPLAY_DESCRIPTION: label}, required=[DISPLAY_DESCRIPTION], first=True
         )
-        properties = parameters.get("properties")
-        if isinstance(properties, dict) and DISPLAY_DESCRIPTION in properties:
-            offered_cache[(id(tool), label)] = (tool, tool)
-            return tool
-        required = parameters.get("required")
-        offered = tool.model_copy(
-            update={
-                "args_schema": {
-                    **parameters,
-                    "type": "object",
-                    "properties": {
-                        DISPLAY_DESCRIPTION: {
-                            "type": "string",
-                            "description": label,
-                        },
-                        **(properties if isinstance(properties, dict) else {}),
-                    },
-                    "required": [
-                        DISPLAY_DESCRIPTION,
-                        *(required if isinstance(required, list) else []),
-                    ],
-                }
-            }
-        )
-        offered_cache[(id(tool), label)] = (tool, offered)
-        return offered
 
     async def awrap_model_call(
         self,
@@ -428,11 +471,11 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             trace.update({"thread_start": True})
         trace.tag(self._backend.run.catalog.trace_tags)
         # A run whose catalog names no sandbox ends here, on its trace, before it does anything.
-        binds_later = self._binds_later
         if self._backend.awaiting_adoption:
             # A worker never acts on its grant: it has no identity until it adopts one.
             await self._ensure_adopted(state)
             trace.update(self._trace_metadata())
+        binds_later = self._binds_later
         for read in self._read_ahead:
             read()
         # What an earlier run left unsent goes out before anything this one does.
@@ -519,7 +562,6 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             effort=chosen("selected_effort"),
             model_route=chosen("model_route"),
             invocation_id=self._backend.invocation_id,
-            notices=prepared.notices,
             sender=prepared.sender,
         )
 
@@ -571,14 +613,10 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         files = getattr(runtime, "backend", None)
         if not isinstance(files, BackendProtocol):
             raise BackendCallError("The run has no files to offload the conversation to")
-        update, outcome = await RequestedOffload(
-            self._models.get(self._backend.run), files
-        ).offload(state, runtime)
-        return {
-            **update,
-            STATE_KEY: {**_held(update), OFFLOADING_KEY: outcome},
-            "jump_to": "end",
-        }
+        update = await RequestedOffload(self._models.get(self._backend.run), files).offload(
+            state, runtime
+        )
+        return {**update, "jump_to": "end"}
 
     async def _before_model(self, state: RunState) -> dict[str, object] | None:
         inbox = await self._read_inbox()
@@ -627,14 +665,36 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
     ) -> ModelResponse | ExtendedModelResponse:
         await self._ensure_adopted(request.state)
         with self._labeled():
-            response = await self._call_model(request, handler)
+            response, attempted = await self._call_model(request, handler)
+        update: dict[str, object] = {}
+        held_update: dict[str, JsonValue] = {}
+        rules = self._loop.rules.routing
+        held = request.state.get(STATE_KEY)
+        held = held if isinstance(held, Mapping) else {}
+        if (
+            not namespace()
+            and rules is not None
+            and rules.mode == "auto"
+            and not held.get("requested_model")
+        ):
+            observed = (
+                None
+                if attempted is None
+                else (await RoutingCache.observe(response.result, attempted, time.time()))
+            )
+            held_update |= {"routing_cache": observed, "routing_cache_inflight": False}
+        # A web follow-up the run took just now moves its answers there before any tool the
+        # reply calls, or a reply posted for the model, reads where they go.
+        if (moved := self._loop.moved_to_web(request.state)) is not None:
+            held_update |= moved
+        if held_update:
+            update[STATE_KEY] = held_update
         # The reply's report rides with the reply into the run's checkpoint.
-        carried = self._backend.outbox.carried(request.state)
-        if carried is None:
+        if (carried := self._backend.outbox.carried(request.state)) is not None:
+            update[OUTBOX_KEY] = carried
+        if not update:
             return response
-        return ExtendedModelResponse(
-            model_response=response, command=Command(update={OUTBOX_KEY: carried})
-        )
+        return ExtendedModelResponse(model_response=response, command=Command(update=update))
 
     async def awrap_tool_call(
         self,
@@ -672,9 +732,9 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
+    ) -> tuple[ModelResponse, ModelSpec | None]:
         try:
-            response = await self._call_planned(request, handler)
+            response, attempted = await self._call_planned(request, handler)
         except GraphBubbleUp:
             # Paused before the call for an MCP server's connection the person has not
             # granted; another model would be paused alike.
@@ -684,13 +744,13 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             raise
         if any(is_model_failure_reply(message) for message in response.result):
             self._replies.report(request, response)
-        return response
+        return response, attempted
 
     async def _call_planned(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
+    ) -> tuple[ModelResponse, ModelSpec | None]:
         trace = self._backend.run.trace
         own = self._own_model()
         if own is not None:
@@ -701,7 +761,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
                 trace.record_model(models.model.model_id)
         raw = request.state.get("open_swe_call")
         if not isinstance(raw, Mapping):
-            return await handler(request)
+            models = self._backend.run.catalog.models
+            return await handler(request), models.model if models is not None else None
         planned = ModelCall.model_validate(raw)
         model = (
             planned.vision if planned.vision is not None and _has_image(request) else planned.model
@@ -710,8 +771,10 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             request = request.override(model=build_model(model))
             trace.record_model(model.model_id)
         fallback = planned.fallback
+        attempted = model
 
         def attempting(on_fallback: bool) -> None:
+            nonlocal attempted
             attempted = fallback if on_fallback else model
             if attempted is not None:
                 trace.record_model(attempted.model_id)
@@ -719,7 +782,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         # As the in-process graph did: another provider, and this one again, before
         # failing the run. Without a fallback the call is made once, but still through
         # here, which first checks the run may call models as whoever it acts for.
-        return await call_with_fallback(
+        response = await call_with_fallback(
             request,
             partial(
                 RUN_GATEWAY.call,
@@ -730,6 +793,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             None if fallback is None else lambda: build_model(fallback),
             attempting=attempting,
         )
+        return response, attempted
 
     async def _report_failure(self, exc: Exception) -> None:
         """Tell the backend why the model call failed the run, before the run fails.
@@ -848,7 +912,6 @@ class ReportRepliesMiddleware(AgentMiddleware):
                         else {}
                     ),
                 }
-        offloading = held.get("conversation_offloading")
         inside = namespace()
         answered = _ANSWERED.get(self._backend.run)
         self._backend.outbox.replied(
@@ -869,9 +932,6 @@ class ReportRepliesMiddleware(AgentMiddleware):
                 mid_turn=not inside and answered.yet,
                 first_in_thread=not inside and self._first_in_thread(request.state),
                 model_route=route,
-                offloading=_json_object.validate_python(offloading)
-                if isinstance(offloading, Mapping)
-                else None,
             )
         )
         if not inside:
@@ -896,7 +956,7 @@ async def reported(
     request: ToolCallRequest,
     handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
 ) -> ToolMessage | Command:
-    """Run ``request``, telling the backend's transcript it started and how it ended.
+    """Run ``request``, telling the backend it started and how it ended.
 
     The reports go out alongside the call rather than before it. A ``task`` call's
     subagent runs here, so every call made within it names the ``task`` call.
@@ -905,7 +965,6 @@ async def reported(
     if not tool_call_id:
         return await handler(request)
     report = tool_report(
-        request.state,
         name=request.tool_call["name"],
         arguments=request.tool_call["args"],
         tool_call_id=tool_call_id,
@@ -1014,6 +1073,21 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
 
     def __init__(self, backend: OpenSweBackend) -> None:
         self._backend = backend
+        self._tools = OfferedTools(backend)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        # deepagents' launch, with the worker's model to pick as well.
+        tools = [
+            self._tools.extended(tool, _WORKER_MODEL_PROPERTIES)
+            if isinstance(tool, BaseTool) and tool.name == LAUNCH_WORKER_TOOL
+            else tool
+            for tool in request.tools
+        ]
+        return await handler(request.override(tools=tools))
 
     async def awrap_tool_call(
         self,
@@ -1031,10 +1105,26 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
             )
         if tool_call["name"] != LAUNCH_WORKER_TOOL:
             return await handler(request)
-        description = tool_call["args"].get("description")
+        args = tool_call["args"]
+        description = args.get("description")
+        picked = {name: args.get(name) for name in _WORKER_MODEL_PROPERTIES}
+        if any(value is not None and not isinstance(value, str) for value in picked.values()):
+            return _refused(tool_call["name"], tool_call_id, "model_id and effort must be strings.")
+        model_id, effort = (
+            value.strip() if isinstance(value, str) and value.strip() else None
+            for value in picked.values()
+        )
         launch = Launch(
             tool_call_id=tool_call_id,
             instructions=description if isinstance(description, str) else "",
+            model_id=model_id,
+            effort=effort,
+        )
+        request = request.override(
+            tool_call={
+                **tool_call,
+                "args": {k: v for k, v in args.items() if k not in _WORKER_MODEL_PROPERTIES},
+            }
         )
         try:
             return await self._launch(request, handler, launch)
@@ -1057,6 +1147,11 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
                 return _worker_message(reply.worker, tool_call_id)
             if reply.grant is None or reply.assignment is None:
                 raise BackendCallError("launch_worker returned no grant")
+            if reply.model_id is None and (launch.model_id or launch.effort):
+                raise BackendCallError(
+                    "This deployment can't pick a worker's model yet; launch it without "
+                    "model_id and effort, or try again in a few minutes."
+                )
             # The worker is told its assignment as Open SWE words it, not the bare description.
             launched_call = ToolCall(
                 name=tool_call["name"],
@@ -1072,13 +1167,17 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
                             reply.grant,
                             # A worker runs on its coordinator's catalog until it adopts its own.
                             _json_object.validate_python(
-                                self._backend.run.catalog.names_only().model_dump(mode="json")
+                                self._launch_catalog(launch, reply).model_dump(mode="json")
                             ),
                         ),
                     )
                 )
             if (launched := _launched_task(result)) is not None:
-                return await self._register(launch, launched, tool_call_id)
+                # Registered on the model the backend resolved, as the worker's grant is.
+                resolved = launch.model_copy(
+                    update={"model_id": reply.model_id, "effort": reply.effort}
+                )
+                return await self._register(resolved, launched, tool_call_id)
             if any(map(_transient, errors)) and (wait := next(waits, None)) is not None:
                 logger.warning(
                     "MDA did not start a task worker; launching it again",
@@ -1088,6 +1187,31 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
                 await asyncio.sleep(wait)
                 continue
             return _refused(tool_call["name"], tool_call_id, _not_launched(result, tool_call_id))
+
+    def _launch_catalog(self, launch: Launch, reply: LaunchReply) -> Catalog:
+        """The catalog the worker's graph is built from until it adopts its own: its
+        coordinator's, with the model picked for the worker, which deepagents summarizes with.
+
+        It names no sandbox: the coordinator's catalog was planned as its run started, maybe
+        before its thread had one, so only the worker's adopted catalog names the sandbox
+        they share.
+        """
+        catalog = self._backend.run.catalog.names_only().model_copy(update={"sandbox": None})
+        models = catalog.models
+        picked = launch.model_id is not None or launch.effort is not None
+        # The graph keeps its model for the whole run, past the backend's Fable switch,
+        # so a Fable pick takes it only from its adopted catalog's own calls.
+        if (
+            models is None
+            or reply.model_id is None
+            or not picked
+            or reply.model_id in FABLE_MODEL_IDS
+        ):
+            return catalog
+        model = chosen_model(
+            reply.model_id, reply.effort, fallback_model_id=models.fallback_model_id
+        )
+        return catalog.model_copy(update={"models": models.model_copy(update={"model": model})})
 
     async def _register(
         self, launch: Launch, launched: _Launched, tool_call_id: str
@@ -1123,6 +1247,11 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
 def _launch_runtime(runtime: ToolRuntime, grant: str, catalog: dict[str, JsonValue]) -> ToolRuntime:
     """The tool runtime the launch sees: a worker grant for context, in place of the run's."""
     context = RunContext.model_validate(runtime.context or {})
+    group_stamps = {
+        key: value
+        for key, value in context.owner_group_stamps.items()
+        if key.startswith("owner_ls_group_") and value is True
+    }
     return dataclasses.replace(
         runtime,
         context={
@@ -1132,6 +1261,7 @@ def _launch_runtime(runtime: ToolRuntime, grant: str, catalog: dict[str, JsonVal
             "origin": context.origin or "automation",
             "owner_ls_user_id": context.owner_ls_user_id,
             "visibility": context.visibility,
+            **({"__owner_group_stamps": group_stamps} if group_stamps else {}),
         },
     )
 

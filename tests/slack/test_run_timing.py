@@ -7,6 +7,7 @@ import pytest
 from runtime_api.loop import FIRST_OUTPUT_AT_KEY, FIRST_TEXT_AT_KEY
 
 from openswe.dashboard import ttft
+from openswe.input_messages import RunMessage, human_input, system_input
 from openswe.slack import run_timing
 from openswe.slack.run_timing import SlackRunTimeline
 
@@ -125,14 +126,20 @@ class _Recorded:
             self.latencies.append((dict(seconds), dict(attributes)))
 
         self.thread: dict[str, object] = {"sandbox_id": "sbx-1"}
+        # The marks whose report is claimed, as ``event_claims`` keeps them.
+        claimed: set[tuple[str, str, str]] = set()
 
         async def metadata(*_: object) -> dict[str, object]:
             return self.thread
 
+        async def first_report(source: str, run_id: str, mark: str) -> bool:
+            first = (source, run_id, mark) not in claimed
+            claimed.add((source, run_id, mark))
+            return first
+
         monkeypatch.setattr(ttft.DashboardRunTimeline, "record_latencies", staticmethod(record))
         monkeypatch.setattr(ttft.DashboardRunTimeline, "thread_metadata", staticmethod(metadata))
-        self.marked = AsyncMock()
-        monkeypatch.setattr(ttft.DashboardRunTimeline, "mark_timed", self.marked)
+        monkeypatch.setattr(ttft.DashboardRunTimeline, "first_report", staticmethod(first_report))
 
 
 async def test_run_completion_times_the_slack_message_it_started(
@@ -155,14 +162,42 @@ async def test_run_completion_times_the_slack_message_it_started(
                 "open_swe_slack_thread_first_generation": 3.0,
                 "open_swe_slack_thread_first_reply": 5.0,
             },
-            {"source": "slack"},
+            {"source": "slack", "trigger": "person"},
         )
     ]
     (timing,) = [r for r in caplog.records if r.getMessage() == "Slack run timing"]
     assert (timing.first_generation_ms, timing.first_reply_ms) == (3_000, 5_000)  # type: ignore[attr-defined]
-    recorded.marked.assert_awaited_once_with(
-        "thread-1", recorded.thread, "run-1", key="slack_timed_run_ids"
+
+
+async def test_a_message_is_timed_as_its_run_replies_and_posts_and_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = _Recorded(monkeypatch)
+    # What the run's token carries of the message.
+    token = {"slack_trigger_ts": POSTED_TS}
+    opened = _reply("", output_at=POSTED_MS + 3_000, calls=("c1",))
+    first, second = "1767225605.123456", "1767225621.123456"
+
+    await SlackRunTimeline.replied(
+        token, [opened], thread_id="thread-1", run_id="run-1", invocation_id="inv-1", first=True
     )
+    for message_ts in (first, second):
+        await SlackRunTimeline.posted(
+            token,
+            json.dumps({"success": True, "message_ts": message_ts}),
+            thread_id="thread-1",
+            run_id="run-1",
+        )
+
+    slack = {"source": "slack", "trigger": "person"}
+    assert recorded.latencies == [
+        ({"open_swe_slack_thread_first_generation": 3.0}, slack),
+        ({"open_swe_slack_thread_first_reply": 5.0}, slack),
+    ]
+
+    # The run's completion records nothing again.
+    await SlackRunTimeline.settle(_finished_run([opened, _posted("c1", first)]))
+    assert len(recorded.latencies) == 2
 
 
 async def test_a_completion_delivered_again_times_the_message_once(
@@ -181,7 +216,6 @@ async def test_a_completion_delivered_again_times_the_message_once(
     )
 
     assert recorded.latencies == []
-    recorded.marked.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -209,6 +243,67 @@ async def test_runs_no_slack_message_just_started_are_not_timed(
     await SlackRunTimeline.settle(run)
 
     assert recorded.latencies == []
+
+
+async def test_a_push_approvals_retry_is_not_timed_as_a_first_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The approval card answered the click at once; the retry queued behind the thread's
+    # work for two minutes, which is no first reply anyone waited for.
+    recorded = _Recorded(monkeypatch)
+
+    await SlackRunTimeline.settle(
+        _finished_run(
+            [
+                _reply("", output_at=POSTED_MS + 150_000, calls=("c1",)),
+                _posted("c1", "1767225752.123456"),
+            ],
+            workflow_push_retry=True,
+        )
+    )
+
+    assert recorded.latencies == []
+
+
+@pytest.mark.parametrize(
+    ("message", "trigger"),
+    [
+        (
+            human_input("Fix it", {"sender_id": "slack:U1", "surface": "slack", "kind": "human"}),
+            "person",
+        ),
+        (
+            system_input(
+                "Pick a reviewer",
+                {"sender_id": "system:background-event", "surface": "slack", "kind": "system"},
+            ),
+            "background_event",
+        ),
+        (
+            system_input(
+                "Alert", {"sender_id": "system:slack-bot-B1", "surface": "slack", "kind": "system"}
+            ),
+            "bot",
+        ),
+    ],
+)
+async def test_a_message_is_labelled_by_what_posted_it(
+    monkeypatch: pytest.MonkeyPatch, message: RunMessage, trigger: str
+) -> None:
+    # A background event handed to the thread's agent is timed like a message, but
+    # nobody waits on it, so a monitor of people's waits can leave it out.
+    recorded = _Recorded(monkeypatch)
+
+    await SlackRunTimeline.settle(
+        _finished_run(
+            [_reply("", output_at=POSTED_MS + 3_000)],
+            slack_trigger=SlackRunTimeline.trigger_of({"messages": [message]}),
+        )
+    )
+
+    assert recorded.latencies == [
+        ({"open_swe_slack_thread_first_generation": 3.0}, {"source": "slack", "trigger": trigger})
+    ]
 
 
 # B is posted at 0s while the run for an earlier message A (invocation inv-0) still
@@ -282,6 +377,8 @@ async def test_a_run_resumed_after_a_drain_keeps_its_earlier_output(
 async def test_slack_latencies_go_to_their_own_histograms(monkeypatch: pytest.MonkeyPatch) -> None:
     from langgraph_api import metrics_otlp
 
+    monkeypatch.setattr(ttft.DashboardRunTimeline, "first_report", AsyncMock(return_value=True))
+
     recorded: list[tuple[str, float, dict[str, str]]] = []
 
     class Reporter:
@@ -294,9 +391,11 @@ async def test_slack_latencies_go_to_their_own_histograms(monkeypatch: pytest.Mo
     timeline = SlackRunTimeline(POSTED_MS, run_id="run-1")
     timeline.marks = {"first_reply": POSTED_MS + 2_500}
 
-    timeline.record(thread_id="thread-1")
+    await timeline.record(thread_id="thread-1")
 
-    assert recorded == [("lg_api_open_swe_slack_thread_first_reply", 2.5, {"source": "slack"})]
+    assert recorded == [
+        ("lg_api_open_swe_slack_thread_first_reply", 2.5, {"source": "slack", "trigger": "person"})
+    ]
 
 
 def test_dashboard_marks_keep_the_earliest_across_reads() -> None:

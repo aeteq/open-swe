@@ -38,7 +38,7 @@ DEFAULT_SANDBOX_SNAPSHOT_FS_CAPACITY_BYTES="137438953472"          # Optional, d
 DEFAULT_SANDBOX_VCPUS="4"                                          # Optional, default 4
 DEFAULT_SANDBOX_MEM_BYTES="17179869184"                            # Optional, default 16 GiB
 DEFAULT_SANDBOX_IDLE_TTL_SECONDS="7200"                            # Optional, default 7200 (2 h); 0 disables
-DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS="604800"                 # Optional, default 604800 (7 d); 0 disables
+DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS="0"                      # Optional, default 0: kept until Robin deletes it with its thread
 ```
 
 This is useful for pre-installing languages, frameworks, or internal tools that your repos depend on — reducing setup time per agent run.
@@ -83,12 +83,11 @@ LLM_MODEL_ID="anthropic:claude-opus-5-5"
 LLM_REASONING_EFFORT="high"
 ```
 
-When `LLM_MODEL_ID` is unset or blank, the deployment defaults to `openai:gpt-6.1-sol`, independently of provider credentials.
-The default reasoning effort is `medium`.
+When `LLM_MODEL_ID` is unset or blank, the deployment defaults to `DEFAULT_MODEL_ID` and `DEFAULT_MODEL_EFFORT` in `packages/runtime-api/src/runtime_api/model_catalog.py`, independently of provider credentials.
 
 Either variable can be set independently.
-When only the model is set, `medium` is used if supported, otherwise that model's catalog default effort is used.
-The model must be an allowed default in `openswe/dashboard/options.py`; unsupported models or incompatible efforts raise a configuration error when defaults are resolved.
+When only the model is set, `DEFAULT_MODEL_EFFORT` is used if supported, otherwise that model's catalog default effort is used.
+The model must be an allowed default in `packages/runtime-api/src/runtime_api/model_catalog.py`; unsupported models or incompatible efforts raise a configuration error when defaults are resolved.
 
 These defaults apply below explicit run, thread, and global selections, including inherited reviewer and subagent defaults.
 Existing selections are not overwritten.
@@ -110,7 +109,7 @@ The MDA run builds the chat model from it (`mda/rt/models.py`), so a model objec
 ModelChoice("anthropic:claude-opus-5-5", {"temperature": 0, "max_tokens": 16_000})
 
 # OpenAI (uses the Responses API on MDA)
-ModelChoice("openai:gpt-6.1-sol", {"max_tokens": 128_000, "reasoning": {"effort": "medium"}})
+ModelChoice("openai:gpt-6.2-sol", {"max_tokens": 128_000, "reasoning": {"effort": "medium"}})
 
 # Google
 ModelChoice("google_genai:gemini-2.5-pro", {"temperature": 0, "max_tokens": 16_000})
@@ -130,7 +129,7 @@ if cfg.source == "slack":
 else:
     # Full model for code changes from Linear
     main = ModelChoice(
-        "openai:gpt-6.1-sol", {"max_tokens": 128_000, "reasoning": {"effort": "medium"}}
+        "openai:gpt-6.2-sol", {"max_tokens": 128_000, "reasoning": {"effort": "medium"}}
     )
 
 surface.models = SurfaceModels(main=main, subagent=main)
@@ -184,6 +183,7 @@ Your organization must have the gateway enabled with Provider Secrets configured
 |---|---|---|
 | `LANGSMITH_GATEWAY_API_KEY` | `LANGSMITH_API_KEY` | LangSmith key with `gateway:invoke`. Prefer a dedicated key if the platform-provided key lacks this permission. |
 | `LANGSMITH_GATEWAY_BASE_URL` | `https://gateway.smith.langchain.com` | Regional or self-hosted gateway host. |
+| `GATEWAY_SPEND_POLICY_ID` | unset | Spend-cap policy on Robin's own gateway key. The backend logs its spend every 5 minutes (needs `organization:read` on that key) so a monitor can warn before the cap blocks. Unset: nothing is sampled. |
 
 Routing is mandatory on the backend and in MDA, applied centrally in `packages/runtime-api/src/runtime_api/models.py`.
 **OpenAI, Anthropic, Baseten, Fireworks, and Google Gemini** are supported; unsupported providers or missing gateway credentials fail rather than contacting a provider directly.

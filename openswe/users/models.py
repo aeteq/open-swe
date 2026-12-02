@@ -11,6 +11,7 @@ reference ``users.id`` instead of a provider-specific handle.
 import logging
 from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID, uuid7
 
@@ -19,10 +20,12 @@ from sqlalchemy import (
     ForeignKey,
     Select,
     Text,
+    and_,
     bindparam,
     case,
     delete,
     func,
+    literal_column,
     or_,
     select,
     text,
@@ -66,6 +69,16 @@ class UserIdentity(Base):
     team_id: Mapped[str] = mapped_column(server_default="", default="")
     linked_at: Mapped[datetime | None] = mapped_column(server_default=NOW, init=False)
     last_seen_at: Mapped[datetime | None] = mapped_column(server_default=NOW, init=False)
+
+    @classmethod
+    def login_in(cls, logins: Collection[str]) -> ColumnElement[bool]:
+        """Whether the login is one of the lowercased ``logins``, as ``user_identity_login_idx`` answers."""
+        return and_(cls.login != literal_column("''"), func.lower(cls.login).in_(logins))
+
+    @classmethod
+    def email_in(cls, emails: Collection[str]) -> ColumnElement[bool]:
+        """Whether the email is one of the lowercased ``emails``, as ``user_identity_email_idx`` answers."""
+        return and_(cls.email != literal_column("''"), func.lower(cls.email).in_(emails))
 
 
 class User(Base):
@@ -230,7 +243,7 @@ class User(Base):
                 .join(cls.identities)
                 .where(
                     UserIdentity.provider != "langsmith",
-                    func.lower(UserIdentity.email) == email.strip().lower(),
+                    UserIdentity.email_in([email.strip().lower()]),
                 )
                 .order_by(UserIdentity.last_seen_at.desc())
                 .limit(1)
@@ -250,7 +263,7 @@ class User(Base):
                         UserIdentity.user_id != self.id,
                         UserIdentity.user_id.in_(github_people),
                         UserIdentity.provider != "langsmith",
-                        func.lower(UserIdentity.email) == email,
+                        UserIdentity.email_in([email]),
                     )
                     .limit(1)
                 )
@@ -433,6 +446,8 @@ class User(Base):
         session: AsyncSession | None = None,
     ) -> UserPreferences:
         """Persist a typed patch without replacing unrelated saved preferences."""
+        from openswe.audit_logs.context import current_audit_log
+
         changes = patch.model_dump(exclude_none=True)
         if not changes:
             return self.typed_preferences
@@ -442,13 +457,26 @@ class User(Base):
             if keep_existing
             else User.preferences.op("||")(incoming)
         )
+        entry = current_audit_log.get()
         async with postgres.session(session) as session:
+            before = (
+                await session.scalar(
+                    select(User.preferences).where(User.id == self.id).with_for_update()
+                )
+                if entry is not None
+                else None
+            )
             stored = await session.scalar(
                 update(User)
                 .where(User.id == self.id)
                 .values(preferences=merged)
                 .returning(User.preferences)
             )
+            if entry is not None:
+                await postgres.AfterCommit.defer(
+                    session,
+                    partial(entry.record_personal_flags, self.id, before or {}, stored or {}),
+                )
         return UserPreferences.model_validate(stored or {})
 
     @classmethod
@@ -461,7 +489,7 @@ class User(Base):
             rows = await session.scalars(
                 select(func.lower(UserIdentity.login)).where(
                     UserIdentity.provider == "github",
-                    func.lower(UserIdentity.login).in_(wanted),
+                    UserIdentity.login_in(wanted),
                 )
             )
             return frozenset(rows.all())
@@ -587,7 +615,7 @@ class User(Base):
                 .join(cls.identities)
                 .where(
                     UserIdentity.provider == "github",
-                    func.lower(UserIdentity.login).in_(wanted),
+                    UserIdentity.login_in(wanted),
                 )
                 .order_by(UserIdentity.last_seen_at)
             )
@@ -640,7 +668,7 @@ class User(Base):
                 .join(cls.identities)
                 .where(
                     UserIdentity.provider == provider,
-                    func.lower(UserIdentity.login) == login.lower(),
+                    UserIdentity.login_in([login.lower()]),
                 )
                 .order_by(UserIdentity.last_seen_at.desc())
                 .limit(1)
@@ -874,8 +902,8 @@ class User(Base):
         wanted = [entry.strip().lower() for entry in admins if entry.strip()]
         listed = select(UserIdentity.user_id).where(
             or_(
-                (UserIdentity.provider == "github") & func.lower(UserIdentity.login).in_(wanted),
-                (UserIdentity.provider != "langsmith") & func.lower(UserIdentity.email).in_(wanted),
+                (UserIdentity.provider == "github") & UserIdentity.login_in(wanted),
+                (UserIdentity.provider != "langsmith") & UserIdentity.email_in(wanted),
             )
         )
         async with postgres.session() as session:

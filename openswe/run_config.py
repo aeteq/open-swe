@@ -225,6 +225,7 @@ class RunConfig(BaseModel):
     personal_settings_tools_enabled: StrictBool = False
     slack_ask: bool | None = None
     slack_kickoff_eligible: bool | None = None
+    slack_option_selection: StrictBool = False
     # First run of a thread broken out from another Slack thread.
     slack_breakout: bool | None = None
     # Slash command callback the `/oswe` acknowledgement is replaced through.
@@ -252,6 +253,9 @@ class RunConfig(BaseModel):
     automation_invocation_id: str | None = None
     automation_slack_reply: AutomationSlackReply | None = None
     background_task_completion: bool | None = None
+    # A proactive check-in, which reads what others wrote and runs with nobody watching.
+    proactive_check_in: bool | None = None
+    background_requester_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -323,7 +327,12 @@ class RunConfig(BaseModel):
     @classmethod
     def from_runtime(cls) -> Self:
         """Parse the running graph's own ``configurable``."""
-        return cls.from_config(get_config())
+        return cls.from_config(cls.runtime_config())
+
+    @staticmethod
+    def runtime_config() -> Mapping[str, object]:
+        """The running graph's whole ``RunnableConfig``, its run metadata included."""
+        return get_config()
 
     def dump(self) -> dict[str, Any]:
         """The JSON value to store, preserving exactly the keys that were set.
@@ -440,6 +449,14 @@ class RunConfig(BaseModel):
         if self.slack_ask_mode:
             return bool(self.slack_thread.channel_id.strip())
         return bool(self.slack_thread.channel_id.strip() and self.slack_thread.thread_ts.strip())
+
+    async def github_requester(self) -> User | None:
+        """The person whose GitHub account this run acts for, if it acts for one."""
+        from openswe.users import User
+
+        if not self.github_linked or not self.github_login:
+            return None
+        return await User.for_login("github", self.github_login)
 
     async def automation_creator(self) -> User | None:
         """Resolve the saved personal automation creator for spend attribution."""

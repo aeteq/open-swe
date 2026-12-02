@@ -14,8 +14,11 @@ from openswe.slack.channels import SlackChannel
 from openswe.users.models import User, UserIdentity
 from tests.conftest import serve_threads_from
 from tests.slack.test_slack_solo_threads import _Harness
+from tests.support.models import TestModels
 
 slack_breakout_tool = importlib.import_module("openswe.slack.tools.start_new_thread")
+_NONE_EFFORT_MODEL = TestModels.pick(effort="none")
+_NO_NONE_EFFORT_MODEL = TestModels.pick(effort="max", without_effort="none")
 
 
 def _channel(*, private: bool) -> SlackChannel | None:
@@ -357,13 +360,15 @@ async def test_a_breakout_mda_cant_open_starts_no_run(
     ("model", "effort"),
     [
         ("unknown:model", None),
-        ("anthropic:claude-fable-5-2", None),
-        ("anthropic:claude-opus-5-5", "none"),
+        (TestModels.FABLE, None),
+        (TestModels.GOOGLE, None),
+        (_NO_NONE_EFFORT_MODEL, "none"),
     ],
 )
 async def test_breakout_rejects_invalid_model_settings_without_creating_thread(
-    monkeypatch: pytest.MonkeyPatch, model: str, effort: str | None
+    hidden_model: str, monkeypatch: pytest.MonkeyPatch, model: str, effort: str | None
 ) -> None:
+    del hidden_model
     monkeypatch.setattr("openswe.run_config.get_config", _config)
     captured: dict[str, object] = {}
     monkeypatch.setattr(slack_breakout_tool, "langgraph_client", lambda: _FakeClient(captured))
@@ -378,19 +383,33 @@ async def test_breakout_rejects_invalid_model_settings_without_creating_thread(
     assert "Unsupported" in str(result["error"])
     options = result["available_models"]
     assert isinstance(options, list)
-    assert any(option["id"] == "anthropic:claude-opus-5-5" for option in options)
-    assert all(option["id"] != "anthropic:claude-fable-5-2" for option in options)
+    assert any(option["id"] == TestModels.PERFORMANCE for option in options)
+    assert all(option["id"] != TestModels.FABLE for option in options)
     if effort is not None:
-        assert result["available_efforts"] == ["low", "medium", "high", "xhigh", "max"]
+        assert result["available_efforts"] == TestModels.option(_NO_NONE_EFFORT_MODEL)["efforts"]
     assert "thread_create" not in captured
     post.assert_not_awaited()
 
 
-@pytest.mark.parametrize("model", [None, "anthropic:claude-opus-5-5"])
+@pytest.mark.parametrize(
+    ("model", "effort", "inherited_model"),
+    [
+        (None, None, None),
+        (TestModels.PERFORMANCE, None, None),
+        (None, "high", TestModels.GOOGLE),
+    ],
+)
 async def test_web_breakout_does_not_post_or_bind_slack(
-    monkeypatch: pytest.MonkeyPatch, model: str | None
+    hidden_model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
+    effort: str | None,
+    inherited_model: str | None,
 ) -> None:
-    monkeypatch.setattr("openswe.run_config.get_config", _config)
+    del hidden_model
+    config = _config()
+    config["configurable"]["resolved_agent_model_id"] = inherited_model
+    monkeypatch.setattr("openswe.run_config.get_config", lambda: config)
     dispatch = AsyncMock(return_value=True)
     post = AsyncMock()
     bind = AsyncMock()
@@ -398,14 +417,17 @@ async def test_web_breakout_does_not_post_or_bind_slack(
     monkeypatch.setattr(slack_breakout_tool, "post_slack_top_level_message_with_ts", post)
     monkeypatch.setattr(slack_breakout_tool, "bind_slack_thread_id", bind)
     result = await slack_breakout_tool.slack_breakout_thread(
-        "Side question", "Explain this", destination="web", model=model
+        "Side question", "Explain this", destination="web", model=model, effort=effort
     )
     assert result["success"] is True
     assert "slack_url" not in result
     request = dispatch.await_args.args[0]
     assert request.context_thread_ts == _config()["configurable"]["slack_thread"]["thread_ts"]
     assert request.text == "Explain this"
-    assert dispatch.await_args.kwargs["model_choice"] == ((model, "high") if model else None)
+    expected_effort = TestModels.option(model)["default_effort"] if model else effort
+    assert dispatch.await_args.kwargs["model_choice"] == (
+        (model or inherited_model, expected_effort) if model or inherited_model else None
+    )
     post.assert_not_awaited()
     bind.assert_not_awaited()
 
@@ -416,16 +438,16 @@ async def test_web_breakout_does_not_post_or_bind_slack(
         ("C1", "C1", None, None, "anthropic:claude-sonnet-4-5", "high"),
         ("D1", "D1", None, None, "anthropic:claude-sonnet-4-5", "high"),
         ("C3", "C3", None, None, "anthropic:claude-sonnet-4-5", "high"),
-        ("C1", "C1", "anthropic:claude-opus-5-5", "max", "anthropic:claude-opus-5-5", "max"),
+        ("C1", "C1", TestModels.PERFORMANCE, "max", TestModels.PERFORMANCE, "max"),
         (
             "C1",
             "C1",
-            "google_genai:gemini-4-hydrogen",
+            TestModels.GOOGLE,
             None,
-            "google_genai:gemini-4-hydrogen",
-            "high",
+            TestModels.GOOGLE,
+            TestModels.option(TestModels.GOOGLE)["default_effort"],
         ),
-        ("C1", "C1", None, "none", "openai:gpt-6.1-sol", "none"),
+        ("C1", "C1", None, "none", _NONE_EFFORT_MODEL, "none"),
     ],
 )
 @pytest.mark.usefixtures("registry_db")
@@ -515,7 +537,7 @@ async def test_slack_breakout_thread_success(
     monkeypatch.setattr(solo_threads, "slack_thread_mutation_lock", routing.mutation_lock)
     config = _config()
     config["configurable"]["slack_thread"]["channel_id"] = source
-    config["configurable"]["resolved_agent_model_id"] = "openai:gpt-6.1-sol"
+    config["configurable"]["resolved_agent_model_id"] = _NONE_EFFORT_MODEL
     monkeypatch.setattr("openswe.run_config.get_config", lambda: config)
     monkeypatch.setattr(slack_breakout_tool, "bind_slack_thread_id", fake_bind)
     monkeypatch.setattr(slack_breakout_tool, "langgraph_client", lambda: fake_client)

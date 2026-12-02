@@ -14,7 +14,13 @@ import { dashboardApiUrl } from "@/lib/dashboard-fetch"
 
 import type { StructuredEntity } from "./structuredInputMessages"
 import type { PassageReply } from "@/features/agents/utils/passageReply"
-import type { AnyImageChunk, Chunk, Message, ToolExecutionChunk } from "./types"
+import type {
+  AnyImageChunk,
+  Chunk,
+  ImageChunk,
+  Message,
+  ToolExecutionChunk,
+} from "./types"
 
 function senderNote(entity: StructuredEntity | undefined): string | undefined {
   if (entity?.senderType === "bot") return undefined
@@ -203,14 +209,20 @@ function inlineImage(block: Record<string, unknown>): InlineImage {
 
 /**
  * Where the dashboard serves an image the state read links to in place of its
- * bytes: the transcript's copy, behind the thread's own read check.
+ * bytes: the thread's stored attachment, behind the thread's own read check.
+ * Older backends serve it under `/transcript`; the path is kept as sent.
  */
 const STORED_IMAGE_PATH =
-  /^\/dashboard\/api(\/threads\/[^/?#]+\/transcript\/attachments\/[^/?#]+)$/
+  /^\/dashboard\/api(\/threads\/[^/?#]+\/(?:transcript\/)?attachments\/[^/?#]+)$/
+
+function storedImagePath(url: string): string | undefined {
+  return STORED_IMAGE_PATH.exec(url)?.[1]
+}
 
 /**
  * What a content block shows: its inline bytes, or the stored copy it links to,
- * which loads with the session when shown, as the transcript view's do.
+ * which loads with the session when shown. A stored file (a `file` block, which
+ * the server adds for what the run read from its sandbox) shows by its name.
  */
 function imageChunk(block: Record<string, unknown>): AnyImageChunk | null {
   const fileName = block.fileName ?? block.file_name
@@ -218,8 +230,9 @@ function imageChunk(block: Record<string, unknown>): AnyImageChunk | null {
   const { base64, mimeType } = inlineImage(block)
   if (base64 && mimeType) return { kind: "image", base64, mimeType, ...named }
   const path =
-    block.type === "image" && typeof block.url === "string"
-      ? STORED_IMAGE_PATH.exec(block.url)?.[1]
+    (block.type === "image" || block.type === "file") &&
+    typeof block.url === "string"
+      ? storedImagePath(block.url)
       : undefined
   if (!path) return null
   const storedType = block.mime_type
@@ -230,6 +243,33 @@ function imageChunk(block: Record<string, unknown>): AnyImageChunk | null {
     ...(typeof storedType === "string" ? { mimeType: storedType } : {}),
     ...named,
   }
+}
+
+/**
+ * A file a person attached, shown as a named chip as the composer showed it.
+ * A tool result names its files in its output text instead.
+ */
+function fileChunk(block: Record<string, unknown>): ImageChunk | null {
+  if (block.type !== "file") return null
+  const { base64, mime_type: mimeType } = block
+  const fileName = block.filename ?? block.file_name
+  if (typeof base64 !== "string" || typeof mimeType !== "string") return null
+  return {
+    kind: "image",
+    base64,
+    mimeType,
+    ...(typeof fileName === "string" && fileName ? { fileName } : {}),
+  }
+}
+
+function attachmentChunks(content: unknown): Array<AnyImageChunk> {
+  if (!Array.isArray(content)) return []
+  return content.flatMap((item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return []
+    const block = item as Record<string, unknown>
+    const chunk = imageChunk(block) ?? fileChunk(block)
+    return chunk ? [chunk] : []
+  })
 }
 
 function imageChunks(content: unknown): Array<AnyImageChunk> {
@@ -395,7 +435,7 @@ export function streamMessagesToUi(
     if (HumanMessage.isInstance(raw)) {
       if (raw.additional_kwargs.lc_source === "summarization") return
       const content = (raw as unknown as { content?: unknown }).content
-      const chunks: Array<Chunk> = imageChunks(content)
+      const chunks: Array<Chunk> = attachmentChunks(content)
       const parsed = parseStructuredInput(raw.text, structuredEntities)
       if (parsed.type === "entity") return
       if (parsed.type === "message" && isSilentSender(parsed.sender)) return

@@ -6,15 +6,12 @@ from typing import Final, Literal
 from openswe.run_config import RunConfig
 
 ModelTier = Literal["balanced", "performance"]
-# Adaptive's arms: the classifier picks the model, or Performance runs as its control.
-AdaptiveArm = Literal["router", "performance"]
 
 
 class RoutingArm:
     """Which arm of the model experiment a thread runs on, by a stable hash of its id."""
 
-    # The share of experiment threads that run on Performance; the rest run on Balanced,
-    # or with Adaptive routing on, through the classifier.
+    # The share of split-experiment threads that run on Performance; the rest run on Balanced.
     PERFORMANCE_SHARE: Final = 0.5
     # Sources no person starts: automations and API runs.
     AUTOMATED_SOURCES: Final = frozenset({"schedule", "api"})
@@ -31,9 +28,10 @@ class RoutingArm:
         return "performance" if cls.on_performance(thread_id) else "balanced"
 
     @classmethod
-    def adaptive(cls, thread_id: str) -> AdaptiveArm:
-        """The Adaptive arm the thread hashes into."""
-        return "performance" if cls.on_performance(thread_id) else "router"
+    def tool_mode(cls, thread_id: str) -> Literal["code", "traditional"]:
+        """Assign tool modes independently of the model-routing experiment."""
+        digest = hashlib.sha256(f"tool-mode-v1:{thread_id}".encode()).digest()
+        return "code" if digest[0] < 128 else "traditional"
 
     @classmethod
     def automated(cls, cfg: RunConfig) -> bool:

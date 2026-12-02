@@ -31,6 +31,7 @@ from runtime_api.slack import (
     SlackMessageActed,
     SlackMessageFacts,
     SlackMessageFactsRequest,
+    SlackRunThread,
     SlackTurnDeclined,
     SlackTurnRun,
     SlackTurnStarted,
@@ -60,12 +61,14 @@ from openswe.slack.payloads import SlackChannelContext, SlackEventEnvelope, Slac
 from openswe.slack.records import lookup_slack_thread_id
 from openswe.slack.request import SlackRequest
 from openswe.slack.retry import SlackRetry
+from openswe.slack.run_timing import TRIGGER_KEY, SlackRunTimeline
 from openswe.slack.solo_threads import allow_solo_thread_followup, track_explicit_mention
 from openswe.slack.tools.search import SlackSearchGrant
 from openswe.slack.webhook import SlackTurnRead
 from openswe.threads import index
 from openswe.threads.router import channel_run_metadata, channel_run_starting
 from openswe.threads.runtimes import RUNTIMES
+from openswe.threads.workflow_approval import WORKFLOW_PUSH_RETRY_KEY
 from openswe.users import User
 from openswe.users.shared_reads import SharedUserReads
 from openswe.webhooks import common
@@ -361,6 +364,7 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
         )
     )
     read: SlackTurnRead | None = None
+    slack_thread: SlackRunThread | None = None
     match turn.kind:
         case "by_the_way":
             request = request.model_copy(update={"by_the_way": parsed.argument})
@@ -384,6 +388,10 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
                     declined=SlackTurnDeclined(reason="breakout", message=refusal)
                 )
             request, repo = opened
+            # The run is its new Slack thread's, not the one the command was typed in.
+            slack_thread = SlackRunThread(
+                channel_id=request.channel_id, thread_ts=request.thread_ts
+            )
         case "move":
             request = request.model_copy(
                 update={"move_thread": True, "move_channel_id": turn.move_channel_id}
@@ -424,6 +432,7 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
         start.thread_id = UUID(run_thread)
         # The channel starts the new thread with what its conversation's thread holds.
         start.branches_conversation = bool(request.held_thread_id)
+        start.slack_thread = slack_thread
     if start.run is not None and request.web_only:
         await _notify_web_breakout(request, webhook_id)
     return start
@@ -572,6 +581,10 @@ async def plan_slack_click(call: ChannelCall, plan: PlanSlackClick) -> SlackClic
             return SlackClickStart(acted=False, workflow_push=status)
         if status == "rejected":
             return SlackClickStart(workflow_push="rejected")
+        if await RUNTIMES.mda_runtime.has_queued_run(run_thread, marked=WORKFLOW_PUSH_RETRY_KEY):
+            # A retry an earlier approval queued hasn't started yet, and pushes this one too.
+            _no_run("a queued push retry covers it", **fields)
+            return SlackClickStart(workflow_push="approved")
     start = SlackClickStart(workflow_push="approved" if status == "approved" else None)
     request = await _click_request(plan, click, run_thread, channel_context, concierge=concierge)
     repo = await common.get_slack_repo_config(
@@ -582,7 +595,12 @@ async def plan_slack_click(call: ChannelCall, plan: PlanSlackClick) -> SlackClic
         thread_id=run_thread,
     )
     try:
-        turn = await _prepare_run(run_thread, request, repo)
+        turn = await _prepare_run(
+            run_thread,
+            request,
+            repo,
+            metadata={WORKFLOW_PUSH_RETRY_KEY: True} if status == "approved" else None,
+        )
     except Exception as exc:  # noqa: BLE001 - the person hears about it instead
         await service.notify_slack_processing_error(request, repo.repo if repo else None, exc)
         _no_run("building the run failed", **fields)
@@ -724,6 +742,7 @@ async def _click_request(
         event_ts=plan.action_ts,
         event_id=f"slack-click:{uuid7()}",
         user_id=plan.user_id,
+        option_selection=isinstance(click, OptionClick),
         text=click.text
         if isinstance(click, OptionClick)
         else prompt("runs/workflow-push-approved"),
@@ -767,6 +786,7 @@ async def _prepare_run(
     repo: common.SlackRepoResolution | None,
     *,
     read: SlackTurnRead | None = None,
+    metadata: dict[str, JsonValue] | None = None,
 ) -> SlackTurnStarted:
     prompt = None
     if request.by_the_way is not None:
@@ -775,6 +795,7 @@ async def _prepare_run(
         prepared, prompt = await service.prepare_slack_channel_run(request, repo, read=read)
     if prepared is None:
         return SlackTurnStarted()
+    SlackRunTimeline.count_message()
     if request.move_thread:
         _mark_move(prepared.input, request.move_channel_id)
 
@@ -785,7 +806,9 @@ async def _prepare_run(
             **common.AGENT_VERSION_METADATA,
             CHANNEL_METADATA_KEY: mda_forwarding.CHANNEL,
             "slack_trigger_ts": prepared.trigger_ts,
+            TRIGGER_KEY: SlackRunTimeline.trigger_of(prepared.input),
             "slack_concierge_message_ts": prepared.concierge_message_ts,
+            **(metadata or {}),
         },
         source="slack",
         origin=request.origin,
@@ -795,6 +818,7 @@ async def _prepare_run(
         thread_id,
         {
             "assistant_id": "agent",
+            "input": cast(JsonValue, prepared.input),
             "config": cast(JsonValue, run_config),
             # So the attribution the run's hooks read rides in its run token.
             "metadata": cast(JsonValue, run_config["metadata"]),

@@ -7,11 +7,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from langchain_core.messages import HumanMessage
 
 from openswe import run_config
 from openswe.input_messages import human_input, person_introduction
 from openswe.message_queue import QueuedMessage
 from openswe.slack import allowed_bots
+from openswe.threads.index import IndexedThread
+from openswe.utils.dashboard_handoff import dashboard_input_context
 
 threads_tool = importlib.import_module("openswe.tools.threads")
 slack_channels = importlib.import_module("openswe.slack.tools.channels")
@@ -117,6 +120,7 @@ async def test_actor_uses_latest_resolvable_github_sender(
     )
 
 
+@pytest.mark.usefixtures("detail_client")
 @pytest.mark.parametrize("authorized", [True, False])
 async def test_github_sender_can_use_thread_tools_only_when_authorized(
     monkeypatch: pytest.MonkeyPatch, authorized: bool
@@ -148,7 +152,6 @@ async def test_github_sender_can_use_thread_tools_only_when_authorized(
     monkeypatch.setattr(
         threads_tool, "get_dashboard_thread", AsyncMock(return_value={"id": "thread-1"})
     )
-    monkeypatch.setattr(threads_tool, "langgraph_client", _DetailClient)
     for name, value in (
         ("get_plan_content", {}),
         ("list_plan_comments", []),
@@ -863,15 +866,6 @@ async def test_slack_bot_reader_requires_allowed_bot_on_its_own_public_thread(
 class _DetailClient:
     def __init__(self) -> None:
         self.threads = SimpleNamespace(
-            get=AsyncMock(
-                return_value={
-                    "thread_id": "thread-1",
-                    "metadata": {
-                        "github_login": "octocat",
-                        "participant_logins": ["octocat", "reviewer"],
-                    },
-                }
-            ),
             get_state=AsyncMock(
                 return_value={
                     "values": {
@@ -906,20 +900,34 @@ class _DetailClient:
         self.runs = SimpleNamespace(list=AsyncMock(side_effect=_list_runs))
 
 
+@pytest.fixture
+def detail_client(monkeypatch: pytest.MonkeyPatch) -> _DetailClient:
+    client = _DetailClient()
+    monkeypatch.setattr(threads_tool, "langgraph_client", lambda: client)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        threads_tool.THREADS,
+        "get",
+        AsyncMock(
+            return_value=IndexedThread(
+                thread_id="thread-1",
+                runtime="mda",
+                metadata={"participant_logins": ["octocat", "reviewer"]},
+                status="idle",
+                created_at=now,
+                updated_at=now,
+            )
+        ),
+    )
+    return client
+
+
 @pytest.mark.parametrize("visibility", ["public", "private"])
 async def test_allowed_slack_bot_inspects_only_public_threads(
     monkeypatch: pytest.MonkeyPatch, visibility: str
 ) -> None:
     _slack_bot_run(monkeypatch)
-    original_get = threads_tool.langgraph_client().threads.get
     client = _DetailClient()
-
-    async def get(thread_id: str) -> dict[str, object]:
-        if thread_id == "automation-thread":
-            return await original_get(thread_id)
-        return {"thread_id": thread_id, "metadata": {"visibility": visibility}}
-
-    client.threads.get = get
     monkeypatch.setattr(threads_tool, "langgraph_client", lambda: client)
     monkeypatch.setattr(
         threads_tool,
@@ -948,11 +956,11 @@ async def test_allowed_slack_bot_inspects_only_public_threads(
 
 
 async def test_get_thread_counts_pending_run_outside_history_window(
-    monkeypatch: pytest.MonkeyPatch, registry_db: None
+    monkeypatch: pytest.MonkeyPatch, registry_db: None, detail_client: _DetailClient
 ) -> None:
     monkeypatch.setenv("DASHBOARD_BASE_URL", "https://dashboard.example")
     await QueuedMessage.put("thread-1", "queued")
-    client = _DetailClient()
+    client = detail_client
 
     async def _list_runs(*args: object, **kwargs: object) -> list[dict[str, object]]:
         if kwargs.get("status") == "pending":
@@ -982,7 +990,6 @@ async def test_get_thread_counts_pending_run_outside_history_window(
             }
         ),
     )
-    monkeypatch.setattr(threads_tool, "langgraph_client", lambda: client)
     monkeypatch.setattr(threads_tool, "get_plan_content", AsyncMock(return_value={}))
     monkeypatch.setattr(threads_tool, "list_plan_comments", AsyncMock(return_value=[]))
     monkeypatch.setattr(threads_tool, "get_workflow_push_approvals", AsyncMock(return_value={}))
@@ -1078,9 +1085,9 @@ def test_transcript_filters_private_and_tool_content() -> None:
 @pytest.mark.parametrize("role", ["ai", "assistant"])
 @pytest.mark.parametrize("outcome", ["Done", "x" * 5_000 + "\nretry ledger: complete"])
 async def test_get_thread_exposes_latest_outcome(
-    monkeypatch: pytest.MonkeyPatch, role: str, outcome: str
+    monkeypatch: pytest.MonkeyPatch, role: str, outcome: str, detail_client: _DetailClient
 ) -> None:
-    client = _DetailClient()
+    client = detail_client
     timestamp = "2026-08-20T12:01:00Z"
     client.threads.get_state.return_value = {
         "values": {
@@ -1099,7 +1106,6 @@ async def test_get_thread_exposes_latest_outcome(
         "_authorized_locator",
         AsyncMock(return_value=("thread-1", {"id": "thread-1", "status": "finished"})),
     )
-    monkeypatch.setattr(threads_tool, "langgraph_client", lambda: client)
     monkeypatch.setattr(threads_tool, "get_plan_content", AsyncMock(return_value={}))
     monkeypatch.setattr(threads_tool, "list_plan_comments", AsyncMock(return_value=[]))
     monkeypatch.setattr(threads_tool, "get_workflow_push_approvals", AsyncMock(return_value={}))
@@ -1154,21 +1160,59 @@ def test_transcript_budgets_keep_newest_messages(count: int, width: int, retaine
         assert all(not message["truncated"] for message in returned[1:])
 
 
-def test_admin_thread_actions_require_admin() -> None:
-    options = {
-        "admin_thread": True,
-        "running": False,
-        "resolved": False,
-        "can_delete_plan_comment": False,
-        "plan": {},
-        "approvals": {},
-    }
+@pytest.mark.usefixtures("detail_client")
+@pytest.mark.parametrize(
+    ("runtime", "trigger_kind", "admin_thread", "admin", "can_send"),
+    [
+        ("mda", None, False, False, True),
+        ("local", None, False, True, False),
+        ("mda", "slack_bot", False, True, False),
+        ("mda", None, True, False, False),
+        ("mda", None, True, True, True),
+    ],
+)
+async def test_get_thread_only_offers_handoffs_to_writable_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: Literal["local", "mda"],
+    trigger_kind: str | None,
+    admin_thread: bool,
+    admin: bool,
+    can_send: bool,
+) -> None:
+    monkeypatch.setenv("CONFIGURED_ADMINS", "octocat" if admin else "other")
+    monkeypatch.setattr(threads_tool, "_reader", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(
+        threads_tool, "get_dashboard_thread", AsyncMock(return_value={"id": "thread-1"})
+    )
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        threads_tool.THREADS,
+        "get",
+        AsyncMock(
+            return_value=IndexedThread(
+                thread_id="thread-1",
+                runtime=runtime,
+                metadata={
+                    "source": "slack",
+                    "trigger_kind": trigger_kind,
+                    "admin_thread": admin_thread,
+                },
+                status="idle",
+                created_at=now,
+                updated_at=now,
+            )
+        ),
+    )
+    monkeypatch.setattr(threads_tool, "get_plan_content", AsyncMock(return_value={}))
+    monkeypatch.setattr(threads_tool, "list_plan_comments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(threads_tool, "get_workflow_push_approvals", AsyncMock(return_value={}))
+    monkeypatch.setattr(threads_tool, "_queued_message_count", AsyncMock(return_value=0))
+    monkeypatch.setattr(threads_tool, "get_langsmith_thread_cost", AsyncMock(return_value=None))
 
-    member_actions = threads_tool._available_actions(admin=False, **options)
-    admin_actions = threads_tool._available_actions(admin=True, **options)
+    result = await threads_tool.get_thread("thread-1")
 
-    assert "send_message" not in member_actions
-    assert "send_message" in admin_actions
+    assert result["success"] is True
+    assert ("send_message" in result["available_actions"]) is can_send
 
 
 async def test_manage_thread_renames_with_dashboard_validation(
@@ -1329,8 +1373,42 @@ async def test_manage_thread_starts_idle_message_with_fixed_command(
     assert isinstance(command["id"], int)
     assert command["method"] == "run.start"
     assert "plan_mode" not in command["params"]["config"]["configurable"]
+    # A busy thread may take it into its live run.
+    assert "multitask_strategy" not in command["params"]
     assert awaited.kwargs["relayed_from"] == "coordinator"
     assert awaited.kwargs["relayed_origin"] == origin
+
+    # One that picks its model waits for a run of its own, which answers on that model.
+    await threads_tool.manage_thread(
+        "thread-1",
+        "send_message",
+        message="Continue",
+        model_id="anthropic:claude-fable-5-2",
+        effort="high",
+    )
+    awaited = proxy.await_args
+    assert awaited is not None
+    assert json.loads(awaited.args[2])["params"]["multitask_strategy"] == "enqueue"
+
+
+async def test_manage_thread_reports_run_start_error_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(
+        threads_tool, "get_dashboard_thread", AsyncMock(return_value={"id": "thread-1"})
+    )
+    monkeypatch.setattr(
+        threads_tool,
+        "proxy_dashboard_thread_commands",
+        AsyncMock(
+            return_value=(200, b'{"type":"error","message":"Cannot post"}', "application/json")
+        ),
+    )
+
+    result = await threads_tool.manage_thread("thread-1", "send_message", message="Reply")
+
+    assert result == {"success": False, "error": "Cannot post"}
 
 
 async def test_manage_thread_rejects_plan_format_conversion(
@@ -1361,16 +1439,32 @@ async def test_manage_thread_rejects_plan_format_conversion(
     update.assert_not_awaited()
 
 
+def _taken(relayed_from: str | None, *, kwargs: bool) -> HumanMessage:
+    """A person's web message as a run holds it once it took the message in: with its
+    provenance, or with only its envelope, as a message whose provenance was lost reads."""
+    built = human_input("Pushed the fix", dashboard_input_context("github:octocat", relayed_from))
+    return HumanMessage.model_validate(
+        {
+            "content": built["content"],
+            "additional_kwargs": built.get("additional_kwargs", {}) if kwargs else {},
+        }
+    )
+
+
 @pytest.mark.parametrize(
-    ("login", "relayed_from", "action", "queued_run_id", "allowed"),
+    ("login", "relayed_from", "action", "taken", "allowed"),
     [
         ("octocat", "coordinator", "send_message", None, True),
         ("other-user", "coordinator", "send_message", None, False),
         ("octocat", "unrelated", "send_message", None, False),
         ("octocat", "coordinator", "cancel", None, False),
-        ("octocat", "coordinator", "send_message", "worker-run", True),
-        ("octocat", "coordinator", "send_message", "previous-run", False),
-        ("octocat", None, "send_message", "worker-run", False),
+        # Relayed into a run that was already going, which took the message in.
+        ("octocat", "coordinator", "send_message", ["coordinator"], True),
+        # Text alone never vouches for a relay: a message can say anything.
+        ("octocat", "coordinator", "send_message", ["envelope:coordinator"], False),
+        # A person wrote since: the turn is theirs, no longer the relay's.
+        ("octocat", "coordinator", "send_message", ["coordinator", None], False),
+        ("octocat", None, "send_message", [None], False),
     ],
 )
 async def test_public_worker_can_only_reply_to_its_owners_relaying_private_thread(
@@ -1378,7 +1472,7 @@ async def test_public_worker_can_only_reply_to_its_owners_relaying_private_threa
     login: str,
     relayed_from: str | None,
     action: str,
-    queued_run_id: str | None,
+    taken: list[str | None] | None,
     allowed: bool,
 ) -> None:
     monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor(login=login)))
@@ -1389,7 +1483,7 @@ async def test_public_worker_can_only_reply_to_its_owners_relaying_private_threa
             "configurable": {
                 "thread_id": "worker",
                 "run_id": "worker-run",
-                "relayed_from_thread_id": relayed_from if queued_run_id is None else None,
+                "relayed_from_thread_id": relayed_from if taken is None else None,
             }
         },
     )
@@ -1410,8 +1504,16 @@ async def test_public_worker_can_only_reply_to_its_owners_relaying_private_threa
     proxy = AsyncMock(return_value=(200, b'{"result":{"run_id":"report-run"}}', "application/json"))
     monkeypatch.setattr(threads_tool, "proxy_dashboard_thread_commands", proxy)
     state = (
-        {"relay_run_id": queued_run_id, "relayed_from_thread_id": relayed_from}
-        if queued_run_id is not None
+        {
+            "messages": [
+                _taken(
+                    entry.removeprefix("envelope:") if entry else None,
+                    kwargs=not (entry or "").startswith("envelope:"),
+                )
+                for entry in taken
+            ]
+        }
+        if taken is not None
         else None
     )
 

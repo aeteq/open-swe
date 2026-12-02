@@ -1,9 +1,9 @@
 import { createContext, useContext } from "react"
 
-import { useStreamPreference } from "@/lib/streamPreference"
+import { useThreadSourcePreference } from "@/lib/threadSourcePreference"
 
 import { useAgentStreamSource } from "./useAgentStreamSource"
-import { useTranscriptSource } from "./useTranscriptSource"
+import { useRuntimeTranscriptSource } from "./useRuntimeTranscriptSource"
 import type { ReactNode } from "react"
 import type { ThreadSource } from "./types"
 
@@ -17,7 +17,7 @@ export function useRefreshThreadSource(): (() => void) | null {
 
 /**
  * The thread's transcript and run controls, whichever backend serves them.
- * Everything under a thread page reads the thread through this, so the two
+ * Everything under a thread page reads the thread through this, so the
  * backends differ in exactly one place: which provider the page mounts.
  */
 export function useThreadSource(): ThreadSource {
@@ -50,14 +50,14 @@ function StreamSource({
   )
 }
 
-function TranscriptSource({
+function RuntimeTranscriptSource({
   threadId,
   children,
 }: {
   threadId: string
   children: ReactNode
 }) {
-  const source = useTranscriptSource(threadId)
+  const source = useRuntimeTranscriptSource(threadId)
   return (
     <ThreadSourceContext.Provider value={source}>
       {children}
@@ -67,25 +67,24 @@ function TranscriptSource({
 
 /**
  * Picks the thread's source. The component identity differs per kind, so each
- * implementation owns its own hooks and neither runs for the other's threads:
- * a transcript thread never opens an SDK stream, because only `StreamSource`
- * mounts one and the page renders this once the thread detail has resolved.
+ * implementation owns its own hooks and none runs for another's threads: a
+ * `useTranscript` thread never opens an SDK stream, because only `StreamSource`
+ * mounts one.
  */
 export function ThreadSourceProvider({
   threadId,
-  transcript,
   children,
 }: {
   threadId: string
-  /** True for threads whose metadata says the event log serves them. */
-  transcript: boolean
   children: ReactNode
 }) {
-  const preferStream = useStreamPreference()
-
-  if (!transcript || preferStream) {
-    return <StreamSource threadId={threadId}>{children}</StreamSource>
+  if (useThreadSourcePreference() === "use_transcript") {
+    return (
+      <RuntimeTranscriptSource threadId={threadId}>
+        {children}
+      </RuntimeTranscriptSource>
+    )
   }
 
-  return <TranscriptSource threadId={threadId}>{children}</TranscriptSource>
+  return <StreamSource threadId={threadId}>{children}</StreamSource>
 }

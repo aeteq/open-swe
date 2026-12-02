@@ -65,7 +65,7 @@ from managed_deepagents import (
 from managed_deepagents._memory.layers import MemoryLayers
 from managed_deepagents._memory_instructions import create_memory_instructions_middleware
 from managed_deepagents.runtime import _parent_trace
-from pydantic import BaseModel, JsonValue, SecretStr
+from pydantic import BaseModel, Field, JsonValue, SecretStr
 from rt.backend import (
     BackendCallError,
     BackendUnavailableError,
@@ -79,6 +79,7 @@ from rt.gateway import RUN_GATEWAY
 from rt.git_evidence import TurnGit, turn_git
 from rt.kinds import KINDS
 from rt.loop import RunLoop
+from rt.managed_sandbox import OpenedSandbox
 from rt.middleware import BackendRunMiddleware, RunState, RuntimeToolsMiddleware
 from rt.model_calls import MODEL_OUTAGE_MESSAGE, model_call_guards
 from rt.routing import Route, RouteClassifier
@@ -222,27 +223,44 @@ async def test_calls_to_the_backend_keep_their_connection_alive(
     from rt.backend import _Connections
 
     made: list[list[tuple[int, int, int]]] = []
+    limited: list[httpx2.Limits] = []
     real = httpx2.AsyncHTTPTransport
 
-    def transport(*, socket_options: list[tuple[int, int, int]]) -> httpx2.AsyncHTTPTransport:
+    def transport(
+        *, socket_options: list[tuple[int, int, int]], limits: httpx2.Limits
+    ) -> httpx2.AsyncHTTPTransport:
         made.append(list(socket_options))
-        return real(socket_options=socket_options)
+        limited.append(limits)
+        return real(socket_options=socket_options, limits=limits)
 
     monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
 
     _Connections().client()
 
     [options] = made
+    [limits] = limited
+    # Long enough that a run's next call reuses the connection rather than opening one.
+    assert limits.keepalive_expiry is not None and limits.keepalive_expiry >= 30
     assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options
     assert all(seconds <= 60 for level, name, seconds in options if level == socket.IPPROTO_TCP)
 
 
 @pytest.mark.parametrize(
     ("failure", "failures", "attempts"),
-    [("connect", 10, 11), ("connect", 11, 11), (503, 1, 1), (504, 1, 1)],
+    [
+        ("connect", 10, 11),
+        ("connect", 11, 11),
+        # A connection that never opened sent nothing, so even a call made once goes again.
+        ("connect_timeout", 10, 11),
+        (503, 1, 1),
+        (504, 1, 1),
+    ],
 )
 async def test_a_tool_call_the_backend_never_answered(
-    monkeypatch: pytest.MonkeyPatch, failure: Literal["connect"] | int, failures: int, attempts: int
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Literal["connect", "connect_timeout"] | int,
+    failures: int,
+    attempts: int,
 ) -> None:
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.tools.run_id", lambda: "run-1")
@@ -254,6 +272,8 @@ async def test_a_tool_call_the_backend_never_answered(
     failure_result = (
         httpx2.ConnectError("secret-token")
         if failure == "connect"
+        else httpx2.ConnectTimeout("secret-token")
+        if failure == "connect_timeout"
         else httpx2.Response(failure, request=request)
     )
     client = MagicMock(is_closed=False)
@@ -380,8 +400,9 @@ async def test_a_quick_operation_deadline_yields_to_a_requested_timeout(
     monkeypatch.setattr("rt.tools.run_id", lambda: "run-1")
     request = httpx2.Request("POST", "https://backend.invalid")
 
-    async def post(*args: object, timeout: float, **kwargs: object) -> httpx2.Response:
-        if takes > timeout:
+    async def post(*args: object, timeout: httpx2.Timeout, **kwargs: object) -> httpx2.Response:
+        assert timeout.read is not None
+        if takes > timeout.read:
             raise httpx2.ReadTimeout("stalled backend")
         return httpx2.Response(200, request=request, json={"content": "done"})
 
@@ -452,7 +473,11 @@ async def test_a_run_waits_out_a_backend_rollout(
     monkeypatch.setattr("rt.backend.asyncio.sleep", sleep)
     request = httpx2.Request("POST", "https://backend.invalid")
     # Only a call the backend could not have run is resent, or one that is safe to repeat.
-    unavailable = [httpx2.Response(503, request=request), httpx2.ConnectError("secret-token")]
+    unavailable = [
+        httpx2.Response(503, request=request),
+        httpx2.ConnectError("secret-token"),
+        httpx2.ConnectTimeout("secret-token"),
+    ]
     if endpoint.delivery == "idempotent":
         unavailable.append(httpx2.Response(502, request=request))
     client = MagicMock(is_closed=False)
@@ -757,14 +782,13 @@ async def test_reports_the_backend_never_took_go_out_first_from_the_runs_checkpo
     assert [endpoint for endpoint, _ in sent] == [
         "run_started",
         "model_result",
-        "tool_started",
         "tool_result",
         "model_result",
         "run_ended",
         "model_result",
         "run_ended",
     ]
-    assert {key for _, key in sent[:6]} == set(carried)
+    assert {key for _, key in sent[:5]} == set(carried)
     assert messages_from_dict(results)[0].content == payload
     after = await checkpointer.aget_tuple(config)
     assert after is not None
@@ -816,40 +840,35 @@ async def test_outbox_keeps_results_when_checkpoint_messages_cannot_restore_them
         assert orphaned.carried({"messages": [], OUTBOX_KEY: saved}) == dict.fromkeys(saved)
 
 
-async def test_a_legacy_execution_notice_survives_checkpoint_replay(
+async def test_only_a_root_task_calls_start_is_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from rt.outbox import OUTBOX_KEY, Outbox
+    from rt.outbox import Outbox
+    from runtime_api.loop import ToolCallReport
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     backend = _run_backend()
-    taking = AsyncMock(return_value=ReportsTaken(replies=[{}]).model_dump(mode="json"))
-    monkeypatch.setattr(backend, "post", taking)
-    restored = Outbox(backend)
-    restored.adopt(
-        {
-            OUTBOX_KEY: {
-                "run-1:run_started": {
-                    "order": 1,
-                    "item": {
-                        "key": "run-1:run_started",
-                        "endpoint": "run_started",
-                        "request": {
-                            "run_id": "run-1",
-                            "notices": [{"kind": "workspace_stale", "data": {"outdated": True}}],
-                        },
-                    },
-                }
-            }
-        }
-    )
-    await restored.drain()
+    sent: list[tuple[str, str]] = []
 
-    taking.assert_awaited_once()
-    [report] = Reports.model_validate(taking.call_args.args[1]).items
-    assert report.request.model_dump(mode="json")["notices"] == [
-        {"kind": "execution_stale", "data": {"outdated": True}}
-    ]
+    async def taking(_path: str, body: dict[str, JsonValue], **_kwargs: object) -> JsonValue:
+        items = Reports.model_validate(body).items
+        sent.extend((item.endpoint, item.key) for item in items)
+        return ReportsTaken(replies=[{} for _ in items]).model_dump(mode="json")
+
+    monkeypatch.setattr(backend, "post", taking)
+    outbox = Outbox(backend)
+    # The backend lists a subagent under the thread only for the agent's own ``task`` call.
+    for name, call_id, namespace in [
+        ("look", "call-1", []),
+        ("task", "call-2", ["call-0"]),
+        ("task", "call-3", []),
+    ]:
+        outbox.started(
+            ToolCallReport(run_id="run-1", name=name, tool_call_id=call_id, namespace=namespace)
+        )
+    await outbox.drain()
+
+    assert sent == [("tool_started", "run-1:call-3:started")]
 
 
 class _RecordingAnthropic(ChatAnthropic):
@@ -1501,11 +1520,15 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
         "billing_bucket": "user",
         "ls_git_repo": "org/configured",
     }
+    flags: dict[str, JsonValue] = {
+        "instance": {"model_routing_enabled": True, "model_routing_split": False},
+        "personal": {"experimental_background_callbacks": False},
+    }
     final = {**actor, "ls_git_repo": "org/actual", "ls_git_branch": "Exact/PR-head"}
     backend = _run_backend(
         invocation_id="turn",
         catalog=Catalog(
-            trace_metadata=actor,
+            trace_metadata={**actor, "feature_flags": flags},
             trace_tags=["model_routing:active"],
             inbox=_INBOX,
             loop=LoopRules(routing=RoutingRules(shadow=True)),
@@ -1601,6 +1624,7 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
         "model_route": "default",
     }
     assert "ls_git_repo" not in parent.metadata
+    assert "feature_flags" not in parent.metadata
     created = {call.kwargs["id"]: call.kwargs for call in client.create_run.call_args_list}
     assert any(run["run_type"] == "llm" for run in created.values())
     assert any(run["run_type"] == "tool" for run in created.values())
@@ -1608,6 +1632,7 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
     for run in created.values():
         if run["run_type"] == "llm" or run["name"] == "look":
             sent = _run_metadata(run)
+            assert sent["feature_flags"] == flags
             assert {key for key, value in actor.items() if sent.get(key) != value} <= {
                 "LANGSMITH_AGENT_VERSION",
                 "ls_git_repo",
@@ -1636,6 +1661,7 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
     for run_id in attributed:
         metadata = reconciled[run_id]
         assert metadata.items() >= final.items()
+        assert metadata["feature_flags"] == flags
         assert metadata["open_swe_git_targets"] == [
             {"repo": "org/actual", "branch": "Exact/PR-head"},
             {"repo": "org/later", "branch": "later/head"},
@@ -1794,9 +1820,10 @@ def test_labeled_calls_skip_their_parent_steps_own_tags() -> None:
 async def test_a_resumed_runs_calls_are_labeled_without_its_root() -> None:
     client = MagicMock(spec=Client)
     trace = TurnTrace()
+    flags: dict[str, JsonValue] = {"instance": {"model_routing_split": False}}
 
     async def resumed(_: object) -> None:
-        with trace.labeled({"ls_git_repo": "org/repo"}):
+        with trace.labeled({"ls_git_repo": "org/repo", "feature_flags": flags}):
             await FakeListChatModel(responses=["done"]).ainvoke("hello")
 
     await RunnableLambda(resumed).ainvoke(
@@ -1808,6 +1835,7 @@ async def test_a_resumed_runs_calls_are_labeled_without_its_root() -> None:
     ]
     assert trace.root is None
     assert _run_metadata(llm)["ls_git_repo"] == "org/repo"
+    assert _run_metadata(llm)["feature_flags"] == flags
     assert _run_metadata(llm)["ls_harness_name"] == "robin"
 
 
@@ -2803,7 +2831,12 @@ async def test_repository_skill_reads_are_tagged_without_changing_the_shared_too
 
 
 class _ToolCallingModel(GenericFakeChatModel):
+    # The tools of each call, as the model was offered them.
+    offered: list[object] = Field(default_factory=list)
+
     def bind_tools(self, tools: object, **kwargs: object) -> Self:
+        if isinstance(tools, Sequence):
+            self.offered.extend(tools)
         return self
 
 
@@ -2822,9 +2855,13 @@ async def _launch_worker(
     also: Sequence[ToolCall] = (),
     task_context: str | None = None,
     backend: OpenSweBackend | None = None,
+    launch_args: Mapping[str, str] | None = None,
+    offered: list[object] | None = None,
+    resolves_models: bool = True,
 ) -> tuple[list[ToolMessage], list[tuple[str, dict[str, object]]], Mapping[str, object]]:
     """Run a coordinator that launches a worker through deepagents' ``start_async_task``;
-    registering it answers with ``task_context``."""
+    registering it answers with ``task_context``. Unless the backend predates picks
+    (``resolves_models=False``), the launch answers with the model it resolved."""
     from deepagents.middleware import async_subagents
     from rt.middleware import AsyncWorkerLaunchMiddleware
 
@@ -2843,7 +2880,13 @@ async def _launch_worker(
         name = path.rsplit("/", 1)[-1]
         calls.append((name, dict(body)))
         if name == "launch_worker":
-            return {"grant": "worker-grant", "assignment": "Your assignment: Fix login"}
+            reply: dict[str, JsonValue] = {
+                "grant": "worker-grant",
+                "assignment": "Your assignment: Fix login",
+            }
+            if resolves_models:
+                reply.update(model_id=body["model_id"] or "coordinator-model", effort="high")
+            return reply
         return {
             "worker": {"worker_thread_id": body["worker_thread_id"], "task_id": "task-1"},
             "task_context": task_context,
@@ -2866,11 +2909,16 @@ async def _launch_worker(
     monkeypatch.setattr(async_subagents._ClientCache, "get_async", lambda self, name: client)
     launch: ToolCall = {
         "name": "start_async_task",
-        "args": {"description": "Fix login", "subagent_type": "general-purpose"},
+        "args": {
+            "description": "Fix login",
+            "subagent_type": "general-purpose",
+            **(launch_args or {}),
+        },
         "id": "launch-1",
     }
     model = _ToolCallingModel(
-        messages=iter([AIMessage("", tool_calls=[launch, *also]), AIMessage("Launched.")])
+        messages=iter([AIMessage("", tool_calls=[launch, *also]), AIMessage("Launched.")]),
+        offered=[],
     )
 
     held: dict[str, object] = {}
@@ -2901,24 +2949,37 @@ async def _launch_worker(
             "origin": "github",
             "owner_ls_user_id": "original-owner",
             "visibility": "private",
+            "__owner_group_stamps": {"owner_ls_group_eng": True, "owner_ls_group_other": "true"},
         },
     )
     # Open SWE's task messages report the worker; deepagents does not poll it too.
     assert not values.get("async_tasks")
     messages = [m for m in values["messages"] if isinstance(m, ToolMessage)]
+    if offered is not None:
+        offered.extend(model.offered)
     return messages, calls, held
 
 
+@pytest.mark.parametrize("planned_sandbox_id", [None, "coordinator-sandbox"])
 async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_token(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, planned_sandbox_id: str | None
 ) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     client = MagicMock()
     client.threads.create = AsyncMock(return_value={"thread_id": "worker-thread"})
     client.runs.create = AsyncMock(return_value={"run_id": "worker-run"})
 
+    coordinator_catalog = COORDINATOR_CATALOG.model_copy(
+        update={
+            "sandbox": _IN_SANDBOX.model_copy(
+                update={"sandbox_id": planned_sandbox_id, "bind_after_prepare": True}
+            )
+        }
+    )
     results, calls, _ = await _launch_worker(
         monkeypatch,
         client,
+        backend=_run_backend("coordinator-token", catalog=coordinator_catalog),
         also=[
             {"name": "check_async_task", "args": {"task_id": "worker-thread"}, "id": "check-1"},
             # An update would interrupt the worker; Open SWE queues messages instead.
@@ -2932,15 +2993,23 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
 
     assert client.runs.create.await_args is not None
     launch = client.runs.create.await_args.kwargs
-    # The coordinator's catalog, which the worker's graph is built from until it adopts its own.
+    # The coordinator's catalog, which the worker's graph is built from until it adopts its
+    # own, without the sandbox the coordinator's run was planned with.
     assert launch["context"] == {
         "graph": "agent",
         "__worker_grant": "worker-grant",
-        "__catalog": KINDS["agent"].applied(COORDINATOR_CATALOG).model_dump(mode="json"),
+        "__catalog": KINDS["agent"]
+        .applied(coordinator_catalog)
+        .model_copy(update={"sandbox": None})
+        .model_dump(mode="json"),
         "origin": "github",
         "owner_ls_user_id": "original-owner",
         "visibility": "private",
+        "__owner_group_stamps": {"owner_ls_group_eng": True},
     }
+    worker = Run(RunContext.model_validate(launch["context"]))
+    with pytest.raises(BackendCallError, match="This run has no sandbox"):
+        _ = worker.sandbox
     assert launch["input"] == {
         "messages": [{"role": "user", "content": "Your assignment: Fix login"}]
     }
@@ -2954,12 +3023,22 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
         "parent_thread_id": "coordinator-thread",
     }
     assert calls == [
-        ("launch_worker", {"tool_call_id": "launch-1", "instructions": "Fix login"}),
+        (
+            "launch_worker",
+            {
+                "tool_call_id": "launch-1",
+                "instructions": "Fix login",
+                "model_id": None,
+                "effort": None,
+            },
+        ),
         (
             "worker_launched",
             {
                 "tool_call_id": "launch-1",
                 "instructions": "Fix login",
+                "model_id": "coordinator-model",
+                "effort": "high",
                 "worker_thread_id": "worker-thread",
                 "worker_run_id": "worker-run",
             },
@@ -2969,6 +3048,99 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
     assert "worker-thread" in str(by_call["launch-1"].content)
     assert by_call["check-1"].status == by_call["update-1"].status == "error"
     client.runs.create.assert_awaited_once()
+
+
+async def test_a_coordinator_picks_the_model_its_worker_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain_core.tools import BaseTool
+    from runtime_api.models import DEFAULT_ROUTING_PERFORMANCE_MODEL, SUPPORTED_MODELS
+
+    client = MagicMock()
+    client.threads.create = AsyncMock(return_value={"thread_id": "worker-thread"})
+    client.runs.create = AsyncMock(return_value={"run_id": "worker-run"})
+    offered: list[object] = []
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    coordinator_model_id = DEFAULT_ROUTING_PERFORMANCE_MODEL[0]
+    worker_model_id = next(
+        m["id"]
+        for m in SUPPORTED_MODELS
+        if m["id"].startswith("google_genai:") and not m.get("hidden", False)
+    )
+    coordinator_model = ModelSpec(model_id=coordinator_model_id, kwargs={})
+    catalog = COORDINATOR_CATALOG.model_copy(
+        update={"models": RunModels(model=coordinator_model, subagent_model=coordinator_model)}
+    )
+
+    _, calls, _ = await _launch_worker(
+        monkeypatch,
+        client,
+        launch_args={"model_id": worker_model_id, "effort": "high"},
+        offered=offered,
+        backend=_run_backend("coordinator-token", catalog=catalog),
+    )
+
+    # The model is offered deepagents' launch with the worker's model to pick as well.
+    launchers = [t for t in offered if isinstance(t, BaseTool) and t.name == "start_async_task"]
+    assert launchers
+    for launcher in launchers:
+        schema = launcher.tool_call_schema
+        assert isinstance(schema, dict)
+        assert {"description", "subagent_type", "model_id", "effort"} <= set(schema["properties"])
+        assert set(schema["required"]) == {"description", "subagent_type"}
+    # The backend hears the pick on both calls, so whichever registers the worker records it.
+    picked = {"model_id": worker_model_id, "effort": "high"}
+    assert [{k: body[k] for k in picked} for _, body in calls] == [picked, picked]
+    # The worker's graph is built with its own model, which deepagents summarizes with.
+    assert client.runs.create.await_args is not None
+    catalog = client.runs.create.await_args.kwargs["context"]["__catalog"]
+    assert catalog["models"]["model"]["model_id"] == worker_model_id
+
+
+async def test_a_fable_pick_leaves_the_launch_graph_on_the_coordinators_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from runtime_api.models import DEFAULT_ROUTING_PERFORMANCE_MODEL, FABLE_MODEL_IDS
+
+    client = MagicMock()
+    client.threads.create = AsyncMock(return_value={"thread_id": "worker-thread"})
+    client.runs.create = AsyncMock(return_value={"run_id": "worker-run"})
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    coordinator_model_id = DEFAULT_ROUTING_PERFORMANCE_MODEL[0]
+    fable_model_id = next(iter(FABLE_MODEL_IDS))
+    coordinator_model = ModelSpec(model_id=coordinator_model_id, kwargs={})
+    catalog = COORDINATOR_CATALOG.model_copy(
+        update={"models": RunModels(model=coordinator_model, subagent_model=coordinator_model)}
+    )
+
+    await _launch_worker(
+        monkeypatch,
+        client,
+        launch_args={"model_id": fable_model_id},
+        backend=_run_backend("coordinator-token", catalog=catalog),
+    )
+
+    # Its calls take Fable from the adopted catalog, which the backend gates; the graph,
+    # which keeps its model for the run, stays on the coordinator's.
+    assert client.runs.create.await_args is not None
+    launched = client.runs.create.await_args.kwargs["context"]["__catalog"]
+    assert launched["models"]["model"]["model_id"] == coordinator_model_id
+
+
+async def test_a_pick_an_older_backend_would_ignore_launches_no_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MagicMock()
+    client.threads.create = AsyncMock(return_value={"thread_id": "worker-thread"})
+    client.runs.create = AsyncMock(return_value={"run_id": "worker-run"})
+    results, calls, _ = await _launch_worker(
+        monkeypatch, client, launch_args={"effort": "high"}, resolves_models=False
+    )
+
+    assert results[0].status == "error"
+    assert [name for name, _ in calls] == ["launch_worker"]
+    client.runs.create.assert_not_awaited()
 
 
 async def test_a_coordinators_first_worker_tells_its_run_the_task_it_joined(
@@ -3017,7 +3189,9 @@ async def test_a_worker_launch_mda_failed_to_start_is_made_again_while_it_may_pa
 
     attempts = [body for hook, body in calls if hook == "launch_worker"]
     # Every attempt is the same launch, so one launch still registers one worker.
-    assert attempts == [{"tool_call_id": "launch-1", "instructions": "Fix login"}] * len(attempts)
+    assert attempts == [
+        {"tool_call_id": "launch-1", "instructions": "Fix login", "model_id": None, "effort": None}
+    ] * len(attempts)
     if launched:
         assert len(attempts) == len(failures) + 1
         assert result.status == "success"
@@ -3033,8 +3207,19 @@ async def test_a_worker_launch_mda_failed_to_start_is_made_again_while_it_may_pa
         assert "worker_launched" not in [hook for hook, _ in calls]
 
 
+@pytest.mark.parametrize(
+    "planned_sandbox",
+    [
+        None,
+        _IN_SANDBOX.model_copy(update={"bind_after_prepare": True}),
+        _IN_SANDBOX.model_copy(
+            update={"sandbox_id": "coordinator-sandbox", "bind_after_prepare": True}
+        ),
+    ],
+    ids=["omitted", "unbound", "bound"],
+)
 async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, planned_sandbox: SandboxSpec | None
 ) -> None:
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.middleware.run_id", lambda: "worker-run")
@@ -3055,10 +3240,18 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
             }
             adopted = {
                 "run_token": "worker-token",
-                "catalog": {"excluded": ["slack_reply"]},
+                "catalog": {
+                    "excluded": ["slack_reply"],
+                    "sandbox": _IN_SANDBOX.model_copy(
+                        update={"sandbox_id": "coordinator-sandbox", "thread_id": "coordinator"}
+                    ).model_dump(mode="json"),
+                },
                 "invocation_id": "worker-invocation",
             }
             return httpx2.Response(200, request=request, json=adopted)
+        if hook == "prepare":
+            assert json["sandbox_id"] == "coordinator-sandbox"
+            assert json["bind_later"] is False
         if hook == REPORTS.name:
             taken = ReportsTaken(replies=[{} for _ in Reports.model_validate(json).items])
             return httpx2.Response(200, request=request, json=taken.model_dump(mode="json"))
@@ -3067,10 +3260,22 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
     client = MagicMock(is_closed=False)
     client.post = AsyncMock(side_effect=post)
     monkeypatch.setattr("rt.backend.httpx2.AsyncClient", lambda **kwargs: client)
-    backend = _run_backend(None, worker_grant="worker-grant")
+    backend = Run(
+        RunContext.model_validate(
+            {
+                "__worker_grant": "worker-grant",
+                "__catalog": Catalog(sandbox=planned_sandbox).model_dump(mode="json"),
+            }
+        )
+    ).backend
+
+    async def open_sandbox(runtime: object) -> OpenedSandbox:
+        assert backend.run.sandbox.sandbox_id == "coordinator-sandbox"
+        return OpenedSandbox(sandbox_id=backend.run.sandbox.sandbox_id)
+
     graph = create_agent(
         model=FakeListChatModel(responses=["done"]),
-        middleware=[BackendRunMiddleware(backend)],
+        middleware=[BackendRunMiddleware(backend, open_sandbox=open_sandbox)],
     )
 
     await graph.ainvoke(
@@ -3473,7 +3678,7 @@ async def test_backend_calls_carry_the_running_spans_trace_without_its_metadata(
             },
         )
     [turn] = [run for run in collector.traced_runs if run.name == "LangGraph"]
-    assert {"prepare", "tool_started", "tool_result", "run_ended"} <= sent.keys()
+    assert {"prepare", "tool_result", "run_ended"} <= sent.keys()
     for hook, headers in sent.items():
         assert headers["Authorization"] == "Bearer secret-token", hook
         root, _, span = headers["langsmith-trace"].partition(".")

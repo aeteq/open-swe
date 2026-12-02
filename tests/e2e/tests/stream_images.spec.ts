@@ -3,7 +3,6 @@ import {
   SAME_ORIGIN_HEADERS,
   SAME_USER,
   loginAs,
-  setThreadView,
   waitForThreadIdle,
 } from "./helpers/dashboard";
 
@@ -77,7 +76,7 @@ test("a thread's images reach the stream view as links and still show", async ({
   );
   expect(started.ok(), await started.text()).toBeTruthy();
 
-  const links = `/dashboard/api/threads/${threadId}/transcript/attachments/`;
+  const links = `/dashboard/api/threads/${threadId}/attachments/`;
   await expect
     .poll(
       async () =>
@@ -89,7 +88,6 @@ test("a thread's images reach the stream view as links and still show", async ({
     .toEqual(Array(6).fill("link"));
   await waitForThreadIdle(page, threadId);
 
-  await setThreadView(page, "stream");
   await page.goto(`/agents/${threadId}`);
   const shown = page.getByRole("main").locator("img[src^='blob:']");
   await expect(shown).toHaveCount(6);

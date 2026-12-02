@@ -9,8 +9,9 @@
  * frame after the transcript rendered. A full page load starts the span at the
  * document's time origin so it includes bundle boot.
  *
- * Under the SDK useStream setting the state fetch starts with the summary, so
- * `hydrate` and `paint` can come first and the span can end without `detail`.
+ * Under the `useStream` and `useTranscript` thread sources the first read
+ * starts with the summary, so `hydrate` and `paint` can come first and the span
+ * can end without `detail`.
  *
  * A paint of the source's own rows before its read answered came from a cache
  * (`thread_cache_hit`). A stream open's run lookups often answer after its
@@ -86,16 +87,11 @@ class ThreadLoad {
     }
     if (
       this.#painted ||
-      (timing.kind !== "thread_detail" &&
-        timing.kind !== "thread_state" &&
-        timing.kind !== "thread_transcript")
+      (timing.kind !== "thread_detail" && timing.kind !== "thread_state")
     )
       return
     // The SDK can show its state read only once it is parsed.
-    if (timing.kind === "thread_transcript" || timing.bodyMs !== undefined)
-      this.#readAnswered = true
-    // The snapshot is the transcript log's hydration request, so it reports under
-    // the same `state_*` attributes the SDK's state fetch does.
+    if (timing.bodyMs !== undefined) this.#readAnswered = true
     const prefix = timing.kind === "thread_detail" ? "detail" : "state"
     const attributes: PerfAttributes = {
       [`${prefix}_ttfb_ms`]: Math.round(timing.ttfbMs),
@@ -129,7 +125,6 @@ class ThreadLoad {
       endedAt,
     }
     ThreadJoin.of(this.threadId)?.painted(endedAt, cacheHit)
-    if (attributes.threadSource === "transcript") return this.end()
     const settle = () => {
       this.#readsSettled = true
       this.#endIfDone()

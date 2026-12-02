@@ -202,6 +202,25 @@ it("registers the active thread's commands once and then stops", async () => {
   expect(probeRenders).toBeLessThanOrEqual(RENDER_BUDGET)
 })
 
+it("closes an open search or shortcut dialog when its shortcut is pressed again", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <AppCommandProvider>
+        <div />
+      </AppCommandProvider>
+    </QueryClientProvider>
+  )
+  for (const [key, name] of [
+    ["k", "Search commands, threads, and pull requests"],
+    ["/", "Keyboard shortcuts"],
+  ]) {
+    fireEvent.keyDown(document.body, { key, ctrlKey: true })
+    const dialog = await screen.findByRole("dialog", { name })
+    fireEvent.keyDown(dialog, { key, ctrlKey: true })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  }
+})
+
 it("reveals a project worker without duplicating its coordinator in Recents", () => {
   localStorage.setItem(
     "open-swe.agents.sidebar-prefs",
@@ -557,7 +576,7 @@ it("always shows the Recents organize and new thread controls", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }))
   expect(screen.queryByRole("button", { name: "Organize" })).toBeNull()
   const organize = await screen.findByRole("button", {
-    name: "Recents options",
+    name: "Recent options",
   })
   const newThread = screen.getByRole("button", { name: "New thread" })
   for (const control of [organize, newThread])
@@ -595,6 +614,8 @@ it("suspends approvals behind mobile navigation and composer writing, and opens 
           setCollapsed: stub.noop,
           setCollapsedForPage: stub.noop,
           toggle: stub.noop,
+          peeking: false,
+          setPeeking: stub.noop,
           closeOnMobile: stub.noop,
         }}
       >

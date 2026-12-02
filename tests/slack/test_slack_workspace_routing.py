@@ -26,6 +26,7 @@ async def test_the_personal_repository_default_is_global(user_records: FakeUserR
 
 @_needs_settings_rows
 async def test_the_vision_fallback_reads_the_global_model(
+    text_only_model: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An image falls back when the globally configured model cannot read it."""
@@ -58,7 +59,7 @@ async def test_the_vision_fallback_reads_the_global_model(
 
     await upsert_instance_settings(
         SettingsUpdate(
-            default_agent_model="fireworks:accounts/fireworks/models/kimi-k3",
+            default_agent_model=text_only_model,
             default_agent_reasoning_effort="high",
         )
     )

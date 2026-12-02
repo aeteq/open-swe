@@ -12,7 +12,6 @@ from openswe.agent_api.run_kinds import RunKind
 from openswe.agent_api.tokens import RunSettings
 from openswe.github.thread_token import get_github_token
 from openswe.middleware.record_run_usage import record_run_usage
-from openswe.middleware.transcript import TranscriptMiddleware
 from openswe.review.diff import compute_diff_line_set
 from openswe.review.events import ReviewEvents
 from openswe.review_apps.apps import ReviewApps
@@ -42,7 +41,7 @@ class ReviewerKind(RunKind):
 
     assistant_id = "reviewer"
     reviews = True
-    reporters = (TranscriptMiddleware(), record_run_usage)
+    reporters = (record_run_usage,)
 
     async def catalog(self, config: RunnableConfig, surface: ToolSurface) -> None:
         await reviewer_catalog(config, surface)
@@ -93,7 +92,10 @@ class ReviewerKind(RunKind):
                     outcomes = ReviewOutcomes(app.id, apps.repository, apps.number)
                     if not await outcomes.closed():
                         await outcomes.passed(
-                            started.run_id, cfg.head_sha, files_read=apps.files_read
+                            started.run_id,
+                            cfg.head_sha,
+                            files_read=apps.files_read,
+                            reason=apps.skip_reason(app.id),
                         )
         except Exception:
             logger.exception(

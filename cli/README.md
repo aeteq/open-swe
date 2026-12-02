@@ -6,14 +6,15 @@ The agent works in the thread's cloud sandbox, on the GitHub repository the curr
 ## Install
 
 On Apple Silicon Macs running macOS Ventura or later, you can install with Homebrew.
-It installs the desktop app and links the legacy `oswe` command onto your `PATH`; the CLI updates with the app.
+It installs the desktop app and links the `robin` command, plus the legacy `oswe` alias, onto your `PATH`; the CLI updates with the app.
 
 ```sh
-brew install --cask langchain-ai/tap/open-swe-desktop
+brew install --cask langchain-ai/tap/robin
 ```
 
-If you installed the cask before it linked `oswe`, run `brew reinstall --cask open-swe-desktop` once to get the link (a plain `brew upgrade` skips auto-updating casks).
-Use `oswe` in place of `robin` in the examples below until the cask also links `robin`.
+The cask was renamed from `open-swe-desktop`, and Homebrew's tap trust doesn't follow a rename.
+If you installed it under the old name, run `brew trust --cask langchain-ai/tap/robin`, `brew update` and `brew migrate --cask langchain-ai/tap/open-swe-desktop` once, in that order.
+If `robin` isn't on your `PATH`, run `brew reinstall --cask robin` once (a plain `brew upgrade` skips auto-updating casks).
 
 For Intel Macs, Linux, or just the CLI, use a standalone download.
 Every desktop release, stable and nightly, ships `robin` and the compatible `oswe` command inside the app at `Robin.app/Contents/Resources/bin/` and as standalone downloads for `darwin-arm64`, `darwin-x64`, `linux-arm64` and `linux-x64` with a `robin-SHA256SUMS` file.
@@ -131,6 +132,7 @@ Options:
 | `--thread <id>` | Continue an existing thread you can post to. |
 | `--model <id>` | Agent model id, with `--effort`; the backend refuses a model or effort it does not support. |
 | `--effort <name>` | Reasoning effort for `--model`. |
+| `--metadata <key=value>` | Tag the run with `key=value`, which its traces carry; repeat it for more than one. |
 
 Piped input is attached below the prompt inside `<stdin>` tags, or is the whole prompt when no arguments are given.
 Stdin is only read when it is a pipe or a redirected file, so a CI runner's open stdin never blocks a run.

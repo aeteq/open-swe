@@ -210,6 +210,18 @@ class QueueRecovery:
         expected = RecoveryMember(
             entry_id=request.entry_id, number=request.number, head_sha=request.head_sha
         )
+        issue, fix = {
+            "conflict": ("GitHub reported merge conflicts.", "Resolve the conflicts"),
+            "review_required": (
+                "GitHub requires an approving review.",
+                "Get the required approval",
+            ),
+            "changes_requested": ("A review requests changes.", "Address the requested changes"),
+            "unresolved_threads": (
+                "A required review conversation is unresolved.",
+                "Address and resolve the review conversation",
+            ),
+        }[request.reason]
         if result.forbidden:
             text = (
                 f"Merge queue update: {who}, GitHub denied Robin's attempt to dequeue {link}.\n"
@@ -217,27 +229,27 @@ class QueueRecovery:
             )
         elif result.uncertain:
             text = (
-                f"Merge queue update: {who}, Robin could not confirm automatic conflict removal for {link}.\n"
+                f"Merge queue update: {who}, Robin could not confirm automatic removal for {link}.\n"
                 "Issue: The removal outcome is unknown; the PR may already be dequeued.\n"
-                f"Suggested fix: <@{operator.slack_user_id}> check its queue status and help requeue it after resolving conflicts."
+                f"Suggested fix: <@{operator.slack_user_id}> check its queue status before requeueing."
             )
         elif removed == expected:
             text = (
                 f"Merge queue update: {who}, Robin dequeued {link}.\n"
-                "Issue: GitHub reported merge conflicts.\n"
-                "Suggested fix: Resolve the conflicts, pass checks, and requeue the PR."
+                f"Issue: {issue}\n"
+                f"Suggested fix: {fix}, pass checks, and requeue the PR."
             )
         else:
             assert removed is not None
             text = (
-                f"Merge queue update: {who}, {link} changed during automatic conflict removal.\n"
+                f"Merge queue update: {who}, {link} changed during automatic removal.\n"
                 f"GitHub removed the updated entry at `{removed.head_sha[:12]}`. "
                 f"<@{operator.slack_user_id}> please review and help requeue it."
             )
         outcome = hashlib.sha256(result.model_dump_json().encode()).hexdigest()
         await self.post_once(
             None,
-            f"conflict:{self.queue.id}:{request.entry_id}:{request.head_sha}:{outcome}",
+            f"{request.reason}:{self.queue.id}:{request.entry_id}:{request.head_sha}:{outcome}",
             text,
             oldest=request.enqueued_at,
         )
@@ -272,7 +284,6 @@ class QueueRecovery:
             if d.plan.get("kind") == "native-recovery"
             and (saved := RecoveryDecision.model_validate(d.plan)).status
             in {"applied", "escalated", "superseded"}
-            and saved.proposal.action != "retry"
             and (
                 saved.proposal.action != "except_tests"
                 or history.batch.state != "active"
@@ -403,8 +414,6 @@ class QueueRecovery:
             if decision.status not in {"applied", "escalated", "superseded"}:
                 continue
             proposal = decision.proposal
-            if proposal.action == "retry":
-                continue
             key = f"decision:{row.id}:{decision.status}"
             if key not in keys:
                 continue
@@ -415,7 +424,7 @@ class QueueRecovery:
                 numbers = ", ".join(f"#{member.number}" for member in await proposal.targets())
                 text = (
                     f"{prefix}cancelled planned removals of {numbers} because main advanced. "
-                    "Robin did not dequeue them; validating the current candidate first."
+                    "Robin did not dequeue them; replacement validation is required."
                 )
             elif decision.status == "escalated" or proposal.action == "escalate":
                 next_step = (
@@ -428,6 +437,8 @@ class QueueRecovery:
                     f"{prefix}<@{operator.slack_user_id}> human action required.\n"
                     f"{reason}\n{escape(decision.detail)}\nNext step: {next_step or reason}"
                 )
+            elif proposal.action == "retry":
+                text = f"{prefix}Robin approved a full validation retry.\nIssue: {reason}"
             elif proposal.action == "except_tests":
                 published = any(
                     e.attempt_id == proposal.attempt_id and e.key == "test-exception-published"

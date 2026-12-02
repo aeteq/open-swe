@@ -52,6 +52,7 @@ from openswe.threads.runs import start_dashboard_thread
 from openswe.threads.store import THREADS
 from openswe.threads.summary import (
     SURFACED_SOURCES,
+    assert_thread_postable,
     thread_is_owner,
     thread_is_unlisted,
     thread_source,
@@ -64,7 +65,7 @@ from openswe.threads.workflow_approval import (
 from openswe.tools.mcp_exposure import expose_mcp
 from openswe.trace_metadata import RunOrigin
 from openswe.users import User
-from openswe.utils.dashboard_handoff import RELAY_RUN_ID_KEY, RELAYED_FROM_KEY
+from openswe.utils.dashboard_handoff import RELAYED_FROM_KEY
 from openswe.utils.dashboard_links import (
     dashboard_plan_url,
     dashboard_thread_id,
@@ -968,14 +969,14 @@ def _summary_matches_pr(summary: Mapping[str, Any], locator: str) -> bool:
 def _available_actions(
     *,
     admin: bool,
-    admin_thread: bool,
+    can_send: bool,
     running: bool,
     resolved: bool,
     can_delete_plan_comment: bool,
     plan: Mapping[str, Any],
     approvals: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
-    actions = [] if admin_thread and not admin else ["send_message"]
+    actions = ["send_message"] if can_send else []
     plan_status = plan.get("status")
     if plan_status:
         actions.append("add_plan_comment")
@@ -1011,7 +1012,7 @@ async def get_thread(
         thread_id, summary = resolved
         client = langgraph_client()
         async with asyncio.TaskGroup() as tasks:
-            thread_task = tasks.create_task(client.threads.get(thread_id))
+            thread_task = tasks.create_task(THREADS.get(thread_id))
             state_task = tasks.create_task(client.threads.get_state(thread_id))
             runs_task = tasks.create_task(client.runs.list(thread_id, limit=_MAX_RUNS + 1))
             plan_content_task = tasks.create_task(get_plan_content(thread_id))
@@ -1027,6 +1028,15 @@ async def get_thread(
             runs = await runs_task
             cost_task = tasks.create_task(_thread_cost(thread_id, runs[0] if runs else None))
         thread = thread_task.result()
+        if thread is None:
+            raise HTTPException(404, "thread not found")
+        can_send = not actor.automation and thread.runtime == "mda"
+        if can_send:
+            try:
+                await assert_thread_postable(thread.metadata, actor.login, actor.email)
+            except HTTPException as exc:
+                logger.debug("Thread does not accept messages: %s", exc.detail)
+                can_send = False
         thread_state = state_task.result()
         cost = cost_task.result()
         plan_content = plan_content_task.result()
@@ -1050,7 +1060,7 @@ async def get_thread(
         logger.exception("Could not load thread %s", thread_id)
         return _failure("Could not load thread")
 
-    metadata = thread_metadata(thread)
+    metadata = thread.metadata
     latest_run = runs[0] if runs else None
     plan = _compact_plan(plan_content or {}, plan_comments)
     running = summary.get("status") == "running"
@@ -1092,7 +1102,7 @@ async def get_thread(
         if actor.automation
         else _available_actions(
             admin=actor.admin,
-            admin_thread=summary.get("adminThread") is True,
+            can_send=can_send,
             running=running,
             resolved=summary.get("resolved") is True,
             can_delete_plan_comment=can_delete_plan_comment,
@@ -1127,20 +1137,19 @@ async def _send_message(
     model_id: str | None,
     effort: str | None,
 ) -> dict[str, Any]:
-    # The dashboard's own send: a busy thread gets the message steered into its
-    # open turn or queued as a follow-up run, both shown on the transcript at once.
+    # The dashboard's own send: a busy thread gets the message as a follow-up run queued
+    # behind the live one, which the live run may take into its conversation.
     # Marked as relayed so it never moves the recipient's conversation to Web.
     configurable: dict[str, Any] = {}
+    params: dict[str, Any] = {
+        "input": {"messages": [{"type": "human", "content": message}]},
+        "config": {"configurable": configurable},
+    }
     if model_id and effort:
         configurable.update(agent_model_id=model_id, agent_effort=effort)
-    command = {
-        "id": 1,
-        "method": "run.start",
-        "params": {
-            "input": {"messages": [{"type": "human", "content": message}]},
-            "config": {"configurable": configurable},
-        },
-    }
+        # A run that took it would answer on its own model: it waits for a run of its own.
+        params["multitask_strategy"] = "enqueue"
+    command = {"id": 1, "method": "run.start", "params": params}
     caller = RunConfig.from_config(_config())
     caller_thread_id = caller.thread_id
     status_code, content, _ = await proxy_dashboard_thread_commands(
@@ -1157,6 +1166,8 @@ async def _send_message(
         reply = _CommandReply()
     if status_code not in {200, 202, 204}:
         return _failure(reply.detail or "Could not start thread run", status_code=status_code)
+    if reply.type == "error":
+        return _failure(reply.message or "Could not start thread run")
     result = reply.result
     mode = "steered" if result.steered else "queued" if result.queued else "started"
     if isinstance(caller_thread_id, str) and caller_thread_id != thread_id:
@@ -1195,6 +1206,8 @@ class _CommandReply(BaseModel):
 
     result: _CommandResult = Field(default_factory=_CommandResult)
     detail: str | None = None
+    type: str | None = None
+    message: str | None = None
 
 
 def _required(value: str | None, name: str, action: str) -> dict[str, Any] | None:
@@ -1338,13 +1351,11 @@ async def manage_thread(
         admin_override = action == "admin_cancel" and actor.admin
         configurable = as_json_object(_config().get("configurable"))
         relayed_from = configurable.get(RELAYED_FROM_KEY)
-        # Queued provenance is checkpointed, so only the run its inbox read it for may use it.
-        if (
-            state
-            and configurable.get("run_id")
-            and state.get(RELAY_RUN_ID_KEY) == configurable["run_id"]
-        ):
-            relayed_from = state.get(RELAYED_FROM_KEY)
+        # The newest message a person wrote says whether the turn was relayed: a run may
+        # have taken it in after it started (MDA's steering), with its run config left behind.
+        messages = state.get("messages") if state else None
+        if isinstance(messages, list) and (asker := Provenance.latest_human(messages)):
+            relayed_from = asker.relayed_from
         resolved = await _authorized_locator(
             thread_id,
             actor,

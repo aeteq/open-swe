@@ -438,11 +438,13 @@ export const Changes = memo(function Changes({ pr }: { pr: PullRequestRef }) {
     [scrollTo]
   )
 
-  // Switching reading order keeps you on the file you were reading.
+  // Switching reading order goes where the switch asked to, else stays on the file you were reading.
+  // This runs after the effects above, so the store's entries and the scroll subscription show the new order.
   const shownOrder = useRef(order)
   useEffect(() => {
     if (shownOrder.current === order) return
     shownOrder.current = order
+    if (useReviewPage.getState().takePendingJump()) return
     const path = useReviewPage.getState().activePath
     if (path) scrollTo({ kind: "file", path })
   }, [order, scrollTo])
@@ -590,7 +592,15 @@ export const Changes = memo(function Changes({ pr }: { pr: PullRequestRef }) {
       const path = rendered && entryMap.get(rendered.id)?.file.path
       const range = selectedRangeFromDiff(host)
       if (!path || !range) return
-      setSelection({ path, range, x: event.clientX, y: event.clientY, host })
+      const text = readDiffSelection(host)?.toString() ?? ""
+      setSelection({
+        path,
+        range,
+        text,
+        x: event.clientX,
+        y: event.clientY,
+        host,
+      })
     },
     [entryMap]
   )
@@ -601,7 +611,10 @@ export const Changes = memo(function Changes({ pr }: { pr: PullRequestRef }) {
     })
   }, [])
   const askAboutSelection = useCallback(() => {
-    if (selection) void askAboutLines(selection.path, selection.range)
+    if (selection)
+      void askAboutLines(selection.path, selection.range, {
+        selection: selection.text,
+      })
     clearSelection()
   }, [selection, askAboutLines, clearSelection])
 
@@ -658,6 +671,7 @@ export const Changes = memo(function Changes({ pr }: { pr: PullRequestRef }) {
                     setComposer({
                       path: selection.path,
                       range: selection.range,
+                      selection: selection.text,
                     })
                     clearSelection()
                   }}

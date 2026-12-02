@@ -34,7 +34,9 @@ from managed_deepagents._connections import (
     TRUSTED_BACKEND_PROVIDER,
     resolve_agent_auth_base_url,
 )
+from managed_deepagents._steering import TAKEABLE_METADATA_KEY
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from runtime_api.provenance import Provenance
 
 from openswe import dispatch
 from openswe.agent_api.client import (
@@ -45,7 +47,7 @@ from openswe.agent_api.client import (
     remote_run_context,
 )
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY
-from openswe.config import ENV
+from openswe.config import ENV, TRACE_TEAM_GROUPS
 from openswe.source_context import SourceContext
 from openswe.threads import index
 from openswe.threads.index import INDEXED_FIELDS, IndexedThread, Runtime, ThreadStatus
@@ -70,12 +72,20 @@ LOCAL_HEADER: Final = "x-openswe-local-runtime"
 # as, which decides whether its catalog names that person's connections, and the person
 # whose message started it, whom its model calls bill to.
 _TOKEN_METADATA_KEYS: Final = (
+    "human_input",
     "origin",
     "event_match_ids",
     "ls_attribution_identifier",
     ACTING_USER_KEY,
     SENDER_USER_KEY,
     *BILLING_FIELDS,
+    # The dashboard send or Slack message that started the run, which its reports time as
+    # the run reaches each mark (``DashboardRunTimeline``, ``SlackRunTimeline``).
+    "dashboard_ttft_started_at_ms",
+    "dashboard_submitted_at_ms",
+    "dashboard_client",
+    "slack_trigger_ts",
+    "slack_trigger",
 )
 # Whom a run is for, which ``MdaRuntime.run_payload`` settles before signing its token and
 # writes the same into its config metadata, whatever its caller sent.
@@ -145,11 +155,20 @@ class MdaRun(BaseModel):
     run_id: str
     status: RunStatus
     created_at: datetime
+    # When its status last changed: when it ended, once it has.
+    updated_at: datetime | None = None
     metadata: dict[str, JsonValue] = {}
+    cancel_reason: str | None = None
 
     @property
     def active(self) -> bool:
         return self.status in ("pending", "running")
+
+    @property
+    def taken(self) -> bool:
+        """Whether a live run took this queued run's messages into its own (MDA's
+        steering), so this one never ran."""
+        return self.status == "interrupted" and (self.cancel_reason or "").startswith("taken")
 
     @staticmethod
     def client_view(run: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -170,6 +189,8 @@ class MdaRun(BaseModel):
 
 
 _runs = TypeAdapter(list[MdaRun])
+# Enough newest runs to see past the follow-ups a live run took (MDA's steering).
+_LATEST_RUN_LOOKBACK: Final = 20
 # Without a select MDA lists each run whole, its kwargs (input, config, context) included.
 _RUN_FIELDS: Final = tuple(("select", field) for field in MdaRun.model_fields)
 
@@ -571,6 +592,19 @@ class MdaRuntime:
         response.raise_for_status()
         return MdaRun.model_validate(response.json())
 
+    async def recent_runs(self, thread_id: str, *, limit: int = 10) -> list[MdaRun]:
+        """The thread's newest runs, newest first; none for a thread MDA doesn't have."""
+        async with self.read_http as client:
+            response = await client.get(
+                f"/threads/{thread_id}/runs", params=(("limit", str(limit)), *_RUN_FIELDS)
+            )
+        if response.status_code == httpx2.codes.NOT_FOUND:
+            return []
+        response.raise_for_status()
+        return sorted(
+            _runs.validate_python(response.json()), key=lambda run: run.created_at, reverse=True
+        )
+
     async def active_runs(self, thread_id: str) -> list[MdaRun]:
         """The thread's unfinished runs in the order they hold it: running, then pending oldest first."""
         active: list[MdaRun] = []
@@ -583,9 +617,31 @@ class MdaRuntime:
             active += sorted(_runs.validate_python(response.json()), key=lambda run: run.created_at)
         return active
 
+    async def has_queued_run(self, thread_id: str, *, marked: str) -> bool:
+        """Whether a run still waiting to start on the thread has ``marked`` true in its metadata.
+
+        ``False`` when MDA can't list the thread's runs.
+        """
+        try:
+            async with self.read_http as client:
+                response = await client.get(
+                    f"/threads/{thread_id}/runs",
+                    params=(("status", "pending"), ("limit", "10"), *_RUN_FIELDS),
+                )
+            response.raise_for_status()
+            runs = _runs.validate_python(response.json())
+        except Exception:  # noqa: BLE001 - callers fall back to acting as if none is queued
+            logger.warning(
+                "Could not list a thread's queued runs",
+                extra={"thread_id": thread_id},
+                exc_info=True,
+            )
+            return False
+        return any(run.metadata.get(marked) is True for run in runs)
+
     @staticmethod
     async def trace_access(thread_id: str) -> dict[str, JsonValue]:
-        """The root trace metadata access policies read: the stored thread's owner and visibility.
+        """The stored thread's owner, visibility and matching groups for trace access policies.
 
         Set before the root exists, since policies read root metadata only as ingested. A
         thread that can't be read is traced as private, so a policy hiding private traces
@@ -596,6 +652,7 @@ class MdaRuntime:
 
         owner_ls_user_id: str | None = None
         visibility = TraceVisibility.PRIVATE
+        teams: dict[str, JsonValue] = {}
         try:
             thread = await THREADS.get(thread_id)
             if thread is not None:
@@ -609,13 +666,22 @@ class MdaRuntime:
                         ]
                         if len(identities) == 1:
                             owner_ls_user_id = identities[0].external_id
+                            if TRACE_TEAM_GROUPS:
+                                from openswe.dashboard.langsmith_login import LangSmithLogin
+
+                                groups = await LangSmithLogin().user_group_ids(
+                                    owner, owner_ls_user_id
+                                )
+                                for key, group_id in TRACE_TEAM_GROUPS:
+                                    if group_id in groups:
+                                        teams[key] = True
         except Exception:
             logger.warning(
                 "Could not resolve a run's trace access",
                 extra={"thread_id": thread_id},
                 exc_info=True,
             )
-        return {"owner_ls_user_id": owner_ls_user_id, "visibility": visibility.value}
+        return {"owner_ls_user_id": owner_ls_user_id, "visibility": visibility.value, **teams}
 
     async def run_payload(
         self,
@@ -624,6 +690,7 @@ class MdaRuntime:
         *,
         thread_metadata: Mapping[str, JsonValue],
         graph_id: str = MDA_GRAPH_ID,
+        human_input: bool = False,
     ) -> dict[str, JsonValue]:
         """Rewrite a run-create body for the thread's MDA graph: configurable becomes context."""
         raw_metadata = payload.get("metadata")
@@ -656,6 +723,20 @@ class MdaRuntime:
             or (config_metadata.get("kind") if isinstance(config_metadata, dict) else None)
             or (thread_kind if isinstance(thread_kind, str) else assistant_id)
         )
+        run_input = payload.get("input")
+        messages = run_input.get("messages") if isinstance(run_input, dict) else None
+        # Whatever the caller sent, only a person's message marks the run as theirs.
+        run_metadata.pop("human_input", None)
+        if human_input or (
+            isinstance(messages, list)
+            and any(
+                isinstance(message, dict)
+                and (provenance := Provenance.of(message)) is not None
+                and provenance.human
+                for message in messages
+            )
+        ):
+            run_metadata["human_input"] = True
         run_metadata["kind"] = kind
         configurable["origin"] = origin
         run_metadata["origin"] = origin
@@ -702,6 +783,9 @@ class MdaRuntime:
             run_metadata.pop(SENDER_USER_KEY)
         with apm_span("start_run.trace_access", {}):
             trace_access = await self.trace_access(thread_id)
+        for key in list(run_metadata):
+            if key.startswith("owner_ls_group_"):
+                del run_metadata[key]
         run_metadata.update(trace_access)
         raw_config_metadata = config.get("metadata")
         if isinstance(raw_config_metadata, dict):
@@ -709,7 +793,9 @@ class MdaRuntime:
                 **{
                     key: value
                     for key, value in raw_config_metadata.items()
-                    if key not in _ATTRIBUTION_KEYS and key != "billed_user_id"
+                    if key not in _ATTRIBUTION_KEYS
+                    and key != "billed_user_id"
+                    and not key.startswith("owner_ls_group_")
                 },
                 **{key: run_metadata[key] for key in _ATTRIBUTION_KEYS if key in run_metadata},
                 **trace_access,
@@ -723,7 +809,18 @@ class MdaRuntime:
                 assistant_id=assistant_id,
             )
         )
+        for key in list(context):
+            if key.startswith("owner_ls_group_"):
+                del context[key]
         context.update(trace_access)
+        context["__owner_group_stamps"] = {
+            key: value for key, value in trace_access.items() if key.startswith("owner_ls_group_")
+        }
+        # No trace to nest in, unless the run's start sends its own trace headers (a
+        # dashboard send): otherwise the run nests in the send trace its thread kept,
+        # where the cost lookup, which matches a run by its own root, never finds it.
+        context["langsmith-trace"] = ""
+        context["langsmith-metadata"] = {}
         if isinstance(streaming, bool):
             # Context replaces configurable on the server, so the stream marker rides in
             # it; ``False`` too, or the run inherits the ``True`` its thread kept.
@@ -765,12 +862,17 @@ class MdaRuntime:
             **start.run_format.run_fields(),
             "on_completion": "keep",
             "if_not_exists": "create",
-            # A run begun since the caller found the thread idle is never stopped or
-            # queued behind here: the start is refused, and the caller steers or queues.
-            "multitask_strategy": "reject",
+            # A follow-up waits behind the live run. Any other run begun since the caller
+            # found the thread idle is never stopped or queued behind here: the start is
+            # refused, and the caller sends it as a follow-up instead.
+            "multitask_strategy": "enqueue" if start.follow_up is not None else "reject",
         }
         if start.command is not None:
             payload["command"] = start.command
+        if start.takeable:
+            # MDA's steering takes only a run marked so, and one with the live run's own
+            # webhook, which reports the taken message's work when that run ends.
+            payload["metadata"] = {**write.acting(start.metadata), TAKEABLE_METADATA_KEY: True}
         # As on dispatched runs: the run-complete webhook settles the thread in the index.
         if dispatch.COMPLETION_WEBHOOK_URL:
             payload["webhook"] = dispatch.COMPLETION_WEBHOOK_URL
@@ -843,14 +945,17 @@ class _MdaThreads(_SdkThreads):
         )
 
     async def latest_run(self, thread_id: str) -> MdaRun | None:
+        """The thread's newest run that ran or will run: a queued run a live one took never
+        did, and the run that took it is the one that says how the thread ended."""
         async with self.runtime.read_http as client:
             response = await client.get(
-                f"/threads/{thread_id}/runs", params=(("limit", "1"), *_RUN_FIELDS)
+                f"/threads/{thread_id}/runs",
+                params=(("limit", str(_LATEST_RUN_LOOKBACK)), *_RUN_FIELDS),
             )
         if response.status_code == httpx2.codes.NOT_FOUND:
             return None
         response.raise_for_status()
-        runs = _runs.validate_python(response.json())
+        runs = [run for run in _runs.validate_python(response.json()) if not run.taken][:1]
         if runs and runs[0].status in {"pending", "interrupted"}:
             async with self.runtime.read_http as client:
                 response = await client.get(

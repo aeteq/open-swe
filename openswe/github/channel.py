@@ -57,6 +57,7 @@ from openswe.github.work import delivery_work
 from openswe.human_review.completed_reviews import CompletedReview
 from openswe.mda_channels.api import ChannelCall
 from openswe.merge_queue.controller import wake_native_queue
+from openswe.review.sandboxes import ReviewSandboxes
 from openswe.review_apps.cleanup import ReviewAppData
 from openswe.schedules import store as schedules
 from openswe.threads.router import (
@@ -173,7 +174,13 @@ class _CommentChannel:
         self.run = GitHubThreadRun(
             thread_id=UUID(thread_id),
             input=cast(dict[str, JsonValue], run_input),
-            **await _signed(self._act, thread_id, configurable, source="github"),
+            **await _signed(
+                self._act,
+                thread_id,
+                configurable,
+                source="github",
+                run_input=cast(dict[str, JsonValue], run_input),
+            ),
         )
         return True
 
@@ -243,6 +250,7 @@ def _tasks(
         # screenshots; they're kept only while it's open.
         "stop_preview_runs_on_close": lambda: service.PreviewReady.stop_on_close(payload),
         "delete_app_documents_on_close": lambda: ReviewAppData.delete_on_close(payload),
+        "delete_review_sandboxes_on_close": lambda: ReviewSandboxes.on_close(payload),
         "settle_human_reviews": lambda: service.settle_human_reviews(payload),
         "update_reviewer_watch": lambda: service.process_github_pr_close(payload),
         "review_pull_request": lambda: _review_pull_request(payload),
@@ -373,11 +381,20 @@ async def _prepare_run(
     )
     if configurable is None:
         return None
-    return GitHubIssueRun(**await _signed(plan, thread_id, configurable, source="github_issue"))
+    return GitHubIssueRun(
+        **await _signed(
+            plan, thread_id, configurable, source="github_issue", run_input=request.input
+        )
+    )
 
 
 async def _signed(
-    act: ActOnGitHubDelivery, thread_id: str, configurable: Mapping[str, object], *, source: str
+    act: ActOnGitHubDelivery,
+    thread_id: str,
+    configurable: Mapping[str, object],
+    *,
+    source: str,
+    run_input: dict[str, JsonValue] | None,
 ) -> dict[str, Any]:
     """The run's signed context, metadata and run-complete webhook, for the channel to
     start it on ``thread_id``; the thread is busy from here on."""
@@ -395,6 +412,7 @@ async def _signed(
         thread_id,
         {
             "assistant_id": "agent",
+            "input": run_input,
             "config": cast(JsonValue, run_config),
             # So the attribution the run's hooks read rides in its run token.
             "metadata": cast(JsonValue, run_config["metadata"]),

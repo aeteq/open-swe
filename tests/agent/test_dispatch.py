@@ -9,12 +9,13 @@ import pytest
 from pydantic import JsonValue
 from sqlalchemy import text
 
-from openswe import completion
+from openswe import completion, credential_scope
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY
 from openswe.database import postgres
 from openswe.github.pull_requests import PullRequest
 from openswe.slack import thinking as slack_thinking
 from openswe.threads import runtimes
+from openswe.trace_metadata import MODEL_KEY_FIELD, ROBIN_MODEL_KEY
 from openswe.ui_invalidations import Topic, outbox
 from openswe.users import User
 from openswe.users.models import UserIdentity
@@ -496,6 +497,8 @@ async def test_review_billing_uses_pr_author_not_requester(
     assert "ls_attribution_identifier" not in metadata
     assert prepared["configurable"]["user_id"] == str(requester_id)
     assert metadata[ACTING_USER_KEY] == str(requester_id)
+    # Reviews count as shared spend: attributed to the author, paid with Robin's key.
+    assert metadata[MODEL_KEY_FIELD] == ROBIN_MODEL_KEY
 
     monkeypatch.setattr(PullRequest, "get", AsyncMock(return_value=None))
     unresolved = await dispatch.prepare_durable_run(
@@ -507,6 +510,7 @@ async def test_review_billing_uses_pr_author_not_requester(
     assert unresolved["configurable"]["user_id"] == str(requester_id)
     assert "billed_robin_user_id" not in unresolved["metadata"]
     assert "ls_attribution_identifier" not in unresolved["metadata"]
+    assert unresolved["metadata"][MODEL_KEY_FIELD] == ROBIN_MODEL_KEY
 
 
 @pytest.mark.parametrize("status", ["success", "error", "timeout", "interrupted"])
@@ -592,6 +596,35 @@ def test_langsmith_system_followup_runs_without_github() -> None:
     assert configurable["repo_explicitly_none"] is True
     assert "github_login" not in configurable
     assert "repo" not in configurable
+
+
+async def test_private_followup_acts_as_github_linked_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata = {"owner_login": "octocat", "owner_type": "user", "visibility": "private"}
+    configurable = dispatch.follow_up_configurable(metadata, "thread-1")
+    assert configurable["github_login"] == "octocat"
+
+    async def read_thread(thread_id: str) -> dict[str, dict[str, str]]:
+        assert thread_id == "thread-1"
+        return {"metadata": metadata}
+
+    monkeypatch.setattr("openswe.utils.thread_reads.read_thread", read_thread)
+    assert (
+        await credential_scope.private_credential_login({"configurable": configurable}) == "octocat"
+    )
+
+
+def test_followup_keeps_saved_github_login_and_skips_public_owner() -> None:
+    private = dispatch.follow_up_configurable(
+        {"owner_login": "octocat", "github_login": "other", "visibility": "private"},
+        "thread-1",
+    )
+    assert private["github_login"] == "other"
+    public = dispatch.follow_up_configurable(
+        {"owner_login": "octocat", "visibility": "public"}, "thread-1"
+    )
+    assert "github_login" not in public
 
 
 def test_prepare_run_config_rejects_conflicting_invocation_ids() -> None:

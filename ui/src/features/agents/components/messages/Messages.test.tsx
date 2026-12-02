@@ -24,9 +24,13 @@ import type { ReactNode } from "react"
 import { Messages } from "./Messages"
 import { BackgroundEvent } from "@/features/agents/lib/backgroundEvent"
 import { streamMessagesToUi } from "@/features/agents/lib/streamMessagesToUi"
-import { attachmentUrl } from "@/features/agents/lib/transcript/api"
+import { dashboardApiUrl } from "@/lib/dashboard-fetch"
 import type { TaskEventMetadata } from "@/features/agents/lib/structuredInputMessages"
-import type { Message, ToolExecutionChunk } from "@/features/agents/lib/types"
+import {
+  DELIVERY_STATUS,
+  type Message,
+  type ToolExecutionChunk,
+} from "@/features/agents/lib/types"
 
 vi.mock("@/lib/appCommands", () => ({
   useAppCommand: () => undefined,
@@ -143,7 +147,7 @@ describe("Messages", () => {
             id: "failed-message",
             author: "user",
             timestamp: "2026-11-06T20:18:00Z",
-            deliveryStatus: "failed",
+            deliveryStatus: DELIVERY_STATUS.failed,
             deliveryError: "the message could not be started",
             deliveryTurnId: "failed-turn",
             chunks: [{ kind: "text", text: "When is the job scheduled?" }],
@@ -178,6 +182,28 @@ describe("Messages", () => {
       )
     )
     Reflect.deleteProperty(navigator, "clipboard")
+  })
+
+  it("labels a message cancelled before the agent read it", () => {
+    render(
+      <Messages
+        messages={[
+          {
+            id: "cancelled-message",
+            author: "user",
+            timestamp: "2026-11-06T20:18:00Z",
+            deliveryStatus: DELIVERY_STATUS.cancelled,
+            chunks: [{ kind: "text", text: "When is the job scheduled?" }],
+          },
+        ]}
+        isStreaming={false}
+      />,
+      { wrapper }
+    )
+    expect(screen.getByText("When is the job scheduled?")).toBeTruthy()
+    expect(screen.getByText("Cancelled")).toBeTruthy()
+    expect(screen.queryByText("Sending")).toBeNull()
+    expect(screen.queryByText("Failed to send")).toBeNull()
   })
 
   it("copies a user's full message and passage replies without metadata", async () => {
@@ -1680,8 +1706,8 @@ describe("Messages", () => {
 
   it("shows a tool result's images on its card outside the folded work", async () => {
     const dataUrl = "data:image/png;base64,iVBORw0KGgo="
-    // A screenshot the state read links to, which loads from the transcript's copy.
-    const stored = attachmentUrl("t-1", "a-1")
+    // A screenshot the state read links to, which loads from its stored copy.
+    const stored = dashboardApiUrl("/threads/t-1/attachments/a-1")
     const fetchImage = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(new Blob(["png"], { type: "image/png" })))
@@ -1707,7 +1733,7 @@ describe("Messages", () => {
           { type: "image", url: dataUrl },
           {
             type: "image",
-            url: "/dashboard/api/threads/t-1/transcript/attachments/a-1",
+            url: "/dashboard/api/threads/t-1/attachments/a-1",
             mime_type: "image/png",
           },
         ],

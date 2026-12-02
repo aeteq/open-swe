@@ -9,13 +9,25 @@ Every mark is measured from when the person posted the message, by Slack's own c
   timestamp of the first message its ``slack_reply`` tool posted, progress or final.
   Slack shows no streamed text, so this is the first text the person sees.
 
-The run's completion webhook reads both from the run's own replies, and each goes to an
-OTLP latency histogram labelled by sandbox, once per run. When MDA's Slack channel opened a
-LangSmith trace for the message (``SlackSendTrace``), the webhook also adds a span per stage
-the run went through and closes the trace. Two spans there time the whole wait from the
-message: to the run's start (``time_to_run_start``), when Trigger Server shows the agent's
-working status in the thread (on MDA's ``run.started``), and to the first reply
-(``time_to_first_reply``).
+The message rides in its run's token, so each mark is recorded as the run reaches it:
+``first_generation`` as MDA reports the run's first reply (``model_result``), and
+``first_reply`` as the backend posts it for the ``slack_reply`` operation. A run that
+never ends still records what it reached. The run's completion webhook reads both back
+from the run's own replies and records any mark no report did. Each goes to an OTLP
+latency histogram labelled by source, once per run, as a claim per run and mark has it
+(``DashboardRunTimeline.first_report``). Each message that starts a run is counted as it
+arrives (``open_swe_slack_thread_sends``), so a monitor can gate on messages rather than
+on runs that finished.
+
+Each latency is labelled by what posted the message (``trigger``): a ``person``, an
+allowed Slack ``bot``, a ``reaction`` that summoned Robin, or a Robin
+``background_event`` handed to the thread's agent, which nobody is waiting on.
+
+When MDA's Slack channel opened a LangSmith trace for the message (``SlackSendTrace``),
+the completion webhook also adds a span per stage the run went through and closes the
+trace. Two spans there time the whole wait from the message: to the run's start
+(``time_to_run_start``), when Trigger Server shows the agent's working status in the
+thread (on MDA's ``run.started``), and to the first reply (``time_to_first_reply``).
 """
 
 import asyncio
@@ -24,27 +36,40 @@ import logging
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from itertools import pairwise
-from typing import ClassVar, Final
+from typing import ClassVar, Final, Self
 
+from runtime_api.provenance import Provenance
 from runtime_api.slack import SEND_DOTTED_ORDER_KEY, SEND_PROJECT_KEY, SEND_TRACE_ID_KEY
 
 from openswe.dashboard.ttft import DashboardRunTimeline, DashboardSendTrace
+from openswe.input_messages import RunInput
 from openswe.invocation import resolve_invocation_id
+from openswe.threads.workflow_approval import WORKFLOW_PUSH_RETRY_KEY
 
 logger = logging.getLogger(__name__)
 
 # The run metadata naming the Slack message that started the run.
 TRIGGER_TS_KEY: Final = "slack_trigger_ts"
-# The thread metadata naming its latest runs whose Slack timing is reported.
+# The run metadata naming what posted that message (``SlackRunTimeline.trigger_of``).
+TRIGGER_KEY: Final = "slack_trigger"
+# What posted a message, by its sender, as the latencies' ``trigger`` label.
+_SYSTEM_TRIGGERS: Final[dict[str, str]] = {
+    "system:background-event": "background_event",
+    "system:slack-reaction": "reaction",
+}
+_BOT_SENDER_PREFIX: Final = "system:slack-bot-"
+_TRIGGERS: Final = frozenset({"person", "bot", "system", *_SYSTEM_TRIGGERS.values()})
+# The thread metadata naming runs whose every Slack mark was reported before claims kept them.
 TIMED_RUNS_KEY: Final = "slack_timed_run_ids"
 # The tool the agent answers in its Slack thread with.
-_REPLY_TOOL: Final = "slack_reply"
+REPLY_TOOL: Final = "slack_reply"
 # A run created this long after the message it names inherited that metadata.
 _MAX_START_DELAY: Final = timedelta(minutes=2)
 _METRICS: Final[dict[str, str]] = {
     "first_generation": "open_swe_slack_thread_first_generation",
     "first_reply": "open_swe_slack_thread_first_reply",
 }
+_SENDS_METRIC: Final = "open_swe_slack_thread_sends"
 
 
 class SlackSendTrace(DashboardSendTrace):
@@ -92,8 +117,13 @@ class SlackRunTimeline:
         started_at_ms: int | None = None,
         created_at_ms: int | None = None,
         trace: SlackSendTrace | None = None,
+        reported: bool = True,
+        trigger: str = "person",
     ) -> None:
         self.posted_at_ms = posted_at_ms
+        self.trigger = trigger
+        # Whether the wait goes to the latency histograms (see ``of_run``).
+        self.reported = reported
         self.run_id = run_id
         # Output before the run started is an earlier run's: a message sent while one
         # worked queues a run that starts only once that one ends.
@@ -114,21 +144,54 @@ class SlackRunTimeline:
             return None
 
     @classmethod
-    def of_run(cls, run: Mapping[str, object]) -> SlackRunTimeline | None:
+    def of_message(cls, metadata: Mapping[str, object], *, run_id: str) -> Self | None:
+        """The Slack message a run's metadata names, unmarked.
+
+        ``None`` when it names none, or a dashboard send came after it and started the run.
+        """
+        posted = cls.ts_ms(metadata.get(TRIGGER_TS_KEY))
+        if posted is None:
+            return None
+        sent = DashboardRunTimeline.epoch_ms(metadata.get(DashboardRunTimeline.RECEIVED_AT_KEY))
+        if sent is not None and sent > posted:
+            return None
+        trigger = metadata.get(TRIGGER_KEY)
+        return cls(
+            posted,
+            run_id=run_id,
+            trigger=trigger if isinstance(trigger, str) and trigger in _TRIGGERS else "person",
+        )
+
+    @staticmethod
+    def trigger_of(run_input: RunInput) -> str:
+        """What posted the message a Slack run's input ends with, for ``TRIGGER_KEY``."""
+        for message in reversed(run_input["messages"]):
+            provenance = Provenance.of(message)
+            if provenance is None or provenance.kind == "context":
+                continue
+            if provenance.human:
+                return "person"
+            if provenance.sender.startswith(_BOT_SENDER_PREFIX):
+                return "bot"
+            return _SYSTEM_TRIGGERS.get(provenance.sender, "system")
+        return "person"
+
+    @classmethod
+    def of_run(cls, run: Mapping[str, object]) -> Self | None:
         """The Slack message a finished run names, marked from the run's messages.
 
-        ``None`` when no Slack message started the run: none is named, the run was
-        created so long after it that it inherited the metadata, or a dashboard send
-        came after it and started this run. A run MDA's Slack channel handed the
-        message's trace to was started by it, however late.
+        ``None`` when no Slack message started the run (:meth:`of_message`), or the run
+        was created so long after it that it inherited the metadata. A run MDA's Slack
+        channel handed the message's trace to was started by it, however late.
         """
         metadata = run.get("metadata")
         run_id = run.get("run_id")
         if not isinstance(metadata, Mapping) or not isinstance(run_id, str):
             return None
-        posted = cls.ts_ms(metadata.get(TRIGGER_TS_KEY))
-        if posted is None:
+        message = cls.of_message(metadata, run_id=run_id)
+        if message is None:
             return None
+        posted = message.posted_at_ms
         thread_id = run.get("thread_id")
         trace = SlackSendTrace.of_run(
             metadata,
@@ -136,22 +199,26 @@ class SlackRunTimeline:
             started_at_ms=posted,
         )
         created = DashboardSendTrace.time_of(run.get("created_at"))
+        created_at_ms = round(created.timestamp() * 1000) if created is not None else None
         if (
             trace is None
-            and created is not None
-            and created.timestamp() * 1000 - posted > _MAX_START_DELAY.total_seconds() * 1000
+            and created_at_ms is not None
+            and created_at_ms - posted > _MAX_START_DELAY.total_seconds() * 1000
         ):
-            return None
-        sent = DashboardRunTimeline.epoch_ms(metadata.get(DashboardRunTimeline.RECEIVED_AT_KEY))
-        if sent is not None and sent > posted:
             return None
         started = DashboardSendTrace.time_of(run.get("run_started_at"))
         timeline = cls(
             posted,
             run_id=run_id,
             started_at_ms=round(started.timestamp() * 1000) if started is not None else None,
-            created_at_ms=round(created.timestamp() * 1000) if created is not None else None,
+            created_at_ms=created_at_ms,
             trace=trace,
+            trigger=message.trigger,
+            # A push approval's card says at once that Robin will retry the push, so
+            # nobody waits on this run's first reply. Its run also queues behind
+            # whatever the thread is doing, so counting it would report how long the
+            # thread was busy as a slow first reply.
+            reported=metadata.get(WORKFLOW_PUSH_RETRY_KEY) is not True,
         )
         values = run.get("values")
         messages = values.get("messages") if isinstance(values, Mapping) else None
@@ -167,6 +234,43 @@ class SlackRunTimeline:
             invocation_id = None
         timeline.read(messages if isinstance(messages, list) else [], invocation_id=invocation_id)
         return timeline
+
+    @classmethod
+    async def replied(
+        cls,
+        metadata: Mapping[str, object],
+        replies: Sequence[Mapping[str, object]],
+        *,
+        thread_id: str,
+        run_id: str,
+        invocation_id: str | None,
+        first: bool,
+    ) -> None:
+        """Record the output the run's ``first`` reply opened for the message its token
+        names, as the run reports the reply rather than once it ends."""
+        timeline = cls.of_message(metadata, run_id=run_id) if first else None
+        if timeline is None:
+            return
+        timeline.read(replies, invocation_id=invocation_id)
+        await timeline.record(thread_id=thread_id)
+
+    @classmethod
+    async def posted(
+        cls, metadata: Mapping[str, object], content: object, *, thread_id: str, run_id: str
+    ) -> None:
+        """Record the reply the run's ``slack_reply`` posted for the message its token names,
+        as the backend posts it rather than once the run ends."""
+        timeline = cls.of_message(metadata, run_id=run_id)
+        posted = cls.ts_ms(cls._reply_result(content).get("message_ts"))
+        if timeline is None or posted is None or posted < timeline.posted_at_ms:
+            return
+        timeline.marks["first_reply"] = posted
+        await timeline.record(thread_id=thread_id)
+
+    @staticmethod
+    def count_message() -> None:
+        """Count a Slack message that starts a run as it arrives, whatever its run does next."""
+        DashboardRunTimeline.count(_SENDS_METRIC, attributes={"source": "slack"})
 
     def read(self, messages: Sequence[object], *, invocation_id: str | None = None) -> None:
         """Mark this run's first output and its first reply in Slack.
@@ -191,13 +295,13 @@ class SlackRunTimeline:
             call["id"]
             for message in own
             for call in self._tool_calls(message)
-            if call.get("name") == _REPLY_TOOL and isinstance(call.get("id"), str)
+            if call.get("name") == REPLY_TOOL and isinstance(call.get("id"), str)
         }
         for message in messages:
             if (
                 not isinstance(message, Mapping)
                 or DashboardRunTimeline.message_type(message) != "tool"
-                or DashboardRunTimeline.message_field(message, "name") != _REPLY_TOOL
+                or DashboardRunTimeline.message_field(message, "name") != REPLY_TOOL
                 or DashboardRunTimeline.message_field(message, "tool_call_id") not in calls
             ):
                 continue
@@ -244,16 +348,15 @@ class SlackRunTimeline:
         if timeline is None or not isinstance(thread_id, str):
             return
         thread = await DashboardRunTimeline.thread_metadata(thread_id, timeline.run_id)
-        # A completion delivered again was timed the first time, and closed the trace.
+        # The run's reports may have recorded its marks as it ran, and a completion
+        # delivered again recorded them and closed the trace the first time.
         if (
             thread is not None
             and timeline.marks
+            and timeline.reported
             and not DashboardRunTimeline.timed_already(thread, timeline.run_id, key=TIMED_RUNS_KEY)
         ):
-            timeline.record(thread_id=thread_id)
-            await DashboardRunTimeline.mark_timed(
-                thread_id, thread, timeline.run_id, key=TIMED_RUNS_KEY
-            )
+            await timeline.record(thread_id=thread_id)
         if timeline.trace is not None and not await timeline.trace.ended():
             try:
                 timeline.trace.record_stages(
@@ -305,12 +408,20 @@ class SlackRunTimeline:
             (self._STAGES[name], began, ended) for (_, began), (name, ended) in pairwise(points)
         ]
 
-    def record(self, *, thread_id: str) -> None:
-        seconds = self.seconds()
+    async def record(self, *, thread_id: str) -> None:
+        """Record the marks the run reached that no report recorded yet to the histograms
+        and the log; never raises."""
+        seconds = {
+            name: value
+            for name, value in self.seconds().items()
+            if await DashboardRunTimeline.first_report("slack", self.run_id, name)
+        }
+        if not seconds:
+            return
         try:
             DashboardRunTimeline.record_latencies(
                 {_METRICS[name]: value for name, value in seconds.items()},
-                attributes={"source": "slack"},
+                attributes={"source": "slack", "trigger": self.trigger},
             )
         except Exception:
             logger.warning("Failed to record Slack run timing histograms", exc_info=True)
@@ -319,6 +430,7 @@ class SlackRunTimeline:
             extra={
                 "agent_thread_id": thread_id,
                 "run_id": self.run_id,
+                "slack_trigger": self.trigger,
                 **{f"{name}_ms": round(value * 1000) for name, value in seconds.items()},
             },
         )

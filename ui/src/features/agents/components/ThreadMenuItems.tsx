@@ -1,5 +1,8 @@
 import { SlackLinks } from "@/lib/slack-links"
-import { PushPinRegularIcon } from "@langchain/macaw-components/icons"
+import {
+  LaptopRegularIcon,
+  PushPinRegularIcon,
+} from "@langchain/macaw-components/icons"
 import { ContextMenuSeparator } from "@langchain/macaw-components/ContextMenu"
 import {
   DropdownMenuSeparator,
@@ -17,8 +20,10 @@ import { EyeIcon } from "@phosphor-icons/react/dist/ssr/Eye"
 import { EyeSlashIcon } from "@phosphor-icons/react/dist/ssr/EyeSlash"
 import { PencilSimpleIcon } from "@phosphor-icons/react/dist/ssr/PencilSimple"
 import { LightningIcon } from "@phosphor-icons/react/dist/ssr/Lightning"
+import { LinkIcon } from "@phosphor-icons/react/dist/ssr/Link"
 import { Link } from "@tanstack/react-router"
 import { PushPinSlashIcon } from "@phosphor-icons/react/dist/ssr/PushPinSlash"
+import { ShareNetworkIcon } from "@phosphor-icons/react/dist/ssr/ShareNetwork"
 import { SlackLogoIcon } from "@phosphor-icons/react/dist/ssr/SlackLogo"
 import { TrashIcon } from "@phosphor-icons/react/dist/ssr/Trash"
 import { TreeStructureIcon } from "@phosphor-icons/react/dist/ssr/TreeStructure"
@@ -48,9 +53,12 @@ export function ThreadMenuItems({
   archived,
   isDeleting,
   onRename,
+  onShare,
+  onCopyLink,
   onTogglePin,
   onToggleViewed,
   onToggleArchived,
+  onRevokeLocalAccess,
   onDelete,
 }: {
   menu?: ThreadMenuKind
@@ -59,9 +67,13 @@ export function ThreadMenuItems({
   archived: boolean
   isDeleting: boolean
   onRename?: () => void
+  onShare?: () => void
+  /** Copies the open page's link, so only the header offers it. */
+  onCopyLink?: () => void
   onTogglePin: () => void
   onToggleViewed: () => void
   onToggleArchived: () => void
+  onRevokeLocalAccess?: () => void
   onDelete: () => void
 }) {
   const { Item, Separator } = MENU[menu]
@@ -140,9 +152,32 @@ export function ThreadMenuItems({
         )}
         {thread.viewed ? "Mark unread" : "Mark read"}
       </Item>
-      {(openInBrowser || thread.sourceUrl || thread.automationId) && (
-        <Separator />
+
+      {onShare && (
+        <Item onSelect={onShare}>
+          <ShareNetworkIcon size={ICON_SIZE} />
+          Share
+        </Item>
       )}
+
+      {(openInBrowser ||
+        onRevokeLocalAccess ||
+        thread.sourceUrl ||
+        thread.automationId) && <Separator />}
+      {onRevokeLocalAccess && (
+        <Item onSelect={onRevokeLocalAccess}>
+          <LaptopRegularIcon size={ICON_SIZE} />
+          Revoke local access
+        </Item>
+      )}
+
+      {openInBrowser && onCopyLink && (
+        <Item onSelect={onCopyLink}>
+          <LinkIcon size={ICON_SIZE} />
+          Copy thread link
+        </Item>
+      )}
+
       {openInBrowser && (
         <Item
           onSelect={() => {
@@ -157,6 +192,7 @@ export function ThreadMenuItems({
           Open in Browser
         </Item>
       )}
+
       {thread.sourceUrl && (
         <Item asChild>
           <a

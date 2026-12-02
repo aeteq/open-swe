@@ -15,11 +15,12 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import JsonValue
-from rt.backend import Run, RunContext
+from rt.backend import BackendCallError, Run, RunContext
 from rt.gateway import GATEWAY_BEARER, GatewaySignInRequired, RunGateway
 from rt.loop import RunLoop
 from rt.middleware import BackendRunMiddleware, RunState
 from rt.models import _SDK_RETRY_DISABLE, _build, build_model
+from rt.phase_routing import PhaseRouter
 from rt.run_tools import RunSubagentMiddleware, RunToolsets
 from runtime_api.catalog import Catalog, LoopRules, ModelSpec, RoutingRules, RunModels
 from runtime_api.gateway_auth import (
@@ -30,7 +31,13 @@ from runtime_api.gateway_auth import (
 )
 from runtime_api.loop import GATEWAY_CREDENTIAL, GatewayCredential
 from runtime_api.model_errors import is_model_failure_reply
-from runtime_api.models import SUPPORTED_MODELS, model_init_kwargs, provider_model_kwargs
+from runtime_api.models import (
+    DEFAULT_MODEL_ID,
+    DEFAULT_ROUTING_PERFORMANCE_MODEL,
+    SUPPORTED_MODELS,
+    model_init_kwargs,
+    provider_model_kwargs,
+)
 
 _ENV = (
     "LANGSMITH_API_KEY",
@@ -94,7 +101,9 @@ def test_the_runtime_builds_each_model_with_the_backends_settings(
     ] == [(expected_id, {k: v for k, v in expected.items() if k not in fresh})]
 
 
-@pytest.mark.parametrize("model_id", ["openai:gpt-6.1-sol", "openai:gpt-6.2-sol"])
+@pytest.mark.parametrize(
+    "model_id", [m["id"] for m in SUPPORTED_MODELS if m["id"].startswith("openai:")]
+)
 def test_an_openai_model_has_the_window_codex_serves_it_at(model_id: str) -> None:
     model = build_model(_spec(model_id, "xhigh"))
 
@@ -105,17 +114,30 @@ def test_an_openai_model_has_the_window_codex_serves_it_at(model_id: str) -> Non
 
 
 def test_an_anthropic_model_streams() -> None:
-    model = build_model(_spec("anthropic:claude-opus-5-5", "high"))
+    model = build_model(_spec(DEFAULT_ROUTING_PERFORMANCE_MODEL[0], "high"))
     assert type(model) is ChatAnthropic
     assert model.streaming is True
     assert model.max_retries == 0
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        DEFAULT_MODEL_ID,
+        next(m["id"] for m in SUPPORTED_MODELS if m["id"].startswith("google_genai:")),
+        next(m["id"] for m in SUPPORTED_MODELS if m["id"].startswith("fireworks:")),
+        "baseten:moonshot/kimi",
+    ],
+)
+def test_every_gateway_model_streams(model_id: str) -> None:
+    assert getattr(build_model(_spec(model_id, "high")), "streaming", None) is True
 
 
 def test_an_anthropic_model_builds_with_an_anthropic_proxy_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_PROXY", "http://proxy.example:8080")
-    model = build_model(_spec("anthropic:claude-opus-5-5", "high"))
+    model = build_model(_spec(DEFAULT_ROUTING_PERFORMANCE_MODEL[0], "high"))
     assert type(model) is ChatAnthropic
     assert model.anthropic_proxy is None
 
@@ -125,6 +147,17 @@ def test_a_baseten_model_uses_the_gateway() -> None:
     assert isinstance(model, ChatOpenAI)
     assert model.model_name == "moonshot/kimi"
     assert model.openai_api_base == "https://gateway.smith.langchain.com/baseten/v1"
+
+
+def test_an_xai_model_uses_gateway_responses_and_catalog_window() -> None:
+    model = build_model(_spec("xai:grok-4.7", "xhigh"))
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "grok-4.7"
+    assert model.openai_api_base == "https://gateway.smith.langchain.com/xai/v1"
+    assert model.use_responses_api is True
+    assert model.max_retries == 0
+    assert model.reasoning == {"effort": "xhigh"}
+    assert model.profile is not None and model.profile["max_input_tokens"] == 500_000
 
 
 @pytest.mark.parametrize("subagent", [False, True])
@@ -151,12 +184,35 @@ async def test_a_shared_model_calls_the_gateway_as_each_run_acts_for(
         seen.append(
             (request.headers.get("Authorization"), request.headers.get("X-Gateway-Model-Route"))
         )
+        if request.path == "/v1/systemone":
+            body = await request.json()
+            if body["model"] != "typesafe/jev-1.13.0":
+                return web.json_response({"error": "No TypeSafe workspace secret"}, status=424)
+            return web.json_response(
+                {
+                    "model": "jev-1.13.0",
+                    "answers": {
+                        name: {
+                            "type": "choice",
+                            "choice": choice,
+                            "confidence": 0.95,
+                            "probabilities": {choice: 1.0},
+                        }
+                        for name, choice in {
+                            "task_type": "investigation",
+                            "investigate": "yes",
+                            "carve_out": "none",
+                            "task_changed": "yes",
+                        }.items()
+                    },
+                }
+            )
         return web.json_response({"error": {"message": "stop here"}}, status=401)
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "http://backend.invalid")
     asked: list[str] = []
 
-    spec = _spec("anthropic:claude-haiku-5-5", "medium")
+    spec = _spec(DEFAULT_ROUTING_PERFORMANCE_MODEL[0], "medium")
     catalog = Catalog(
         loop=rules,
         models=RunModels(model=spec, subagent_model=spec, routes={"fast": spec}),
@@ -227,6 +283,8 @@ async def test_a_shared_model_calls_the_gateway_as_each_run_acts_for(
                 assert isinstance(planned_answer, anthropic.AuthenticationError), answers
             else:
                 # The run's planned call answers the person with the credential failure.
+                assert isinstance(planned_answer, tuple), answers
+                planned_answer, _ = planned_answer
                 assert isinstance(planned_answer, ModelResponse), answers
                 [reply] = planned_answer.result
                 assert is_model_failure_reply(reply), answers
@@ -237,12 +295,21 @@ async def test_a_shared_model_calls_the_gateway_as_each_run_acts_for(
             with pytest.raises(anthropic.AuthenticationError):
                 await model.ainvoke([HumanMessage("summarize after failure")])
             assert seen[-1][1] == "default"
+            assert await PhaseRouter().classify([], "balanced") == "performance"
+            token = "person-token" if run is person else "lsv2-deployment-key"
+            assert seen[-1] == (f"Bearer {token}", "default")
+        unavailable = run_for(GatewayCredential(token="person-token"))
+        monkeypatch.setattr(gateway_module, "current_run", lambda: unavailable)
+        monkeypatch.setattr(
+            unavailable.backend, "post", AsyncMock(side_effect=BackendCallError("Unavailable"))
+        )
+        assert await PhaseRouter().classify([], "balanced") is None
     finally:
         await runner.cleanup()
 
-    assert [token for token, _ in seen] == ["Bearer person-token"] * 9 + [
+    assert [token for token, _ in seen] == ["Bearer person-token"] * 12 + [
         "Bearer lsv2-deployment-key"
-    ] * 3
+    ] * 4
     assert asked == [GATEWAY_CREDENTIAL.name, GATEWAY_CREDENTIAL.name]
 
 
@@ -323,4 +390,4 @@ async def test_gateway_sign_in_required_does_not_use_the_deployment_key(
     )
     monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "private-deployment-key")
     with pytest.raises(GatewaySignInRequired, match="Sign in again"):
-        await gateway.token()
+        await gateway.token(strict=True)

@@ -155,6 +155,7 @@ async def test_github_session_needs_no_langsmith_where_github_is_the_sign_in(mon
         "notifications/receipt/delivered",
         "schedules",
         "schedules/00000000-0000-0000-0000-000000000002/trigger",
+        "proactivity/trigger",
     ],
 )
 def test_langsmith_only_person_can_use_personal_routes(route):

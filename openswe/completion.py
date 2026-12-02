@@ -12,10 +12,9 @@ missing ids degrade dedupe instead of silencing failure replies.
 
 Runs an MDA channel starts (run metadata ``channel``) carry the same webhook, which
 the backend hands the channel with the run. A channel that answers failures in its
-own conversation gets no failure reply from here. Follow-ups steered into it,
-task messages and event wakes that arrived during it are picked up as after any
-run: the backend starts those runs on the channel's thread through MDA's trusted
-ingress.
+own conversation gets no failure reply from here. Task messages and event wakes
+that arrived during it are delivered as after any run: the backend starts those runs
+on the channel's thread through MDA's trusted ingress.
 """
 
 import hmac
@@ -31,12 +30,13 @@ from openswe import event_claims
 from openswe.agent_cost import finalize_agent_invocation_usage
 from openswe.config import ENV
 from openswe.dashboard.ttft import DashboardRunTimeline
-from openswe.dispatch import FOLLOW_UP_PICKUP_KIND, RunMetadata, channel_of
+from openswe.dispatch import RunMetadata, channel_of
 from openswe.github.app import get_github_app_installation_token
 from openswe.github.comments import post_github_comment
 from openswe.invocation import resolve_invocation_id
 from openswe.notion.notifications import post_notion_comment
 from openswe.review.findings import REVIEWER_SHADOW_THREAD_KIND, REVIEWER_THREAD_KIND
+from openswe.review.model_access import BlockedReview
 from openswe.review.run_failure import ReviewRunFailure
 from openswe.review_apps.outcomes import ReviewOutcomes
 from openswe.slack.client import (
@@ -51,9 +51,7 @@ from openswe.slack.thinking import refresh_slack_background_status
 from openswe.source_context import SourceContext
 from openswe.tasks.messages import TASK_MESSAGE_KIND, TaskMessage
 from openswe.threads.status import refresh_thread_status
-from openswe.transcript.turns import TurnOutcome, settle_run_turn
 from openswe.ui_invalidations import Topic
-from openswe.utils.json_types import thread_metadata
 from openswe.utils.langsmith import LangSmithErrorLink, get_langsmith_error_url
 from openswe.utils.thread_ops import langgraph_client
 from openswe.utils.user_messages import warning
@@ -365,66 +363,6 @@ async def _handle_successful_run(
     return {"status": "ok", "reason": "run settled"}
 
 
-async def _settle_transcript_turn(thread_id: str, run_id: str | None, status: object) -> None:
-    """Close the transcript turn of a run that ended without the middleware saying so.
-
-    The middleware emits the same event with the same command id, so whichever
-    of the two arrives second is deduplicated by its receipt.
-    """
-    if status == "success":
-        outcome: TurnOutcome = "completed"
-    elif status == "interrupted":
-        outcome = "interrupted"
-    elif status in _TERMINAL_FAILURE_STATUSES:
-        outcome = "failed"
-    else:
-        return
-    try:
-        await settle_run_turn(
-            thread_id,
-            run_id,
-            outcome=outcome,
-            error=None if outcome == "completed" else f"run ended as {status}",
-        )
-    except Exception:  # noqa: BLE001
-        # The webhook still has a reply to post; the turn is closed by the
-        # cancel path or by the next run's own events.
-        logger.warning(
-            "Could not settle the transcript turn for a completed run",
-            exc_info=True,
-            extra={"run_completion": {"thread_id": thread_id, "run_id": run_id}},
-        )
-
-
-async def _start_run_for_pending_follow_ups(thread_id: str) -> None:
-    """Pick up follow-ups steered into the run after its last model call.
-
-    ``reject`` keeps this from touching a run someone started in the meantime:
-    that run's own first model call drains the same store entry.
-    """
-    from openswe.threads.runs import dispatch_pending_follow_ups
-
-    client = langgraph_client()
-    try:
-        metadata = thread_metadata(await client.threads.get(thread_id))
-        login = metadata.get("owner_login")
-        if not isinstance(login, str) or not login:
-            return
-        # A queued follow-up is about to start and its first model call picks
-        # the leftovers up; nothing to dispatch.
-        if await client.runs.list(thread_id, status="pending", limit=1):
-            return
-        await dispatch_pending_follow_ups(
-            thread_id, login, metadata, client=client, multitask_strategy="reject"
-        )
-    except Exception:  # noqa: BLE001
-        logger.warning(
-            "Could not start a run for follow-ups left after a completed run",
-            exc_info=True,
-            extra={"run_completion": {"thread_id": thread_id}},
-        )
-
-
 def _log_run_failure(thread_id: str, run_id: str | None, status: object, error: object) -> None:
     # The platform serializes the exception (class name, and the message when its
     # type is allowlisted) — there is no traceback to attach on this side.
@@ -464,6 +402,7 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
         failed = status in _TERMINAL_FAILURE_STATUSES
         DashboardRunTimeline.settle_in_background(payload, failed=failed)
         SlackRunTimeline.settle_in_background(payload, failed=failed)
+    payload_metadata = payload.get("metadata")
     try:
         await refresh_thread_status(thread_id)
     except Exception:
@@ -472,10 +411,12 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
             "Could not refresh the thread status", extra={"thread_id": thread_id}, exc_info=True
         )
     await _finalize_agent_usage_telemetry(thread_id, status, payload)
-    await _settle_transcript_turn(thread_id, run_id, status)
     from openswe.review.events import ReviewEvents
 
-    await ReviewEvents.completed(thread_id, run_id, status)
+    # A review run no model call got through for completes on the runtime's own answer;
+    # its pull request is told it failed, and the same head runs again later.
+    blocked = await BlockedReview.ended(thread_id, run_id) if status == "success" else None
+    await ReviewEvents.completed(thread_id, run_id, "error" if blocked is not None else status)
     try:
         await ReviewOutcomes.completed(thread_id, run_id, status)
     except Exception:
@@ -495,7 +436,6 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
                 extra={"thread_id": thread_id, "run_id": run_id},
             )
             raise
-    payload_metadata = payload.get("metadata")
     if isinstance(payload_metadata, dict) and status in _TERMINAL_RUN_STATUSES:
         channel_id = payload_metadata.get("slack_channel_id")
         message_ts = payload_metadata.get("slack_concierge_message_ts")
@@ -505,19 +445,6 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
     if isinstance(payload_metadata, dict) and status in _TERMINAL_RUN_STATUSES:
         if pull_request := RunMetadata.model_validate(payload_metadata).pull_request:
             await Topic.PULL_REQUESTS.invalidate(key=pull_request)
-    # A run that failed, or a pickup run that left the store as it found it,
-    # would only fail the same way again: one attempt per leftover.
-    if status == "success" and not (
-        isinstance(payload_metadata, dict) and payload_metadata.get("kind") == FOLLOW_UP_PICKUP_KIND
-    ):
-        pickup_allowed = True
-        if is_worker:
-            from openswe.tasks.store import TaskDelegation
-
-            delegation = await TaskDelegation.get(thread_id)
-            pickup_allowed = delegation is not None and not delegation.cancelled
-        if pickup_allowed:
-            await _start_run_for_pending_follow_ups(thread_id)
     if status in _TERMINAL_RUN_STATUSES:
         await RoutedWork(thread_id).settle_origins()
     if is_worker:
@@ -528,6 +455,8 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
     if status == "success" or status in _TERMINAL_FAILURE_STATUSES:
         await TaskMessage.deliver_to(thread_id)
         await EventSubscription.deliver_to(thread_id, "enqueue")
+    if blocked is not None:
+        return await blocked.fail()
     if status == "success":
         return await _handle_successful_run(thread_id, run_id, payload)
     if (

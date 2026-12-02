@@ -10,7 +10,6 @@ import {
   optIntoQueue,
   openThreadViaSlackLink,
   readyComposerEditor,
-  setThreadView,
   threadIdFromUrl,
   threadState,
   typeIntoComposer,
@@ -188,13 +187,13 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
     page,
   }, testInfo) => {
     await loginAs(page, SAME_USER);
-    await setThreadView(page, "transcript");
     await openThreadViaSlackLink(page);
     const threadId = threadIdFromUrl(page);
     await waitForThreadIdle(page, threadId);
 
-    // Every send is a `run.start` command; hold it so the optimistic row has
-    // to stand in for the message.
+    // A send to an idle thread starts its run with `useStream`'s `runs/stream`
+    // (a `run.start` command while one is live); hold it so the optimistic row
+    // has to stand in for the message.
     let releaseSend: () => void = () => {};
     const sendReleased = new Promise<void>((resolve) => {
       releaseSend = resolve;
@@ -203,9 +202,14 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
     const sendReceived = new Promise<void>((resolve) => {
       sendStarted = resolve;
     });
+    const runStarts = new Set([
+      `/dashboard/api/threads/${threadId}/commands`,
+      `/dashboard/api/threads/${threadId}/runs/stream`,
+    ]);
     await page.route(
-      `**/dashboard/api/threads/${threadId}/commands`,
+      (url) => runStarts.has(url.pathname),
       async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
         sendStarted();
         await sendReleased;
         await route.continue();
@@ -220,10 +224,6 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
       .getByTestId("user-message")
       .filter({ hasText: prompt });
     await expect(optimisticMessage).toBeVisible();
-    await expect(optimisticMessage).toHaveAttribute(
-      "data-message-delivery-status",
-      "sending",
-    );
     const optimisticId =
       await optimisticMessage.getAttribute("data-message-id");
     expect(optimisticId).toBeTruthy();
@@ -247,7 +247,7 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
   test("keeps a starting chat reachable after leaving the new-chat page", async ({
     page,
   }) => {
-    await loginAs(page, SAME_USER);
+    await loginAs(page, SAME_USER, { showSlack: true });
     await openThreadViaSlackLink(page);
     const existingThreadId = threadIdFromUrl(page);
     await page.goto(`/agents/${existingThreadId}`);
@@ -337,7 +337,7 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
       await expect(pendingChat).toHaveCount(0);
       await sidebar.getByRole("button", { name: "Today", exact: true }).click();
       for (const [menu, grouping] of [
-        ["Recents options", "Project"],
+        ["Recent options", "Project"],
         ["Projects options", "Date"],
       ]) {
         await sidebar.getByRole("button", { name: menu, exact: true }).click();
@@ -889,7 +889,7 @@ test.describe("Slack → web handoff (real dashboard UI)", () => {
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.emulateMedia({ colorScheme: "dark" });
-    await loginAs(page, SAME_USER);
+    await loginAs(page, SAME_USER, { showSlack: true });
     await openThreadViaSlackLink(page);
     const existingId = threadIdFromUrl(page);
     const sidebar = page.getByRole("complementary");

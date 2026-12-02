@@ -1,4 +1,4 @@
-"""Carry legacy work and deleted-sandbox reviews onto fresh threads.
+"""Carry legacy work, and reviews and walkthroughs whose sandbox was deleted, onto fresh threads.
 
 A ``local`` thread takes no new activity. Work whose state lives on its thread, such
 as a pull request's reviewer or an incident, continues on the thread's successor,
@@ -13,10 +13,13 @@ from openswe.tasks.schemas import ThreadMetadata
 from openswe.thread_ids import mda_successor_thread_id
 from openswe.threads import index
 from openswe.threads.store import THREADS
+from openswe.utils.background_task_state import REQUESTERS_KEYS, RUNNING_BACKGROUND_TASKS_KEY
 
 SUCCEEDED_BY_KEY: Final = "succeeded_by"
 # Point at runs on another thread, which a successor or a copy has none of.
 RUN_KEYS: Final = frozenset({"latest_run_id", "latest_run_status", "current_reviewer_run_id"})
+# Pull request work that starts over on a successor once its sandbox is deleted.
+RESTARTABLE_KINDS: Final = frozenset({"reviewer", "review-scout", "reviewer-shadow"})
 
 
 async def succeed(thread_id: str, *, restart_deleted: bool = False) -> str:
@@ -27,7 +30,7 @@ async def succeed(thread_id: str, *, restart_deleted: bool = False) -> str:
         thread = await index.get(thread_id) if restart_deleted else None
         if (
             thread is None
-            or thread.metadata.get("kind") != "reviewer"
+            or thread.metadata.get("kind") not in RESTARTABLE_KINDS
             or not await ThreadMetadata.model_validate(thread.metadata).mda_sandbox_deleted()
         ):
             return thread_id
@@ -43,7 +46,13 @@ async def succeed(thread_id: str, *, restart_deleted: bool = False) -> str:
                 key: value
                 for key, value in thread.metadata.items()
                 if key not in RUN_KEYS
-                and key not in {RUNTIME_METADATA_KEY, SUCCEEDED_BY_KEY, "running_background_tasks"}
+                and key
+                not in {
+                    RUNTIME_METADATA_KEY,
+                    SUCCEEDED_BY_KEY,
+                    RUNNING_BACKGROUND_TASKS_KEY,
+                    *REQUESTERS_KEYS.values(),
+                }
                 and not key.startswith("sandbox_")
             },
         )

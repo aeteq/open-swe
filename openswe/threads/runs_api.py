@@ -315,22 +315,17 @@ class SdkRun(BaseModel):
 
     async def stream(self, thread_id: str, principal: Principal, request: Request) -> Response:
         """Send the run as ``/commands`` sends a message, and stream the run it ended up
-        in: a new run, the live run it steered into, or the queued run.
+        in: a new run, or the queued run it waits as behind the live one.
 
         A missing thread is 404: the client creates it with ``POST /threads`` first.
         """
         sent = await self._send(thread_id, principal, request)
         thread = await ThreadOnRuntime.readable(thread_id, principal)
-        if sent.run_id is None:
-            # Steered into a run nobody recorded: delivered, with nothing to join.
-            return StreamingResponse(
-                iter(()), media_type="text/event-stream", headers={STEERED_HEADER: "true"}
-            )
         namespaces: list[tuple[str, str | int | float | None]] = [
             ("namespace", value) for value in request.query_params.getlist("namespace")
         ]
         run_path = f"/threads/{thread_id}/runs/{sent.run_id}"
-        # A run the message steered into is someone else's to stop.
+        # A follow-up the live run may take outlives the page that sent it.
         cancel = "1" if self.on_disconnect == "cancel" and not sent.steered else "0"
         # Joined from its first event, which a resumable run keeps for a join.
         joined = await thread.stream(
@@ -350,16 +345,13 @@ class SdkRun(BaseModel):
 
     async def create(self, thread_id: str, principal: Principal, request: Request) -> Response:
         """Send the run as ``/commands`` sends a message, and answer with the run it ended
-        up in, unstreamed: a new run on an idle thread, and on a busy one the queued run
-        with ``enqueue`` or the live run it steered into without.
+        up in, unstreamed: a new run on an idle thread, and on a busy one the queued run it
+        waits as, which the live run may take into its conversation without ``enqueue``.
 
         A missing thread is 404, and nothing creates it.
         """
         sent = await self._send(thread_id, principal, request)
         thread = await ThreadOnRuntime.readable(thread_id, principal)
-        if sent.run_id is None:
-            # Steered into a run nobody recorded: delivered, with no run to answer with.
-            return Response(status_code=202, headers={STEERED_HEADER: "true"})
         run = await thread.runs(f"/threads/{thread_id}/runs/{sent.run_id}")
         if sent.steered:
             run.headers[STEERED_HEADER] = "true"
@@ -393,14 +385,29 @@ class ThreadOnRuntime:
         principal.assert_can_read(thread.metadata)
         return cls(thread)
 
+    async def get(
+        self, path: str, params: httpx2.QueryParams | str | None = None
+    ) -> httpx2.Response:
+        """A read on the thread's runtime, answered whole; an unreachable runtime is a 502."""
+        async with self._client(held=False) as client:
+            try:
+                return await client.get(path, params=params)
+            except httpx2.TransportError as exc:
+                raise HTTPException(502, _UNREACHABLE) from exc
+
+    async def read_as_sent(self, path: str, request: Request) -> Response:
+        """A read with ``request``'s query as sent, answered as the runtime answers it."""
+        response = await self.get(path, request.url.query)
+        return Response(
+            response.content,
+            status_code=response.status_code,
+            headers=self.client_headers(response),
+        )
+
     async def runs(self, path: str, params: httpx2.QueryParams | None = None) -> Response:
         """One of the thread's runs, or a page of them, each as a client may see it
         (:meth:`MdaRun.client_view`)."""
-        async with self._client(held=False) as client:
-            try:
-                response = await client.get(path, params=params)
-            except httpx2.TransportError as exc:
-                raise HTTPException(502, _UNREACHABLE) from exc
+        response = await self.get(path, params)
         if response.is_error:
             return Response(
                 response.content,

@@ -55,6 +55,7 @@ from rt.managed_sandbox import (
     declared_sandbox,
     opened_sandbox,
 )
+from rt.message_times import MessageTimesMiddleware
 from rt.middleware import (
     AsyncWorkerLaunchMiddleware,
     BackendRunMiddleware,
@@ -80,6 +81,7 @@ from rt.slack_move import SlackMoveMiddleware
 from rt.task_errors import TaskErrorMiddleware
 from rt.tracing import MIDDLEWARE_TRACE_POLICY, RootAgentTraceMiddleware
 from runtime_api.catalog import Catalog, ModelSpec
+from runtime_api.models import DEFAULT_ANTHROPIC_MODEL
 
 if TYPE_CHECKING:
     from managed_deepagents.define_deep_agent import ManagedAsyncSubAgent, ManagedSubAgent
@@ -89,7 +91,7 @@ if TYPE_CHECKING:
 configure_trace_policy(MIDDLEWARE_TRACE_POLICY)
 
 # What a graph built for no run's models, such as a read's, is declared with.
-_DEFAULT_MODEL: Final = "anthropic:claude-opus-5-5"
+_DEFAULT_MODEL: Final = DEFAULT_ANTHROPIC_MODEL
 # The in-process graphs' cap on model calls per run, for a catalog that sets none.
 _MODEL_CALL_LIMIT: Final = 5_000
 # A worker's system prompt starts as this agent's; each run's follows it.
@@ -140,6 +142,7 @@ class GraphInputs(BaseModel):
     # run's model and credentials; routing may still send a call to another model.
     model: ModelSpec | None = None
     subagent_model: ModelSpec | None = None
+    owner_group_stamps: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, graph: Graph, catalog: Catalog) -> Self:
@@ -169,7 +172,18 @@ def _inputs(runtime: ManagedServerRuntime) -> GraphInputs:
         # A read: through the reviewer's graph, which has every graph's persisted state.
         return GraphInputs(graph="reviewer")
     context = RunContext.model_validate(execution.context or {})
-    return GraphInputs.of(context.graph, context.run().planned)
+    inputs = GraphInputs.of(context.graph, context.run().planned)
+    if context.worker_grant and context.owner_group_stamps:
+        # Worker launches carry context only. Bind the stamps before the native trace starts.
+        stamps = tuple(
+            sorted(
+                key
+                for key, value in context.owner_group_stamps.items()
+                if key.startswith("owner_ls_group_") and value is True
+            )
+        )
+        return inputs.model_copy(update={"owner_group_stamps": stamps})
+    return inputs
 
 
 @dataclass(frozen=True)
@@ -205,7 +219,10 @@ def _code_mode(
     return RunCodeInterpreter(
         toolsets,
         # Also for a run whose catalog leaves tools out: code mode calls those.
-        active=lambda tools: bool(tools.from_code) or tools.catalog.search_tools,
+        active=lambda tools: (
+            tools.catalog.tool_mode != "traditional"
+            and (bool(tools.from_code) or tools.catalog.search_tools)
+        ),
         subagents=False,
         mode="turn",
         backend_tools=backend_tools,
@@ -236,8 +253,10 @@ def _parts(graph: Graph) -> _Parts:
     )
     skills = RunSkillsMiddleware(skill_files)
     managed_sandbox = ManagedSandboxMiddleware()
-    # The backend's transcript and usage see every reply and every tool call.
+    # Every message carries when it was sent, and the backend's usage sees every reply
+    # and every tool call.
     reports: list[AgentMiddleware] = [
+        MessageTimesMiddleware(),
         ReportRepliesMiddleware(backend),
         RuntimeToolsMiddleware(backend, FILE_TOOLS),
     ]
@@ -328,6 +347,7 @@ def agent(inputs: GraphInputs) -> DeepAgentDefinition:
         name="open-swe",
         model=inputs.agent_model(),
         context_schema=RunContext,
+        metadata=dict.fromkeys(inputs.owner_group_stamps, True),
         routes=parts.routes,
         # The thread's sandbox, for the file and shell tools run in it and for MDA's own use
         # of it, such as the browser's screenshots; the backend's operations work in the

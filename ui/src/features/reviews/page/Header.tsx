@@ -31,7 +31,7 @@ import { useAppCommandControls } from "@/lib/appCommands"
 import { StatusPill } from "@/features/reviews/components/StatusPill"
 import { ClosePullRequest } from "@/features/reviews/components/ClosePullRequest"
 import { ReviewButton } from "@/features/reviews/components/ReviewButton"
-import { copyPageLink, copyText } from "@/features/reviews/lib/copyText"
+import { copyPageLink, copyText } from "@/lib/copyText"
 import { githubUrls } from "@/features/reviews/lib/githubUrls"
 import { statusLabels } from "@/features/reviews/lib/status"
 import { ProfileLink } from "./notes/Byline"
@@ -124,7 +124,7 @@ export function Header({
       className={cn(
         "flex h-11 shrink-0 items-center gap-space-2 overflow-hidden border-b border-muted bg-surface-level-1 pr-space-2",
         titleBar
-          ? "pl-20 in-[.desktop-fullscreen]:pl-space-3 in-[.version-mismatch]:pl-space-3"
+          ? "pl-20 in-[.desktop-fullscreen]:pl-space-3"
           : "pl-space-3 max-sm:h-auto max-sm:min-h-11 max-sm:flex-wrap max-sm:gap-y-space-1 max-sm:py-space-1"
       )}
     >

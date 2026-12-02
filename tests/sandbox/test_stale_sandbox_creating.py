@@ -4,10 +4,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from openswe.sandboxes.lifecycle import SANDBOX_BACKENDS, ensure_sandbox_for_thread
+from openswe.sandboxes.errors import SandboxUnreachableError
+from openswe.sandboxes.lifecycle import ensure_sandbox_for_thread
 from openswe.sandboxes.state import (
+    SANDBOX_BACKENDS,
     SANDBOX_CONNECTIONS,
-    SandboxUnreachableError,
     get_or_create_sandbox_backend_proxy,
     set_sandbox_backend,
 )

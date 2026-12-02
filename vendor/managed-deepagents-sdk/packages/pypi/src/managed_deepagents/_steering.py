@@ -91,6 +91,7 @@ class SteeringMiddleware(AgentMiddleware[AgentState, ContextT, ResponseT]):
         self._async: LangGraphClient | None = None
         self._warned: set[str] = set()
         self._failed_in: dict[str, str | None] = {}
+        self._webhooks: dict[str, str | None] = {}
 
     def before_model(
         self,
@@ -161,9 +162,10 @@ class SteeringMiddleware(AgentMiddleware[AgentState, ContextT, ResponseT]):
         except Exception as e:  # noqa: BLE001
             self._warn_failed("list", e)
             return []
+        webhook = await self._own_webhook(thread_id)
         taken: list[HumanMessage] = []
         taken_runs: list[str] = []
-        for run, messages in _takeable_runs(waiting, user_id):
+        for run, messages in _takeable_runs(waiting, user_id, webhook):
             try:
                 await self._async.runs.cancel(thread_id, run["run_id"], params={"reason": "taken"})
             except Exception as e:  # noqa: BLE001
@@ -182,6 +184,22 @@ class SteeringMiddleware(AgentMiddleware[AgentState, ContextT, ResponseT]):
             )
         return taken
 
+    async def _own_webhook(self, thread_id: str) -> str | None:
+        """The live run's webhook, which reports a taken run's work when the live run ends."""
+        run_id = _run_id()
+        if run_id is None or self._async is None:
+            return None
+        if run_id not in self._webhooks:
+            try:
+                run = await self._async.runs.get(thread_id, run_id)
+            except Exception as e:  # noqa: BLE001
+                self._warn_failed("get", e)
+                return None
+            kwargs = run.get("kwargs") if isinstance(run, Mapping) else None
+            webhook = kwargs.get("webhook") if isinstance(kwargs, Mapping) else None
+            self._webhooks[run_id] = webhook if isinstance(webhook, str) else None
+        return self._webhooks[run_id]
+
     def _warn_once(self, problem: str, message: str) -> None:
         if problem not in self._warned:
             self._warned.add(problem)
@@ -198,23 +216,26 @@ class SteeringMiddleware(AgentMiddleware[AgentState, ContextT, ResponseT]):
 
 
 def _takeable_runs(
-    waiting: Sequence[Mapping[str, Any]], principal: str
+    waiting: Sequence[Mapping[str, Any]], principal: str, webhook: str | None = None
 ) -> list[tuple[Mapping[str, Any], list[HumanMessage]]]:
     runs = [
         (run, messages)
         for run in waiting
-        if (messages := _takeable_messages(run, principal)) is not None
+        if (messages := _takeable_messages(run, principal, webhook)) is not None
     ]
     runs.sort(key=lambda pair: str(pair[0].get("created_at") or ""))
     return runs
 
 
-def _takeable_messages(run: Mapping[str, Any], principal: str) -> list[HumanMessage] | None:
+def _takeable_messages(
+    run: Mapping[str, Any], principal: str, webhook: str | None = None
+) -> list[HumanMessage] | None:
     """The run's user messages, or ``None`` if it must run on its own.
 
     Run metadata merges thread metadata, so the marker alone does not prove the
     run is takeable. A ``command``, fork checkpoint or webhook would be lost by
-    taking it. Kwargs keys are always present, so check values.
+    taking it, unless the webhook is the live run's own. Kwargs keys are always
+    present, so check values.
     """
     metadata = run.get("metadata")
     kwargs = run.get("kwargs")
@@ -224,7 +245,7 @@ def _takeable_messages(run: Mapping[str, Any], principal: str) -> list[HumanMess
         or run.get("multitask_strategy") != "enqueue"
         or not isinstance(kwargs, Mapping)
         or kwargs.get("command") is not None
-        or kwargs.get("webhook") is not None
+        or kwargs.get("webhook") not in (None, webhook)
         or _configurable(kwargs).get("checkpoint_id")
         or _configurable(kwargs).get(_USER_ID_CONFIG_KEY) != principal
         or not (

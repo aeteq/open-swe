@@ -15,6 +15,8 @@ The scores read only the trace, so the same numbers compare a production thread,
 | `most_repeated_failure` | The most times one tool failed in a row with the same arguments |
 | `replied` | Whether the run ever answered: `slack_reply`, or a model message with text and no tool calls |
 | `first_reply_seconds` | When that first answer came, `-1` if never |
+| `model_calls` | The main agent's model round-trips, leaving out compaction and subagents (RBN-305) |
+| `tools_per_call` | Tools asked for per model call that asked for any; above 1 means it batched independent calls |
 
 ## Run
 
@@ -53,7 +55,7 @@ Point it at a deployment with a service key (`lsv2_sk_…`) from the deployment'
 export ROBIN_EVAL_BACKEND_URL=https://staging.robin.langchain.dev
 export ROBIN_EVAL_API_KEY=lsv2_sk_...
 export LANGSMITH_API_KEY="$ROBIN_EVAL_API_KEY"
-PYTHONPATH=. uvx --python 3.13 --from 'harbor[langsmith]==0.26.0' harbor run -p evals/trajectories/tasks -n 3 \
+PYTHONPATH=. uvx --python 3.13 --from 'harbor[langsmith]==0.27.0' harbor run -p evals/trajectories/tasks -n 3 \
   -a evals.terminal_bench.harbor_adapter:RobinAgent -e evals.terminal_bench.harbor_adapter:RobinSandbox
 ```
 
@@ -65,7 +67,7 @@ Score the trajectory of each trial's thread with `evals.trajectories.score --thr
 `.github/workflows/robin_trajectory_evals.yml` runs each task three times against staging every night at 08:00 UTC and posts each task's pass rate to #team-robin-alerts.
 When preview deploys a PR labeled `robin-preview` that changes Robin's runtime or prompts (`open-swe/mda/`, `open-swe/openswe/resources/prompts/`), it runs the tasks against preview too and comments each task's pass rate on that PR, next to the last nightly's.
 It also runs on demand (Actions → "Robin: replay trajectory evals") against staging, or preview to measure a PR labeled `robin-preview` before it merges, and writes each trial's reward and trajectory scores to the job summary (`python -m evals.trajectories.report <job-dir>`).
-It loads a service key from 1Password (`CI secrets/robin-evals/staging_service_key`), which serves preview too, since staging and preview Robin share a workspace.
+It loads a service key from 1Password (`CI secrets/robin-ci/ls-key`), which serves preview too, since staging and preview Robin share a workspace.
 Harbor's LangSmith plugin also records each run as its own experiment on the `robin-trajectory-replays` dataset, with each trial's reward and latency, so runs compare side by side under Datasets & Experiments.
 The experiments have no token or cost figures, since those live in Robin's own traces rather than in Harbor.
 The report reads the traces with the workspace key Robin's MDA deploys use.

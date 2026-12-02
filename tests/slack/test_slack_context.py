@@ -34,6 +34,7 @@ from openswe.utils import thread_reads
 from openswe.utils.run_usage import RunUsageSummary
 from openswe.utils.thread_participants import participant_ids
 from openswe.webhooks import common as webhook_common
+from tests.support.models import TestModels
 
 pytestmark = pytest.mark.usefixtures("registry_db")
 
@@ -197,7 +198,6 @@ def test_upsert_stamps_an_adopted_channel_stub_once(
     monkeypatch.setattr(webhook_common, "get_client", lambda url: _FakeClient(threads))
     monkeypatch.setattr(webhook_common.THREADS, "get", threads.indexed_get)
     monkeypatch.setattr(webhook_common.THREADS, "update", threads.indexed_update)
-    monkeypatch.setattr(webhook_common, "mirror_thread_metadata", AsyncMock())
     original_owner = User()
     monkeypatch.setattr(
         User,
@@ -528,7 +528,7 @@ def _setup_slack_mention_fakes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_choice", [None, ("anthropic:claude-opus-5-5", "max")])
+@pytest.mark.parametrize("model_choice", [None, (TestModels.PERFORMANCE, "max")])
 @pytest.mark.parametrize("origin", ["slack", "github"])
 async def test_web_question_keeps_context_without_slack_delivery(
     monkeypatch, model_choice: tuple[str, str] | None, origin: str
@@ -852,8 +852,12 @@ async def test_slack_files_wait_only_for_an_account_and_a_persisted_thread(
 
 @pytest.mark.parametrize("explicitly_tagged", [True, False])
 @pytest.mark.parametrize("listening_channel", [True, False])
-def test_slack_followup_publishes_as_the_owner(
-    monkeypatch: pytest.MonkeyPatch, explicitly_tagged: bool, listening_channel: bool
+@pytest.mark.parametrize("option_selection", [True, False])
+def test_slack_followup_pr_authorship(
+    monkeypatch: pytest.MonkeyPatch,
+    explicitly_tagged: bool,
+    listening_channel: bool,
+    option_selection: bool,
 ) -> None:
     import importlib
 
@@ -863,7 +867,18 @@ def test_slack_followup_publishes_as_the_owner(
     captured: dict[str, object] = {}
     _setup_slack_mention_fakes(monkeypatch, captured)
     client = slack_webhooks.get_langgraph_client()
-    saved_metadata = {"visibility": "public", "owner_type": "user", "owner_login": "alice"}
+    saved_metadata = {
+        "visibility": "public",
+        "owner_type": "user",
+        "owner_login": "alice",
+        "source_context": {
+            "slack_thread": {"channel_id": "C123", "thread_ts": "1700000000.000100"}
+        },
+    }
+    monkeypatch.setattr(
+        "openswe.credential_scope.INTEGRATIONS.listens_to_channel",
+        AsyncMock(return_value=listening_channel),
+    )
     client.threads = _FakeThreadsClient(thread={"metadata": saved_metadata})
     monkeypatch.setattr(webhook_common, "thread_exists", AsyncMock(return_value=True))
     monkeypatch.setattr(webhook_common.User, "login_for_slack", AsyncMock(return_value="bob"))
@@ -884,6 +899,7 @@ def test_slack_followup_publishes_as_the_owner(
                 bot_user_id="UBOT",
                 listening_channel=listening_channel,
                 treat_all_messages_as_mentions=listening_channel,
+                option_selection=option_selection,
             ),
             webhook_common.SlackRepoResolution(
                 Repo(owner="langchain-ai", name="open-swe"), explicit=True
@@ -909,7 +925,8 @@ def test_slack_followup_publishes_as_the_owner(
     monkeypatch.setattr(webhook_common.THREADS, "get", client.threads.indexed_get)
     monkeypatch.setattr(webhook_common.THREADS, "update", client.threads.indexed_update)
 
-    assert asyncio.run(opr._resolve_pr_author_token()) == ("alice-token", "user")
+    token = "bob-token" if option_selection or listening_channel else "alice-token"
+    assert asyncio.run(opr._resolve_pr_author_token()) == (token, "user")
     assert saved_metadata["owner_login"] == "alice"
 
 
@@ -1993,9 +2010,7 @@ async def test_performance_directive_switches_unless_quoted(
         "load_thread_settings",
         AsyncMock(
             return_value={
-                "routing_models": {
-                    "performance": {"model_id": "openai:gpt-6.2-astra", "effort": "low"}
-                }
+                "routing_models": {"performance": {"model_id": TestModels.ALT, "effort": "low"}}
             }
         ),
     )
@@ -2041,7 +2056,7 @@ async def test_performance_directive_switches_unless_quoted(
         feedback.assert_not_awaited()
     else:
         assert feedback.call_args.args == ("run-perf", "performance_model_switch_slack")
-        assert configurable["agent_model_id"] == "openai:gpt-6.2-astra"
+        assert configurable["agent_model_id"] == TestModels.ALT
         assert configurable["model_selection"] == "explicit"
         assert notice.call_args.args[:2] == ("C123", "U123")
         # Slack never names the model.

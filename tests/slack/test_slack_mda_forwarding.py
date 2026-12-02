@@ -41,6 +41,7 @@ from openswe.slack.dm import CONCIERGE_TS
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
 from openswe.threads.identity import ThreadIdentity
+from openswe.threads.runtimes import MdaRuntime
 from openswe.users import User
 from openswe.webhooks import common as webhook_common
 from tests.mda_helpers import mda_starts, stub_mda_runtime
@@ -731,6 +732,7 @@ _NO_RUN = {
     "interrupts": True,
     "thread_id": None,
     "branches_conversation": False,
+    "slack_thread": None,
     "declined": None,
     "prompt": None,
 }
@@ -1345,6 +1347,8 @@ async def test_a_breakout_opens_its_new_thread_and_runs_its_first_turn_there(
     cast(AsyncMock, slack_service.account_link_needed).assert_awaited_once_with("U1")
     assert prepare.await_args.args[0] is opening
     assert start["thread_id"] == side
+    # Its status, Stop and uploads belong to the new Slack thread, not this one.
+    assert start["slack_thread"] == {"channel_id": "C2", "thread_ts": "200.0"}
 
 
 async def test_a_breakout_that_opens_nothing_starts_nothing(
@@ -1661,12 +1665,14 @@ async def test_an_option_click_is_the_persons_message_and_is_acted_on_once(
         "interrupts": True,
         "thread_id": None,
         "branches_conversation": False,
+        "slack_thread": None,
         "declined": None,
         "acted": False,
         "backend": False,
         "workflow_push": None,
     }
     request = prepare.await_args_list[0].args[0]
+    assert request.option_selection is True
     assert (request.text, request.user_id, request.thread_id, request.event_ts) == (
         "Option B",
         "U1",
@@ -1711,6 +1717,7 @@ async def test_a_retry_runs_as_the_clicker_with_the_original_message(
         "Fix the bug",
         "171.2",
     )
+    assert request.option_selection is False
     assert request.target.user_id == (original_user_id or "U1")
     assert repo.await_args.kwargs["slack_user_id"] == "U1"
 
@@ -1900,6 +1907,7 @@ async def test_a_workflow_push_is_decided_under_the_backends_lock(
     prepare = _prepared(monkeypatch, interrupts=False)
     decide = AsyncMock(return_value=({"status": status}, True))
     monkeypatch.setattr(webhook_common, "decide_workflow_push_approval", decide)
+    monkeypatch.setattr(MdaRuntime, "has_queued_run", AsyncMock(return_value=False))
 
     start = await _post_click(
         app, _plan_click({"kind": "workflow_push", "fingerprint": "f1", "approved": approved})
@@ -1910,6 +1918,31 @@ async def test_a_workflow_push_is_decided_under_the_backends_lock(
     assert (start["run"] is not None) is approved
     if approved:
         assert "Retry the blocked git push" in prepare.await_args.args[0].text
+        # So a later approval finds this run queued and starts none of its own.
+        assert start["run"]["metadata"]["workflow_push_retry"] is True
+
+
+async def test_an_approval_while_an_earlier_approvals_retry_is_queued_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _click_app(monkeypatch)
+    prepare = _prepared(monkeypatch)
+    monkeypatch.setattr(
+        webhook_common,
+        "decide_workflow_push_approval",
+        AsyncMock(return_value=({"status": "approved"}, True)),
+    )
+    queued = AsyncMock(return_value=True)
+    monkeypatch.setattr(MdaRuntime, "has_queued_run", queued)
+
+    start = await _post_click(
+        app, _plan_click({"kind": "workflow_push", "fingerprint": "f2", "approved": True})
+    )
+
+    # The card still says the push was approved; the queued retry pushes it.
+    assert (start["acted"], start["workflow_push"], start["run"]) == (True, "approved", None)
+    queued.assert_awaited_once_with(_MDA_THREAD, marked="workflow_push_retry")
+    prepare.assert_not_awaited()
 
 
 async def test_a_workflow_push_decided_before_starts_nothing_again(

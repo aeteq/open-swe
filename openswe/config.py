@@ -8,7 +8,8 @@ codebase reads ``os.environ`` for configuration.
 """
 
 import os
-from collections.abc import Iterator, Mapping
+import re
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -103,10 +104,13 @@ class Registry:
         secret: bool = False,
         deprecated: str | None = None,
         replaced_by: str | None = None,
+        validate: Callable[[EnvVar], bool] | None = None,
     ) -> EnvVar:
         if name in self._vars:
             raise ValueError(f"{name} declared twice")
         var = EnvVar(name, description, default, aliases, secret, deprecated, replaced_by)
+        if validate is not None and not validate(var):
+            raise ValueError(f"Invalid {name}. {description}")
         self._vars[name] = var
         return var
 
@@ -130,6 +134,19 @@ class Registry:
 
 
 ENV = Registry()
+
+TRACE_TEAM_GROUPS_VAR = ENV.var(
+    "ROBIN_TRACE_TEAM_GROUPS",
+    "Comma-separated name:group-ID pairs. Names may contain up to 49 ASCII letters or underscores.",
+    validate=lambda var: all(
+        re.fullmatch(r"[a-z_]{1,49}\s*:\s*[^:\s]+", pair, re.IGNORECASE | re.ASCII) is not None
+        for pair in var.get_list()
+    ),
+)
+TRACE_TEAM_GROUPS = tuple(
+    (f"owner_ls_group_{name.strip().lower()}", group_id.strip())
+    for name, group_id in (pair.split(":", 1) for pair in TRACE_TEAM_GROUPS_VAR.get_list())
+)
 
 # --- LangSmith and LangGraph -------------------------------------------------------
 ENV.var(
@@ -169,6 +186,11 @@ ENV.var(
     "LANGSMITH_GATEWAY_BASE_URL",
     "LangSmith LLM Gateway host.",
     default="https://gateway.smith.langchain.com",
+)
+ENV.var(
+    "GATEWAY_SPEND_POLICY_ID",
+    "Gateway spend-cap policy on Robin's own gateway key, sampled every few minutes so a "
+    "monitor can warn before it blocks. Unset: nothing is sampled.",
 )
 ENV.var(
     "REVIEWER_OUTCOMES_DATASET",
@@ -231,6 +253,13 @@ ENV.var(
     "Whether a run on MDA may prepare, and make its first model call, while its sandbox is "
     "still being opened, bound to its thread and given its proxy config; its first tool call "
     "waits for those. Defaults to true; false has every run open its sandbox before it prepares.",
+    default="true",
+)
+ENV.var(
+    "TOOL_MODE_EXPERIMENT",
+    "Whether new human-started agent threads split 50/50 between calling tools from code "
+    "(`eval`) and calling them directly, tagged `tool_mode` on their traces. Defaults to true; "
+    "false leaves new threads on the default tool interface. Threads already split keep theirs.",
     default="true",
 )
 ENV.var(
@@ -494,6 +523,18 @@ ENV.var(
     "LangSmith Managed Tools profile whose credentials LMT_BOT_KIT_ID runs with, called with "
     "LANGSMITH_API_KEY (needs workspaces:credentials:use). Unset leaves managed tools out of "
     "runs outside private threads.",
+)
+ENV.var(
+    "LMT_BOT_ALERT_ONLY_TOOLS",
+    "Comma-separated prefixes of LMT_BOT_KIT_ID tool names, server name first "
+    "(homebase_bot_data_planes_), whose tools load only in a run LMT_BOT_ALERT_TRIGGERS names. "
+    "They act as Robin, so anyone who can mention Robin could otherwise use them.",
+    default="homebase_bot_data_planes_",
+)
+ENV.var(
+    "LMT_BOT_ALERT_TRIGGERS",
+    "Comma-separated <channel_id>:<bot_id> pairs: an allowed Slack bot's own thread in that "
+    "channel, with no person in the run, may use LMT_BOT_ALERT_ONLY_TOOLS. Unset, no run may.",
 )
 ENV.var(
     "LMT_TENANT_ID",

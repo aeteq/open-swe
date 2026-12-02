@@ -1,39 +1,21 @@
 """Machine principals on the one command endpoint the dashboard also uses."""
 
-from collections.abc import Awaitable, Callable
-from contextlib import aclosing
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID, uuid7
+from uuid import uuid7
 
 import pytest
 from fastapi import HTTPException
 
 from openswe.dashboard.langsmith_api_keys import LangSmithApiKey
+from openswe.dispatch import TURN_ATTRIBUTION_FIELDS
 from openswe.tasks import activity
 from openswe.tasks.routes import api_thread_workers
 from openswe.threads import index, runs
 from openswe.threads.principals import STARTED_BY_ID, Principal
-from openswe.transcript.attachments import PendingAttachment
-from openswe.transcript.cursor import TurnPageCursor, encode_turn_cursor
-from openswe.transcript.engine import Command, append
-from openswe.transcript.events import (
-    MessageAttachment,
-    MessageSender,
-    ThreadCreated,
-    ToolCompleted,
-    ToolStarted,
-    TurnRequested,
-)
-from openswe.transcript.routes import (
-    _stream,
-    api_get_thread_attachment,
-    api_get_thread_tool_output,
-    api_get_thread_transcript,
-    api_get_thread_transcript_turns,
-    api_stream_thread_transcript,
-)
+from openswe.threads.runtimes import ChannelWrite, MdaRuntime
+from openswe.threads.start_request import StartRequest
+from tests.support.models import TestModels
 
 
 class _FakeThreads:
@@ -95,11 +77,46 @@ def _bot_caller(workspace_id: str = "ws") -> Principal:
 
 async def test_the_bot_starts_a_system_thread_with_no_person_on_it(machine: _FakeClient) -> None:
     principal = _bot_caller()
+    tags = {"eval_job": "job-1", "eval_trial": "trial-1", "eval_task": "task-1"}
+    reserved = dict.fromkeys(
+        TURN_ATTRIBUTION_FIELDS
+        | {
+            "queued_by",
+            "agent_model_id",
+            "prepare_run_id",
+            "visibility",
+            "owner_type",
+            "owner_login",
+            "owner_user_id",
+            "system_authorization",
+            "automation_creator_user_id",
+            "automation_system",
+            "automation_scope",
+            "schedule_id",
+            "thread_category",
+            "source",
+            "created_by",
+            "admin_thread",
+            "workspace",
+            "environment",
+        },
+        "spoofed",
+    )
+    command = _command("Upgrade the linter", thread_type="system", repo="acme/api")
+    command["params"]["metadata"] = {
+        **tags,
+        **reserved,
+        "origin": "spoofed",
+        "invocation_id": "spoofed",
+        "invocation_started_at": "2099-01-01T00:00:00Z",
+    }
+    request = StartRequest.of_command(command["params"])
+    started = datetime.now(UTC)
 
     enriched = await runs._enrich_system_run_start_command(
         "thread-1",
         principal,
-        _command("Upgrade the linter", thread_type="system", repo="acme/api"),
+        command,
         metadata={},
         creating=True,
     )
@@ -119,7 +136,20 @@ async def test_the_bot_starts_a_system_thread_with_no_person_on_it(machine: _Fak
     assert configurable["repo"] == {"owner": "acme", "name": "api"}
     assert configurable["invocation_id"]
     assert configurable["origin"] == "api"
-    assert enriched["params"]["metadata"]["origin"] == "api"
+    built = request.built_from(enriched)
+    run_metadata = built.metadata
+    assert run_metadata["invocation_started_at"] == configurable["invocation_started_at"]
+    assert (
+        started
+        <= datetime.fromisoformat(configurable["invocation_started_at"])
+        <= datetime.now(UTC)
+    )
+    assert MdaRuntime.run_body("thread-1", built, write=ChannelWrite())["metadata"] == run_metadata
+    assert run_metadata.items() >= tags.items()
+    assert not reserved.keys() & run_metadata.keys()
+    assert run_metadata["origin"] == "api"
+    assert run_metadata["invocation_id"] == configurable["invocation_id"]
+    assert run_metadata["invocation_id"] != "spoofed"
     assert "github_login" not in configurable
     assert "user_email" not in configurable
     assert "admin_thread" not in configurable
@@ -133,7 +163,7 @@ async def test_a_machine_run_uses_the_model_its_client_names(machine: _FakeClien
         _command(
             "Upgrade the linter",
             thread_type="system",
-            agent_model_id="anthropic:claude-opus-5-5",
+            agent_model_id=TestModels.PERFORMANCE,
             agent_effort="medium",
         ),
         metadata={},
@@ -141,7 +171,7 @@ async def test_a_machine_run_uses_the_model_its_client_names(machine: _FakeClien
     )
 
     configurable = enriched["params"]["config"]["configurable"]
-    assert configurable["agent_model_id"] == "anthropic:claude-opus-5-5"
+    assert configurable["agent_model_id"] == TestModels.PERFORMANCE
     assert configurable["agent_effort"] == "medium"
     assert configurable["model_selection"] == "explicit"
 
@@ -149,8 +179,8 @@ async def test_a_machine_run_uses_the_model_its_client_names(machine: _FakeClien
 @pytest.mark.parametrize(
     "choice",
     [
-        {"agent_model_id": "anthropic:claude-opus-5-5"},
-        {"agent_model_id": "anthropic:claude-opus-5-5", "agent_effort": "turbo"},
+        {"agent_model_id": TestModels.PERFORMANCE},
+        {"agent_model_id": TestModels.PERFORMANCE, "agent_effort": "turbo"},
         {"agent_model_id": "acme:unknown-model", "agent_effort": "medium"},
         {"agent_effort": "medium"},
     ],
@@ -276,113 +306,6 @@ async def test_a_machine_reads_back_only_what_it_started(machine: _FakeClient) -
     assert refused.value.status_code == 404
 
 
-@dataclass(frozen=True)
-class _Transcript:
-    thread_id: str
-    turn_cursor: str
-    tool_call_id: str
-    attachment_id: UUID
-
-
-async def _transcript_started_by(principal: Principal) -> _Transcript:
-    thread_id, turn_id, attachment_id = str(uuid7()), uuid7(), uuid7()
-    metadata = {
-        "source": "api",
-        "owner_type": "system",
-        "visibility": "public",
-        STARTED_BY_ID: principal.started_by_id,
-    }
-    await append(
-        thread_id,
-        [
-            Command(
-                command_id=f"thread:{thread_id}:created",
-                event=ThreadCreated(
-                    title="A thread", source="api", owner_login="", metadata=metadata
-                ),
-                actor_kind="agent",
-            ),
-            Command(
-                command_id=f"turn:{turn_id}:requested",
-                event=TurnRequested(
-                    turn_id=turn_id,
-                    message_id="human-1",
-                    text="Upgrade the linter",
-                    sender=MessageSender(login="system", kind="system"),
-                    attachments=[
-                        MessageAttachment(mime_type="text/plain", attachment_id=attachment_id)
-                    ],
-                ),
-                actor_kind="agent",
-                turn_id=turn_id,
-                attachments=(
-                    PendingAttachment(
-                        attachment_id=attachment_id,
-                        message_id="human-1",
-                        position=0,
-                        mime_type="text/plain",
-                        file_name="log.txt",
-                        data=b"log",
-                    ),
-                ),
-            ),
-            Command(
-                command_id=f"tool:{thread_id}:started",
-                event=ToolStarted(turn_id=turn_id, tool_call_id="call-1", name="shell", input={}),
-                actor_kind="agent",
-                turn_id=turn_id,
-            ),
-            Command(
-                command_id=f"tool:{thread_id}:completed",
-                event=ToolCompleted(
-                    turn_id=turn_id,
-                    tool_call_id="call-1",
-                    status="completed",
-                    output_preview="ok",
-                    has_output=True,
-                ),
-                tool_output="ok",
-                actor_kind="agent",
-                turn_id=turn_id,
-            ),
-        ],
-    )
-    cursor = TurnPageCursor(
-        thread_id=thread_id, before_requested_at=datetime.now(UTC), before_turn_id=uuid7()
-    )
-    return _Transcript(thread_id, encode_turn_cursor(cursor), "call-1", attachment_id)
-
-
-type _TranscriptRead = Callable[[_Transcript, Principal], Awaitable[object]]
-
-
-_TRANSCRIPT_READS: dict[str, _TranscriptRead] = {
-    "snapshot": lambda t, p: api_get_thread_transcript(t.thread_id, principal=p),
-    "turns": lambda t, p: api_get_thread_transcript_turns(
-        t.thread_id, before=t.turn_cursor, principal=p
-    ),
-    "events": lambda t, p: api_stream_thread_transcript(t.thread_id, principal=p),
-    "tool output": lambda t, p: api_get_thread_tool_output(
-        t.thread_id, t.tool_call_id, principal=p
-    ),
-    "attachment": lambda t, p: api_get_thread_attachment(t.thread_id, t.attachment_id, principal=p),
-}
-
-
-@pytest.mark.parametrize("read", _TRANSCRIPT_READS.values(), ids=_TRANSCRIPT_READS.keys())
-async def test_a_machine_reads_the_transcript_of_only_the_thread_it_started(
-    machine: _FakeClient, read: _TranscriptRead
-) -> None:
-    mine = _bot_caller()
-    theirs = _bot_caller("other-ws")
-    transcript = await _transcript_started_by(mine)
-
-    await read(transcript, mine)
-    with pytest.raises(HTTPException) as refused:
-        await read(transcript, theirs)
-    assert refused.value.status_code == 404
-
-
 async def test_a_machine_reads_the_workers_of_only_the_thread_it_started(
     machine: _FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -404,17 +327,6 @@ async def test_a_machine_reads_the_workers_of_only_the_thread_it_started(
     assert not (await api_thread_workers(thread_id, mine)).settled
     await index.update(thread_id, {"running_background_tasks": []})
     assert (await api_thread_workers(thread_id, mine)).settled
-
-
-async def test_a_machine_stream_ends_on_a_thread_another_machine_started(
-    machine: _FakeClient,
-) -> None:
-    mine = _bot_caller()
-    theirs = _bot_caller("other-ws")
-    transcript = await _transcript_started_by(mine)
-
-    async with aclosing(_stream(transcript.thread_id, 0, theirs)) as stream:
-        assert await anext(stream) == "event: revoked\ndata: {}\n\n"
 
 
 async def test_external_sandbox_requires_bot_and_enforces_unique_binding(

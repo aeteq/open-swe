@@ -1,10 +1,13 @@
 import { resolveDashboardApiBase } from "@/lib/api-base"
 import {
-  STREAM_PREFERENCE_DEFAULT,
-  STREAM_PREFERENCE_STORAGE_KEY,
-} from "@/lib/streamPreference"
+  THREAD_SOURCE_DEFAULT,
+  THREAD_SOURCE_STORAGE_KEY,
+  resolveThreadSourcePreference,
+  type ThreadSourceKind,
+} from "@/lib/threadSourcePreference"
 import { parsePullRequestSelection } from "@/features/reviews/search"
 import { agentsLangGraphApiUrl } from "./api"
+import { DEFAULT_SIDEBAR_FILTERS } from "./sidebarFilter"
 import { SIDEBAR_PREFS_STORAGE_KEY } from "./sidebarPrefs"
 import { SIDEBAR_PAGE_SIZE } from "./queries"
 
@@ -27,8 +30,10 @@ interface WarmupConfig {
   /** The session read, or empty where the page already holds the session. */
   session: string
   prefsKey: string
-  streamPreferenceKey: string
-  streamPreferenceDefault: boolean
+  includeSlackDefault: boolean
+  /** The thread-source setting's raw key: the script runs before the bundle can read it. */
+  threadSourceKey: string
+  threadSourceDefault: ThreadSourceKind
   pageSize: number
 }
 
@@ -48,7 +53,8 @@ function warmApiRequests(
   threadRoute: RegExp,
   homeRoute: RegExp,
   reviewsRoute: RegExp,
-  resolveApiBase: typeof resolveDashboardApiBase
+  resolveApiBase: typeof resolveDashboardApiBase,
+  resolveThreadSource: typeof resolveThreadSourcePreference
 ) {
   if (document.readyState !== "loading") return
 
@@ -70,24 +76,20 @@ function warmApiRequests(
   for (const path of review) targets.push({ url: api + path, dashboard: true })
   if (threadId) {
     const read = (path: string) => api + path.replace(config.threadId, threadId)
-    let prefersStream = config.streamPreferenceDefault
+    let source = config.threadSourceDefault
     try {
-      const stored = localStorage.getItem(config.streamPreferenceKey)
-      if (stored !== null) prefersStream = stored === "true"
+      source = resolveThreadSource(localStorage.getItem(config.threadSourceKey))
     } catch {
       // An unreadable preference just means the default.
     }
-    // For a thread the transcript log records, the setting picks the view, and
-    // each view reads only its own source. A thread the log doesn't record opens
-    // in the stream view either way, and its state read waits for the summary.
-    // That is on purpose: warming the state too would waste it on every other thread.
-    if (prefersStream) {
+    // Each source reads only its own data.
+    if (source === "use_transcript") {
+      targets.push({ url: read(config.thread.useTranscript), dashboard: false })
+    } else {
       targets.push(
         { url: read(config.thread.state), dashboard: false },
         { url: read(config.thread.runningRun), dashboard: false }
       )
-    } else {
-      targets.push({ url: read(config.thread.transcript), dashboard: true })
     }
     targets.push({ url: read(config.thread.summary), dashboard: true })
   }
@@ -95,7 +97,7 @@ function warmApiRequests(
     let includeAutomations = false
     let includeResolved = false
     let owned = true
-    let includeSlack = true
+    let includeSlack = config.includeSlackDefault
     let repoMode = false
     let sortByActivity = true
     try {
@@ -111,7 +113,8 @@ function warmApiRequests(
             filters.sources.indexOf("schedule") !== -1)
         includeResolved = filters.includeResolved === true
         owned = filters.ownedOnly !== false
-        includeSlack = filters.includeSlack !== false
+        if (typeof filters.includeSlack === "boolean")
+          includeSlack = filters.includeSlack
       }
     } catch {
       // An unreadable preference just means the defaults.
@@ -170,8 +173,8 @@ function warmApiRequests(
     const request = fetch(href, init)
     const key = requestKey(href)
     const warmed = { request, timing }
-    // A failure that settles before the app asks may be stale by then, such as
-    // a new thread's transcript before its first run records it, so the app asks again.
+    // A failure that settles before the app asks may be stale by then, so the
+    // app asks again.
     const settle = (ok: boolean) => {
       try {
         timing.endedAt = performance.now()
@@ -274,8 +277,17 @@ const THREAD_READS = {
     ["status", "running"],
     ...RUNNING_RUN_SELECT.map((field) => ["select", field]),
   ])}`,
-  /** What `fetchTranscript` requests: the transcript view's whole thread. */
-  transcript: `/threads/${THREAD_ID}/transcript`,
+  /**
+   * `useTranscript`'s first page, as `useRuntimeTranscriptSource` rewrites it.
+   * Keep in sync with the hook's first request (`readPage`, default `pageSize`):
+   * a warmed read is handed over only when its URL equals the hook's.
+   */
+  useTranscript: `/threads/${THREAD_ID}/runtime/transcript?${new URLSearchParams(
+    [
+      ["limit", "20"],
+      ["format", "items"],
+    ]
+  )}`,
   /** What `agentsApi.getThread` requests. The thread page waits on it to show the thread. */
   summary: `/threads/${THREAD_ID}`,
 }
@@ -326,9 +338,10 @@ export function apiWarmupScript(
     sidebar: "/threads/page",
     session: readsSession ? "/me" : "",
     prefsKey: SIDEBAR_PREFS_STORAGE_KEY,
-    streamPreferenceKey: STREAM_PREFERENCE_STORAGE_KEY,
-    streamPreferenceDefault: STREAM_PREFERENCE_DEFAULT,
+    includeSlackDefault: DEFAULT_SIDEBAR_FILTERS.includeSlack,
+    threadSourceKey: THREAD_SOURCE_STORAGE_KEY,
+    threadSourceDefault: THREAD_SOURCE_DEFAULT,
     pageSize: SIDEBAR_PAGE_SIZE,
   }
-  return `(${warmApiRequests.toString()})(${JSON.stringify(config)},${THREAD_PATH_RE},${AGENTS_HOME_RE},${REVIEWS_PATH_RE},${resolveDashboardApiBase.toString()});`
+  return `(${warmApiRequests.toString()})(${JSON.stringify(config)},${THREAD_PATH_RE},${AGENTS_HOME_RE},${REVIEWS_PATH_RE},${resolveDashboardApiBase.toString()},${resolveThreadSourcePreference.toString()});`
 }

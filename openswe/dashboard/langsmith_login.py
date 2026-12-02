@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openswe.config import ENV
 from openswe.dashboard.langsmith_oauth import langsmith_issuer, langsmith_oauth_configured
+from openswe.dashboard.login_lost import login_dropped
 from openswe.dashboard.oauth import hash_state_nonce, issue_state, pkce_s256_challenge
 from openswe.dashboard.oauth_credentials import (
     OAuthCredential,
@@ -384,6 +385,34 @@ class LangSmithLogin:
         )
         return await self.authorize_session(principal, user=user)
 
+    async def user_group_ids(self, user: User, ls_user_id: str) -> set[str]:
+        """Resolve the linked user's current workspace and organization group IDs."""
+        organization_id, workspace_id = await LANGSMITH_ORG_DISCOVERY.resolve()
+        token = await self.authorize_user(user)
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(5.0, connect=2.0), transport=pooled_transport()
+        ) as client:
+            response = await client.get(
+                ENV.LANGSMITH_ENDPOINT.get().rstrip("/") + "/auth",
+                headers={"Authorization": f"Bearer {token}", "X-Tenant-Id": workspace_id},
+                follow_redirects=False,
+            )
+            response.raise_for_status()
+            data = response.json()
+        if (
+            not isinstance(data, dict)
+            or data.get("organization_id") != organization_id
+            or data.get("tenant_id") != workspace_id
+            or data.get("ls_user_id") != ls_user_id
+        ):
+            return set()
+        group_ids: set[str] = set()
+        for field in ("user_group_ids", "org_user_group_ids"):
+            groups = data.get(field)
+            if isinstance(groups, list):
+                group_ids.update(group for group in groups if isinstance(group, str))
+        return group_ids
+
     async def credential(self, key: str, *, session: AsyncSession | None = None) -> OAuthCredential:
         async with postgres.session(session) as session:
             credential = await load_credential("langsmith_login", key, session=session)
@@ -448,11 +477,12 @@ class LangSmithLogin:
                 return await self.authorize_credential(rotated, principal)
             except HTTPException as exc:
                 if exc.status_code in {401, 403}:
-                    await delete_credential(
+                    if await delete_credential(
                         "langsmith_login",
                         principal.subject,
                         encrypted_access_token=rotated.encrypted_access_token,
-                    )
+                    ):
+                        await login_dropped(principal.subject, reason=str(exc.detail))
                 raise
 
     def cached_token(self, credential: OAuthCredential) -> str | None:
@@ -551,11 +581,12 @@ class LangSmithLogin:
             return await self.authorize_credential(credential, principal)
         except HTTPException as exc:
             if exc.status_code in {401, 403}:
-                await delete_credential(
+                if await delete_credential(
                     "langsmith_login",
                     key,
                     encrypted_access_token=credential.encrypted_access_token,
-                )
+                ):
+                    await login_dropped(key, reason=str(exc.detail))
             raise
 
     async def logout(self, key: str) -> None:

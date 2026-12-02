@@ -31,6 +31,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import anthropic
 import httpx2
@@ -48,6 +49,7 @@ from langchain_core.exceptions import ModelError, ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_fireworks import ChatFireworks
+from langchain_openai import ChatOpenAI
 from langgraph.runtime import Runtime
 from pydantic import BaseModel, ValidationError
 from runtime_api.gateway_auth import GatewayFailure
@@ -58,6 +60,7 @@ from runtime_api.provenance import Provenance
 from rt.backend import harness_message
 from rt.gateway import RUN_GATEWAY
 from rt.input_messages import Fields
+from rt.message_times import MessageTimesMiddleware
 from rt.model_retries import ModelOutput, ModelRetriesMiddleware
 from rt.prompts import prompt
 from rt.tracing import MIDDLEWARE_TRACE_POLICY, TurnTrace
@@ -203,9 +206,11 @@ def _chat_model(model: object) -> object:
     return model
 
 
-def _replayable(block: object, model: object) -> bool:
+def _replayable(block: object, model: object, *, drop_reasoning: bool = False) -> bool:
     if not isinstance(block, dict):
         return True
+    if drop_reasoning and block.get("type") == "reasoning":
+        return False
     if isinstance(model, ChatAnthropic):
         # Anthropic rejects an empty thinking block.
         return not (block.get("type") == "thinking" and not block.get("thinking"))
@@ -217,7 +222,22 @@ def _for_provider(message: AnyMessage, model: object) -> AnyMessage:
         return message
     update: dict[str, object] = {}
     if isinstance(message.content, list):
-        content = [block for block in message.content if _replayable(block, model)]
+        drop_reasoning = False
+        if isinstance(model, ChatOpenAI):
+            source_model = message.response_metadata.get(
+                "model_name"
+            ) or message.response_metadata.get("model")
+            if isinstance(source_model, str):
+                target_is_xai = model.model_name.startswith("grok-") or (
+                    model.openai_api_base or ""
+                ).rstrip("/").endswith("/xai/v1")
+                # OpenAI and xAI both use ChatOpenAI Responses API, but each rejects the other's encrypted reasoning.
+                drop_reasoning = source_model.startswith("grok-") != target_is_xai
+        content = [
+            block
+            for block in message.content
+            if _replayable(block, model, drop_reasoning=drop_reasoning)
+        ]
         if len(content) != len(message.content):
             update["content"] = content
     if isinstance(model, ChatFireworks) and "function_call" in message.additional_kwargs:
@@ -449,11 +469,13 @@ async def call_with_fallback(
 def _failure_reply(text: str, kind: str) -> ModelResponse:
     """The answer for a call that could not be made, marked so the loop posts it as it is.
 
-    It has its id before it reaches state, as a model's own reply does, for the transcript.
+    It has its id before it reaches state, as a model's own reply does, and its send time,
+    since no model call it answers for passes the call that times a reply.
     """
     reply = AIMessage(
         content=text, id=str(uuid.uuid4()), response_metadata={MODEL_FAILURE_REPLY_KEY: kind}
     )
+    MessageTimesMiddleware.stamp([reply])
     return ModelResponse(result=[reply])
 
 
@@ -755,6 +777,38 @@ class OutputLimitContinuationMiddleware(_ModelCallGuard):
         return count
 
 
+class LooseOpenAIToolsMiddleware(_ModelCallGuard):
+    """Send OpenAI the run's tools with ``strict`` off.
+
+    A tool sent to the Responses API without ``strict`` is converted to strict mode,
+    which makes every one of its parameters required. The model then fills in optional
+    parameters the call does not need, inventing a value (often ``""``) for one with no
+    default, such as an MCP tool's optional filter. Off, it leaves them out. Only calls
+    that go to OpenAI itself: xAI and Baseten share ``ChatOpenAI`` but not this behavior.
+
+    Remove this once ``langchain-openai`` sends ``strict: false`` by default when
+    ``strict`` is unset.
+    """
+
+    @staticmethod
+    def _to_openai(model: object) -> bool:
+        if not isinstance(model, ChatOpenAI):
+            return False
+        base = urlsplit(model.openai_api_base or "https://api.openai.com/v1")
+        return base.hostname == "api.openai.com" or base.path.rstrip("/").endswith("/openai/v1")
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        if not request.tools or not self._to_openai(_chat_model(request.model)):
+            return await handler(request)
+        return await handler(
+            request.override(model_settings={**request.model_settings, "strict": False})
+        )
+
+
 class _RunPromptCaching(AnthropicPromptCachingMiddleware):
     """Anthropic's prompt cache, less its breakpoint on the last tool.
 
@@ -807,6 +861,7 @@ def model_call_guards(
         *([SubagentTimeoutReplyMiddleware()] if subagent else []),
         OutputLimitMiddleware(subagent=subagent),
         ReplayableHistoryMiddleware(),
+        LooseOpenAIToolsMiddleware(),
         ModelCallTimeoutMiddleware(timeout_seconds),
         ModelRetriesMiddleware(),
         (AnthropicPromptCachingMiddleware if subagent else _RunPromptCaching)(

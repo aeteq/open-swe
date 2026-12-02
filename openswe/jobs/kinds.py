@@ -21,6 +21,9 @@ from openswe.agent_api.tool_sets import PURGE_SCHEDULE as TOOL_SETS_SCHEDULE
 from openswe.agent_api.tool_sets import purge_tool_sets
 from openswe.agent_cost import run_agent_cost_refresh
 from openswe.analytics.segment import SEGMENT_JOB, SegmentDelivery
+from openswe.analytics.shared_spend import SAMPLE_JOB as GATEWAY_SPEND_SAMPLE
+from openswe.analytics.shared_spend import SAMPLE_SCHEDULE as GATEWAY_SPEND_SCHEDULE
+from openswe.analytics.shared_spend import SharedKeySpend
 from openswe.announcements.delivery import ANNOUNCEMENT_TASK, deliver_announcement
 from openswe.baby_sit import WATCH_JOB_KIND, evaluate_watch
 from openswe.background_tasks import CRON_KIND as BACKGROUND_TASKS
@@ -67,14 +70,17 @@ from openswe.plugins.records import (
 )
 from openswe.proactivity.heartbeat import ProactiveHeartbeat
 from openswe.review.approval_withdrawal import ApprovalWithdrawal
+from openswe.review.sandboxes import ReviewSandboxes
 from openswe.routing.channel_rules import JOIN_JOB as CHANNEL_RULE_JOIN
 from openswe.routing.channel_rules import KICKOFF_JOB as CHANNEL_RULE_KICKOFF
 from openswe.routing.channel_rules import RuleChannel
+from openswe.sandboxes.thread_sandbox import ThreadSandbox
 
 __all__ = ["WORKER"]
 from openswe.execution_images import EXECUTION_IMAGES
 from openswe.reconcile import reconcile_stale_runs
 from openswe.review.findings import get_thread_metadata
+from openswe.review.model_access import BlockedReview
 from openswe.review.publish import (
     ReviewCheckResult,
     TrackedReviewCheck,
@@ -115,12 +121,17 @@ WORKER.register(MERGE_QUEUE_RECONCILE)(reconcile_queue)
 WORKER.register(MERGE_QUEUE_RECOVERY)(QueueRecovery.run)
 WORKER.register(REQUIRED_CHECK_REFRESH)(refresh_required_checks)
 WORKER.register(GITHUB_QUOTA_SAMPLE)(InstallationQuota.sample)
+WORKER.register(GATEWAY_SPEND_SAMPLE)(SharedKeySpend.sample)
 WORKER.register(SANDBOX_GITHUB_CALL_PURGE)(SandboxGitHubCalls.purge)
 WORKER.register("event_subscription_timeout")(EventSubscription.wake_on_timeout)
 WORKER.register(ApprovalWithdrawal.JOB)(ApprovalWithdrawal.retry)
+WORKER.register(ThreadSandbox.DELETE_JOB)(ThreadSandbox.delete_job)
+WORKER.register(ReviewSandboxes.JOB)(ReviewSandboxes.run)
 WORKER.register(ReviewScoutTarget.RETRY_JOB)(ReviewScoutTarget.retry)
+WORKER.register(BlockedReview.JOB)(BlockedReview.retry)
 WORKER.register(TASK_MESSAGE_DELIVERY)(TaskMessage.retry)
 WORKER.register(ProactiveHeartbeat.JOB)(ProactiveHeartbeat.run)
+WORKER.register(ProactiveHeartbeat.MANUAL_JOB)(ProactiveHeartbeat.run_for)
 WORKER.register(CHANNEL_RULE_JOIN)(RuleChannel.join)
 WORKER.register(CHANNEL_RULE_KICKOFF)(RuleChannel.kickoff)
 WORKER.register(MANAGED_TOOLS_CONSENT)(ConsentWait.run)
@@ -382,6 +393,9 @@ async def start_jobs() -> None:
         ),
         lambda: queue.schedule(
             GITHUB_QUOTA_SAMPLE, cron=GITHUB_QUOTA_SCHEDULE, key=GITHUB_QUOTA_SAMPLE
+        ),
+        lambda: queue.schedule(
+            GATEWAY_SPEND_SAMPLE, cron=GATEWAY_SPEND_SCHEDULE, key=GATEWAY_SPEND_SAMPLE
         ),
         lambda: queue.schedule(
             SANDBOX_GITHUB_CALL_PURGE,

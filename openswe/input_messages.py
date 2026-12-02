@@ -400,11 +400,9 @@ def _structured_content(
             blocks.append({**block, "text": _serialize_message(block["text"], context)})
         else:
             blocks.append(block)
-    # Data elements live in the envelope, so a message without text still needs one.
-    carries_elements = any(
-        isinstance(value, Mapping | list) for value in context.get("data", {}).values()
-    )
-    if carries_elements and not any(block.get("type") == "text" for block in content):
+    # The envelope names the sender and holds data elements, so a message without
+    # text still needs one.
+    if not any(block.get("type") == "text" for block in content):
         blocks.append({"type": "text", "text": _serialize_message("", context)})
     return blocks
 
@@ -415,11 +413,12 @@ def human_input(content: str | list[dict[str, Any]], context: InputMessageContex
     return {
         "role": "user",
         "content": _structured_content(content, context),
-        "additional_kwargs": Provenance(
-            kind=context["kind"],
-            sender=context["sender_id"],
-            surface=context["surface"],
+        "additional_kwargs": Provenance.received(
+            context["kind"],
+            context["sender_id"],
+            context["surface"],
             channel=context.get("channel_id"),
+            data=context.get("data"),
         ).stamp(),
     }
 
@@ -435,11 +434,12 @@ def system_input(content: str | list[dict[str, Any]], context: InputMessageConte
     return {
         "role": "user",
         "content": structured,
-        "additional_kwargs": Provenance(
-            kind=context["kind"],
-            sender=context["sender_id"],
-            surface=context["surface"],
+        "additional_kwargs": Provenance.received(
+            context["kind"],
+            context["sender_id"],
+            context["surface"],
             channel=context.get("channel_id"),
+            data=context.get("data"),
         ).stamp(message.additional_kwargs),
     }
 

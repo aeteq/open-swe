@@ -12,10 +12,12 @@ import httpx2
 from fastapi import HTTPException
 from pydantic import JsonValue
 
+from openswe.agent_api.connections import acting_user
 from openswe.config import ENV
 from openswe.dashboard.ttft import DashboardClient, DashboardRunTimeline, DashboardSendTrace
 from openswe.dispatch import channel_of, prepare_durable_run
 from openswe.plugins.records import PluginChat
+from openswe.sandboxes.errors import SandboxDeletedError
 from openswe.threads.access import (
     _authorized_thread_metadata,
     _ensure_dashboard_github_token,
@@ -39,21 +41,17 @@ from openswe.threads.runs import (
     _enrich_system_run_start_command,
     _SlackWebHandoff,
     offload_requested,
-    queue_follow_up_run,
-    steer_running_thread,
 )
 from openswe.threads.runtimes import RUNTIMES
 from openswe.threads.start_request import RunRefused, SentRun, StartRequest
-from openswe.threads.store import POSTING_COMMANDS, THREADS, CommandReply
+from openswe.threads.store import POSTING_COMMANDS, SANDBOX_DELETED, THREADS, CommandReply
 from openswe.threads.summary import (
     DASHBOARD_SOURCE,
-    TRANSCRIPT_VERSION,
     _assert_thread_postable,
     _now_ms,
     chats_beside_plugin,
 )
 from openswe.trace_metadata import RunOrigin
-from openswe.transcript.turns import fail_unstarted_turn, steer_target
 from openswe.users import User
 from openswe.utils.dashboard_handoff import RELAYED_FROM_KEY
 from openswe.utils.http_pool import pooled_transport
@@ -257,12 +255,13 @@ async def with_current_run(thread: IndexedThread) -> IndexedThread:
 
 
 class ThreadSend:
-    """One send to a thread: a message that starts a run, steers into the live one or
-    waits behind it as a queued run, or an answer to the thread's interrupt.
+    """One send to a thread: a message that starts a run or waits behind the live one as
+    a queued run, which the live run may take into its conversation, or an answer to the
+    thread's interrupt.
 
     ``/commands``, the runs routes and the backend's own senders start every run here, so
-    who may post, enrichment and attribution, steering and queueing, the transcript turn
-    and the run's bookkeeping can't drift apart between them. Each run is old-format, in
+    who may post, enrichment and attribution, steering and queueing and the run's
+    bookkeeping can't drift apart between them. Each run is old-format, in
     the stream ``request`` asks for (:class:`StartRequest`). A thread the client minted the id
     of is created by its first message, unless ``creates`` is off, which leaves a missing
     thread a 404.
@@ -351,6 +350,7 @@ class ThreadSend:
         # A start that loses the thread to another run is queued as it was sent.
         requeueable = not creating and not self.principal.machine and not offloading
 
+        DashboardRunTimeline.count_send(self.client)
         run_input = params.get("input")
         send_trace = await DashboardSendTrace.open(
             thread_id=self.thread_id,
@@ -381,7 +381,10 @@ class ThreadSend:
                     )
                     mentions.dispatch()
                     return requeued
-            await self._fail_requested_turn(built, refused.status_code)
+            logger.warning(
+                "Dashboard run start failed",
+                extra={"thread_id": self.thread_id, "status_code": refused.status_code},
+            )
             raise
         if send_trace is not None:
             send_trace.end_commands()
@@ -417,8 +420,7 @@ class ThreadSend:
     async def _answer(self, command: dict[str, JsonValue]) -> SentRun:
         """Answer the thread's interrupt with a run's ``command``.
 
-        The same people may answer as may post, and no message joins the transcript. The
-        run that resumes the thread is its sender's, made for them as a message's would be.
+        The same people may answer as may post. The run that resumes the thread is its sender's, made for them as a message's would be.
         """
         thread = await THREADS.get(self.thread_id)
         if thread is None:
@@ -450,6 +452,18 @@ class ThreadSend:
         )
         return SentRun(run_id=run_id)
 
+    async def _live_run_takes(self, metadata: Mapping[str, object]) -> bool:
+        """Whether MDA's steering may take this send's follow-up into the live run: it takes
+        only a run started as the same principal. Every run the backend starts on its own
+        thread is the backend's; on a channel's thread a run is its person's, or for no
+        person (a relay, the channel's own run)."""
+        if channel_of(metadata) is None:
+            return True
+        live = await RUNTIMES.mda.latest_run(self.thread_id)
+        if live is None or not live.active:
+            return False
+        return acting_user(live.metadata) == await self._sender(metadata)
+
     async def _sender(self, metadata: Mapping[str, object]) -> str | None:
         """The Open SWE user the send acts as on a channel's thread: none when relayed."""
         if self.relayed_from:
@@ -464,39 +478,38 @@ class ThreadSend:
         enqueue: bool,
         offloading: bool,
     ) -> SentRun:
-        """Steer a message sent while a run is live into it, or queue it behind it."""
+        """Queue a message sent while a run is live as a run of its own behind it.
+
+        Unless its sender asked it to wait for the live run to end (``enqueue``), the
+        live run takes it into its next model call, or once it has answered: MDA's
+        steering takes a queued run the same principal started. One it doesn't take,
+        such as a teammate's on a channel's thread, runs next on its own.
+        """
         if offloading:
             raise HTTPException(409, "offloading requires an idle conversation")
-        # Queueing and steering both attribute the message to a person, which a
-        # machine has none of; it retries instead.
+        # A follow-up is attributed to a person, which a machine has none of; it retries
+        # instead.
         if self.principal.machine:
             raise HTTPException(409, "thread is already running")
-        # A follow-up while a run is live either waits for that run as a queued
-        # run of its own, or joins the open turn. With no open turn the run has
-        # closed it and is about to end, so the follow-up waits for it. Either
-        # reply keeps the protocol's shape so the client cannot tell them from a
-        # plain start. See docs/tla/SteerRace.tla.
-        transcribed = metadata.get("transcript") == TRANSCRIPT_VERSION
-        turn = await steer_target(self.thread_id) if transcribed and not enqueue else None
-        if not enqueue and (turn is not None or not transcribed):
-            return await steer_running_thread(
-                self.thread_id,
-                self.login,
-                message,
-                metadata=metadata,
-                turn=turn,
-                email=self.email,
-                relayed_origin=self.relayed_origin,
-                run_format=self.request.run_format,
-            )
-        return await queue_follow_up_run(
-            self.thread_id,
-            self.login,
-            message,
-            metadata=metadata,
-            email=self.email,
-            relayed_origin=self.relayed_origin,
-            run_format=self.request.run_format,
+        # One the live run could never take waits for a run of its own.
+        takes = not enqueue and await self._live_run_takes(metadata)
+        built = await self._build(message, None, metadata, creating=False)
+        built.follow_up = "steer" if takes else "wait"
+        # Only its sender may withdraw it (``proxy_dashboard_thread_run_cancel``).
+        built.metadata[QUEUED_BY_KEY] = self.login
+        run_id = await self._deliver(built, None, sender=await self._sender(metadata))
+        if chats_beside_plugin(metadata):
+            user = await User.for_person(ThreadIdentity(self.login).person)
+            if user:
+                await PluginChat.deliver_input(self.thread_id, user.id, built.input)
+        if not self.relayed_from:
+            await _SlackWebHandoff(self.thread_id, metadata).notify()
+        return SentRun(
+            thread_id=self.thread_id,
+            run_id=run_id,
+            message_id=built.message_id,
+            steered=built.takeable,
+            queued=not built.takeable,
         )
 
     async def _build(
@@ -560,6 +573,8 @@ class ThreadSend:
                 )
         except RunRefused:
             raise
+        except SandboxDeletedError as exc:
+            raise RunRefused(410, SANDBOX_DELETED) from exc
         except Exception as exc:
             logger.exception(
                 "Delivering a thread command failed",
@@ -577,11 +592,8 @@ class ThreadSend:
             ) from exc
 
     async def _queue_if_thread_turned_busy(self) -> SentRun | None:
-        """Queue a start that a run begun after the busy check made LangGraph refuse.
-
-        The completion hook starts a run for follow-ups steered into a run that was
-        ending, so a start sent right after can find the thread taken.
-        """
+        """Send a start that a run begun after the busy check made MDA refuse as a
+        follow-up of that run, such as a queued one that started as the live one ended."""
         try:
             thread = await THREADS.get(self.thread_id)
         except Exception:
@@ -593,44 +605,12 @@ class ThreadSend:
             return None
         if thread is None or thread.status != "busy":
             return None
-        return await queue_follow_up_run(
-            self.thread_id,
-            self.login,
+        return await self._follow_up(
             self.request.as_command(relayed_from=self.relayed_from),
-            metadata=dict(thread.metadata),
-            email=self.email,
-            relayed_origin=self.relayed_origin,
-            run_format=self.request.run_format,
+            dict(thread.metadata),
+            enqueue=self.request.multitask_strategy == "enqueue",
+            offloading=False,
         )
-
-    async def _fail_requested_turn(self, built: StartRequest, status: int) -> None:
-        """Record a failed start and close its turn so later follow-ups cannot join it."""
-        turn_id = built.configurable.get("transcript_turn_id")
-        logger.warning(
-            "Dashboard run start failed",
-            extra={
-                "thread_id": self.thread_id,
-                "turn_id": turn_id,
-                "status_code": status,
-            },
-        )
-        if not isinstance(turn_id, str):
-            return
-        try:
-            await fail_unstarted_turn(
-                self.thread_id,
-                uuid.UUID(turn_id),
-                error=(
-                    "The message could not be started. Try sending it again. "
-                    "If it fails again, share the debug details with the Robin team."
-                ),
-            )
-        except Exception:
-            logger.warning(
-                "Could not close the turn of a refused start",
-                exc_info=True,
-                extra={"start": {"thread_id": self.thread_id, "turn_id": turn_id}},
-            )
 
 
 async def _sender_user_id(

@@ -44,6 +44,7 @@ from sqlalchemy import (
     desc,
     func,
     inspect,
+    or_,
     select,
     text,
     tuple_,
@@ -319,7 +320,9 @@ class PullRequest(Base):
                     .offset(offset)
                 )
             )
-            if rows or await session.scalar(select(exact.exists())):
+            # An empty first page already shows nothing matches exactly; a later one may only
+            # have run past the exact matches, which must not fall back to fuzzy ones.
+            if rows or (offset > 0 and await session.scalar(select(exact.exists()))):
                 return rows
             rows = await session.scalars(
                 cls._with_links(select(cls))
@@ -340,13 +343,15 @@ class PullRequest(Base):
         if not keys:
             return {}
         async with postgres.session() as session:
-            rows = await session.scalars(
-                select(cls).join(cls.repository).where(tuple_(Repository.key, cls.number).in_(keys))
+            rows = await session.execute(
+                select(Repository.key, cls.number, cls.changed_files, cls.additions, cls.deletions)
+                .join(cls.repository)
+                .where(tuple_(Repository.key, cls.number).in_(keys))
             )
             return {
-                (row.repo_full_name.lower(), row.number): stats
-                for row in rows
-                if (stats := row.diff_stats) is not None
+                (key, number): DiffStats(files=files, additions=additions, deletions=deletions)
+                for key, number, files, additions, deletions in rows.tuples()
+                if files is not None and additions is not None and deletions is not None
             }
 
     @property
@@ -545,6 +550,33 @@ class PullRequest(Base):
             )
 
     @classmethod
+    async def open_for_person(
+        cls, user_id: UUID, login: str, thread_ids: Sequence[str], *, limit: int
+    ) -> list[Self]:
+        """Open pull requests ``user_id`` authored, asked Robin for, or worked on in one of
+        ``thread_ids``, most recently updated first."""
+        mine = [
+            cls.author_user_id == user_id,
+            cls.id.in_(select(Requester.pull_request_id).where(Requester.user_id == user_id)),
+        ]
+        if login:
+            mine.append(func.lower(cls.author) == login.lower())
+        if thread_ids:
+            mine.append(
+                cls.id.in_(
+                    select(ThreadLink.pull_request_id).where(ThreadLink.thread_id.in_(thread_ids))
+                )
+            )
+        async with postgres.session() as session:
+            rows = await session.scalars(
+                select(cls)
+                .where(cls.state.in_(("open", "draft")), or_(*mine))
+                .order_by(cls.updated_at.desc().nulls_last())
+                .limit(limit)
+            )
+            return list(rows.unique())
+
+    @classmethod
     async def open_for_thread(cls, thread_id: str) -> list[Self]:
         """The open pull requests linked to ``thread_id``."""
         async with postgres.session() as session:
@@ -732,7 +764,7 @@ class PullRequest(Base):
         if self.author_github_id is not None:
             matches = UserIdentity.external_id == str(self.author_github_id)
         elif self.author:
-            matches = func.lower(UserIdentity.login) == self.author.lower()
+            matches = UserIdentity.login_in([self.author.lower()])
         else:
             return None
         return await session.scalar(

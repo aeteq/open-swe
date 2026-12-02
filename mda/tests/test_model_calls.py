@@ -32,6 +32,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import RunnableBinding
 from langchain_core.tools import tool
 from langchain_fireworks import ChatFireworks
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
@@ -46,6 +47,7 @@ from rt.loop import RunLoop
 from rt.middleware import BackendRunMiddleware, ModelCall, ReportRepliesMiddleware
 from rt.model_calls import (
     MODEL_OUTAGE_MESSAGE,
+    LooseOpenAIToolsMiddleware,
     ModelCallTimeoutError,
     ModelCallTimeoutMiddleware,
     OutputLimitContinuationMiddleware,
@@ -59,6 +61,7 @@ from rt.model_retries import ModelRetriesMiddleware
 from rt.models import ModelSpec, build_model
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
 from rt.run_tools import RunModelCallLimit
+from rt.tools import STATE_KEY
 from rt.tracing import TurnTrace
 from runtime_api.catalog import (
     Catalog,
@@ -68,7 +71,7 @@ from runtime_api.catalog import (
     SandboxCreate,
     SandboxSpec,
 )
-from runtime_api.loop import GatewayCredential
+from runtime_api.loop import RUN_ENDED, GatewayCredential
 from runtime_api.model_errors import classify_exception, is_model_failure_reply
 from runtime_api.provenance import Provenance
 
@@ -247,6 +250,107 @@ async def test_stateless_openai_replay_drops_unresolvable_reasoning() -> None:
     assert "rs_unstored" not in ids
     assert "rs_kept" in ids
     assert "fc_execute" in ids
+
+
+async def test_openai_xai_replay_drops_cross_provider_reasoning() -> None:
+    xai = ChatOpenAI(
+        model="grok-4.7",
+        api_key=SecretStr("test"),
+        base_url="https://gateway.smith.langchain.com/xai/v1",
+        use_responses_api=True,
+        output_version="responses/v1",
+        store=False,
+        include=["reasoning.encrypted_content"],
+    )
+    gpt_reply = AIMessage(
+        content=[
+            {"type": "reasoning", "id": "rs_gpt", "summary": [], "encrypted_content": "gpt_enc"},
+            {"type": "text", "text": "from gpt"},
+        ],
+        response_metadata={"model_provider": "openai", "model_name": "gpt-6.2-sol"},
+    )
+    grok_reply = AIMessage(
+        content=[
+            {"type": "reasoning", "id": "rs_grok", "summary": [], "encrypted_content": "grok_enc"},
+            {"type": "text", "text": "from grok"},
+        ],
+        response_metadata={"model_provider": "openai", "model_name": "grok-4.7"},
+    )
+    messages: list[AnyMessage] = [HumanMessage("hi"), gpt_reply, HumanMessage("next"), grok_reply]
+
+    to_xai = await _forwarded(ReplayableHistoryMiddleware(), messages, xai)
+    xai_ids = [item.get("id") for item in xai._get_request_payload(to_xai.messages)["input"]]
+    assert "rs_gpt" not in xai_ids
+    assert "rs_grok" in xai_ids
+
+    to_openai = await _forwarded(ReplayableHistoryMiddleware(), messages, _OPENAI)
+    openai_ids = [
+        item.get("id") for item in _OPENAI._get_request_payload(to_openai.messages)["input"]
+    ]
+    assert "rs_grok" not in openai_ids
+    assert "rs_gpt" in openai_ids
+
+
+@tool
+def _list_pods(namespace: str) -> str:
+    """List pods."""
+    return namespace
+
+
+async def _settings(model: BaseChatModel, *, tools: bool = True) -> dict[str, object]:
+    request = ModelRequest(
+        model=model,
+        messages=[HumanMessage("list the pods")],
+        state=cast(AgentState, {"messages": []}),
+        tools=[_list_pods] if tools else [],
+        model_settings={"parallel_tool_calls": True},
+    )
+    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="ok")]))
+    await LooseOpenAIToolsMiddleware().awrap_model_call(request, handler)
+    assert handler.await_args is not None
+    return handler.await_args.args[0].model_settings
+
+
+@pytest.mark.parametrize(
+    "base_url", [None, "https://api.openai.com/v1", "https://gateway.smith.langchain.com/openai/v1"]
+)
+async def test_openai_gets_the_runs_tools_with_strict_off(base_url: str | None) -> None:
+    model = ChatOpenAI(
+        model="gpt-6.1-sol", api_key=SecretStr("test"), base_url=base_url, use_responses_api=True
+    )
+
+    settings = await _settings(cast(BaseChatModel, model.bind(temperature=0)))
+
+    assert settings == {"parallel_tool_calls": True, "strict": False}
+    bound = cast(RunnableBinding, model.bind_tools([_list_pods], strict=False))
+    payload = model._get_request_payload([HumanMessage("hi")], **bound.kwargs)
+    assert [t["strict"] for t in payload["tools"]] == [False]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        ChatOpenAI(
+            model="grok-4.7",
+            api_key=SecretStr("test"),
+            base_url="https://gateway.smith.langchain.com/xai/v1",
+            use_responses_api=True,
+        ),
+        ChatOpenAI(
+            model="some-model",
+            api_key=SecretStr("test"),
+            base_url="https://gateway.smith.langchain.com/baseten/v1",
+        ),
+        _ANTHROPIC,
+        _FIREWORKS,
+    ],
+)
+async def test_other_providers_keep_their_tool_settings(model: BaseChatModel) -> None:
+    assert await _settings(model) == {"parallel_tool_calls": True}
+
+
+async def test_an_openai_call_without_tools_is_unchanged() -> None:
+    assert await _settings(_OPENAI, tools=False) == {"parallel_tool_calls": True}
 
 
 async def test_fireworks_replay_drops_the_legacy_function_call() -> None:
@@ -634,6 +738,7 @@ async def test_agent_recovers_from_empty_gemini_max_tokens_turn(
     RunLoop(backend).after_agent(result)
     ended = backend.outbox.notify.call_args.args[1]
     assert ended.replies[0]["data"]["usage_metadata"]["output_tokens"] == 12000
+    assert ended.model_failure is None
     if limit == 2:
         assert backend.outbox.replied.call_args.args[0].humans == []
         assert all(not isinstance(m, AIMessage) for m in seen[1])
@@ -783,7 +888,21 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
         assert await RUN_GATEWAY.route() == ("auto" if request.model is _ANTHROPIC else "default")
         if request.model is _ANTHROPIC:
             raise TimeoutError("overloaded")
-        return ModelResponse(result=[AIMessage(content="ok")])
+        return ModelResponse(
+            result=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "_search", "args": {"query": "checks"}, "id": "search-1"}],
+                    response_metadata={"model_name": "gpt"},
+                    usage_metadata={
+                        "input_tokens": 1000,
+                        "output_tokens": 10,
+                        "total_tokens": 1010,
+                        "input_token_details": {"cache_read": 900},
+                    },
+                )
+            ]
+        )
 
     layers: list[AgentMiddleware] = [
         RunPromptMiddleware(),
@@ -809,7 +928,15 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
             tools=[_search],
             state=cast(AgentState, {"messages": messages, "open_swe_call": call.model_dump()}),
         )
-        await BackendRunMiddleware(run.backend).awrap_model_call(request, _through(layers, handler))
+        response = await BackendRunMiddleware(run.backend).awrap_model_call(
+            request, _through(layers, handler)
+        )
+        assert isinstance(response, ExtendedModelResponse) and response.command is not None
+        assert isinstance(response.command.update, dict)
+        held = response.command.update[STATE_KEY]
+        assert held["routing_cache_inflight"] is False
+        assert held["routing_cache"]["model_id"] == "openai:gpt"
+        assert held["routing_cache"]["cache_read_tokens"] == 900
 
     cached = {"type": "ephemeral", "ttl": "1h"}
     first, first_fallback, second, _ = sent
@@ -984,6 +1111,8 @@ async def test_a_lasting_outage_ends_with_a_message_instead_of_failing_the_run()
 
     assert response.result[0].content == MODEL_OUTAGE_MESSAGE
     assert is_model_failure_reply(response.result[0])
+    # Answered outside the model call that times replies, so it carries its own time.
+    assert isinstance(response.result[0].response_metadata.get("created_at"), str)
     assert attempts.models == [_ANTHROPIC, _OPENAI, _ANTHROPIC, _OPENAI]
 
 
@@ -1099,6 +1228,7 @@ async def test_a_model_the_workspace_cannot_use_says_so() -> None:
 async def test_a_gateway_spend_limit_ends_with_an_actionable_reply(
     fallback: Callable[[], BaseChatModel] | None,
     error_type: type[openai.APIStatusError] | type[anthropic.APIStatusError],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     body = {"error": {"message": "request blocked by gateway policies: Team cap"}}
     response = httpx2.Response(
@@ -1115,6 +1245,19 @@ async def test_a_gateway_spend_limit_ends_with_an_actionable_reply(
     assert "admin" in content
     assert is_model_failure_reply(answer.result[0])
     assert attempts.models == [_ANTHROPIC]
+
+    # The run completes on that reply; its end says it was blocked, for a review to retry.
+    monkeypatch.setattr("rt.loop.run_id", lambda: "run-1")
+    backend = MagicMock(invocation_id="run-1")
+    backend.run.catalog.loop = LoopRules(at_end=["finish_scout_plan"])
+    RunLoop(backend).after_agent({"messages": [HumanMessage(content="Review"), *answer.result]})
+    # A blocked scout leaves its walkthrough unplanned for its retry.
+    [(endpoint, ended)] = [c.args for c in backend.outbox.notify.call_args_list]
+    assert endpoint is RUN_ENDED
+    assert ended.model_failure == "model_access"
+    backend.run.trace.update.assert_called_once_with(
+        {"end_reason": "model_access", "model_failure": "model_access"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -1348,6 +1491,8 @@ async def test_provider_http_retries_are_owned_by_model_middleware(
             update={
                 "use_responses_api": False,
                 "include": None,
+                # The mock answers with whole Chat Completions, not a stream.
+                "streaming": False,
                 "async_client": openai.AsyncOpenAI(
                     api_key="test", max_retries=model.max_retries, http_client=client
                 ).chat.completions,

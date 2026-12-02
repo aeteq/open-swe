@@ -1,7 +1,6 @@
 import type { SubmissionQueueEntry } from "@langchain/react"
 
 import { parseStructuredInput } from "@/features/agents/lib/structuredInputMessages"
-import type { QueuedTurn } from "@/features/agents/lib/transcript/reducer"
 import type { SessionUser } from "@/lib/api"
 import type { PassageReply } from "@/features/agents/utils/passageReply"
 import type {
@@ -11,6 +10,18 @@ import type {
   Message,
   PendingThreadMessage,
 } from "@/features/agents/lib/types"
+
+/** A follow-up waiting for the live run to end, as the queue shows it. */
+export interface QueuedTurn {
+  turnId: string
+  /** Null until the server has created the queued run; nothing to cancel yet. */
+  runId: string | null
+  /** The human message that opened the turn; its id doubles as the row key. */
+  message: Message
+  /** Its sender's GitHub login: only they may send it now or cancel it. */
+  senderLogin: string | null
+  requestedAt: string
+}
 
 function messageIds(messages: Array<Message>): Set<string> {
   return new Set(messages.map((message) => message.id))
@@ -145,6 +156,26 @@ function queuedEntryChunks(entry: SubmissionQueueEntry): {
   return { id: raw.id, chunks, replies, sender }
 }
 
+/** Who is looking at a thread, as the session has them. */
+export type QueueViewer = Pick<
+  SessionUser,
+  "login" | "github_login" | "user_id"
+>
+
+/** Whether an `<input-message sender="…">` names the viewer, as `user:<id>` or `github:<login>`. */
+export function isViewerSender(
+  sender: string,
+  viewer: QueueViewer | undefined
+): boolean {
+  const viewerSenders = [
+    viewer?.user_id && `user:${viewer.user_id}`,
+    viewer && `github:${viewer.github_login ?? viewer.login}`,
+  ]
+  return viewerSenders.some(
+    (candidate) => candidate && candidate.toLowerCase() === sender.toLowerCase()
+  )
+}
+
 /**
  * Reconstructs a `QueuedTurn` from the SDK's own submission-queue entry
  * (for "stream"-kind threads, which have no transcript). The SDK carries no
@@ -155,21 +186,12 @@ function queuedEntryChunks(entry: SubmissionQueueEntry): {
  */
 export function queueEntryToTurn(
   entry: SubmissionQueueEntry,
-  viewer: Pick<SessionUser, "login" | "github_login" | "user_id"> | undefined
+  viewer: QueueViewer | undefined
 ): QueuedTurn | null {
   const found = queuedEntryChunks(entry)
   if (!found) return null
   const { id, chunks, replies, sender } = found
-  const viewerSenders = [
-    viewer?.user_id && `user:${viewer.user_id}`,
-    viewer && `github:${viewer.github_login ?? viewer.login}`,
-  ]
-  const own =
-    sender === undefined ||
-    viewerSenders.some(
-      (candidate) =>
-        candidate && candidate.toLowerCase() === sender.toLowerCase()
-    )
+  const own = sender === undefined || isViewerSender(sender, viewer)
 
   return {
     turnId: entry.id,

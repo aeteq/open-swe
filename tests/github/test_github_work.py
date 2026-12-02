@@ -141,6 +141,7 @@ def _review(action: str = "submitted", body: str = "") -> dict:
                 "record_merge_on_notion_tasks",
                 "stop_preview_runs_on_close",
                 "delete_app_documents_on_close",
+                "delete_review_sandboxes_on_close",
                 "update_reviewer_watch",
             ),
             id="pr-closed",

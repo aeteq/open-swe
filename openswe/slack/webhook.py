@@ -42,6 +42,7 @@ from openswe.input_messages import (
 )
 from openswe.prompts import prompt
 from openswe.routing.store import INTEGRATIONS
+from openswe.run_auth import RunPerson
 from openswe.run_config import Repo
 from openswe.slack import client as slack_utils
 from openswe.slack.allowed_bots import AllowedSlackBot, resolve_allowed_slack_bot
@@ -51,6 +52,7 @@ from openswe.slack.failures import report_slack_failure
 from openswe.slack.parsed_message import ParsedSlackMessage
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
+from openswe.slack.run_timing import TRIGGER_KEY, SlackRunTimeline
 from openswe.slack.staged_files import (
     queue_slack_files,
     slack_file_entries,
@@ -121,6 +123,8 @@ async def _dispatch_or_queue_slack_run(
     """Dispatch Slack turns using their channel's interruption policy."""
     if isinstance(run_input, list):
         run_input = {"messages": cast(list[Any], run_input)}
+    if configurable.get("source") != "web":
+        SlackRunTimeline.count_message()
     return as_json_object(
         await common.dispatch_agent_run(
             thread_id,
@@ -132,7 +136,14 @@ async def _dispatch_or_queue_slack_run(
             input=run_input,
             metadata={
                 **common.AGENT_VERSION_METADATA,
-                **({} if configurable.get("source") == "web" else {"slack_trigger_ts": trigger_ts}),
+                **(
+                    {}
+                    if configurable.get("source") == "web"
+                    else {
+                        "slack_trigger_ts": trigger_ts,
+                        TRIGGER_KEY: SlackRunTimeline.trigger_of(run_input),
+                    }
+                ),
                 "slack_concierge_message_ts": concierge_message_ts,
             },
             client=client,
@@ -730,16 +741,9 @@ class SlackAuthorization:
         if self.user is None or self.identity is None:
             raise HTTPException(401, "LangSmith sign-in required")
         configurable["user_id"] = str(self.user.id)
-        if self.github_login:
-            configurable["github_login"] = self.github_login
-        else:
-            configurable.pop("github_login", None)
-            configurable.update(
-                github_linked=False,
-                auth_provider="langsmith",
-                repo=None,
-                repo_explicitly_none=True,
-            )
+        RunPerson.of(self.user, github_linked=self.github_login is not None).configure(configurable)
+        if self.github_login is None:
+            configurable["repo"] = None
 
 
 async def account_link_needed(user_id: str) -> AccountLinkNeeded | None:
@@ -1395,6 +1399,8 @@ async def _process_slack_mention_impl(
         "slack_search_message_ts": request.original_message_ts,
     }
 
+    if request.option_selection and not request.web_only:
+        configurable["slack_option_selection"] = True
     if authorization is not None:
         authorization.configure(configurable)
     if mapped_login:

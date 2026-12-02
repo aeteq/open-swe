@@ -53,7 +53,7 @@ export interface AuditLog {
     workspace: string | null
     thread_id: string | null
     delegated_from_sandbox_id: string | null
-    settings_scope: "instance" | "workspace" | null
+    settings_scope: "instance" | "workspace" | "execution" | "personal" | null
     settings_changes: Record<
       string,
       {
@@ -298,8 +298,6 @@ export interface SessionUser {
   follow_up_behavior?: FollowUpBehavior
   /** Mirrors the user's preference: open Changes when a run that edited files finishes. */
   auto_show_changes?: boolean
-  /** Whether the server records new threads into the transcript log. */
-  transcript_recording?: boolean
   slack_oauth_enabled?: boolean
   build_info?: BuildInfo
   api_base_url?: string
@@ -358,6 +356,7 @@ export interface ModelOption {
   default_effort: string
   supports_images: boolean
   can_be_default?: boolean
+  hidden?: boolean
   context_window?: number | null
 }
 
@@ -1113,7 +1112,7 @@ export type PullRequestActionName =
 
 export type PullRequestActionRequest =
   | {
-      action: "merge"
+      action: "merge" | "enable-auto-merge"
       sha: string | null
       merge_method: MergeMethod
       auto_merge?: boolean
@@ -1126,7 +1125,7 @@ export type PullRequestActionRequest =
   | { action: "update-branch"; sha: string | null }
 
 export interface PullRequestActionResult {
-  action: PullRequestActionName
+  action: PullRequestActionRequest["action"]
   done: boolean
   auto_merge?: boolean
   in_merge_queue?: boolean
@@ -1420,6 +1419,8 @@ export const api = {
     request<Profile>("/profile/slack-onboarding-dismissal", { method: "POST" }),
   saveProfile: (body: ProfileUpdate) =>
     request<Profile>("/profile", { method: "PUT", body: JSON.stringify(body) }),
+  triggerProactivity: () =>
+    request<{ ok: boolean }>("/proactivity/trigger", { method: "POST" }),
   repos: (options?: { refresh?: boolean }) =>
     request<ReposPayload>(options?.refresh ? "/repos?refresh=true" : "/repos"),
   listReviewStyles: () => request<Array<ReviewStyle>>("/review-styles"),
@@ -1771,18 +1772,19 @@ export const api = {
     pr: OpenPullRequest,
     method: MergeMethod,
     resolveConversations = false,
-    autoMerge = false,
+    autoMerge: boolean | "only" = false,
     bypassRules = false
   ): Promise<PullRequestActionResult> =>
     pullRequestAction(pr, {
-      action: "merge",
+      action:
+        autoMerge === "only" && !bypassRules ? "enable-auto-merge" : "merge",
       sha: pr.headSha,
       merge_method: method,
       ...(bypassRules
         ? { bypass_rules: true }
         : pr.mergeQueueEnabled
           ? { queue_only: true }
-          : autoMerge
+          : autoMerge === true
             ? { auto_merge: true }
             : {}),
       ...(resolveConversations ? { resolve_conversations: true } : {}),

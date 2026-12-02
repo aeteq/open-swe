@@ -55,7 +55,7 @@ from runtime_api.loop import (
     RunEnded,
     ScoutPlanEnd,
 )
-from runtime_api.model_errors import is_model_failure_reply
+from runtime_api.model_errors import is_model_failure_reply, model_failure_kind
 from runtime_api.models import model_for
 from runtime_api.operations import RunRequest
 from runtime_api.provenance import Provenance
@@ -67,6 +67,7 @@ from rt.backend import (
     harness_message,
     run_call,
 )
+from rt.phase_routing import PhaseRouter
 from rt.routing import Route, RouteClassifier
 from rt.tools import STATE_KEY, run_id
 
@@ -82,6 +83,14 @@ _json_dicts = TypeAdapter(list[dict[str, JsonValue]])
 _ROLE: Final = "task-role:"
 # Starts the id of the message holding what the backend worked out for this run.
 _RUN_CONTEXT: Final = "run-context:"
+# How a run that ended on the runtime's own answer ended, by that answer's kind.
+_END_REASONS: Final = {
+    "model_access": "model_access",
+    "outage": "model_outage",
+    "refusal": "model_refusal",
+}
+# The runtime's answers a later run may get past, once the gateway or provider lets it.
+_RETRIED_FAILURES: Final = frozenset({"model_access", "outage"})
 
 
 def content_text(content: object) -> str:
@@ -187,6 +196,8 @@ class _Turn:
 
     def __init__(self, messages: Sequence[AnyMessage], guards: Collection[str]) -> None:
         self.messages = list(messages)
+        # What the message that opened the turn is, when the loop can tell.
+        self.opened_by: Provenance | None = None
         for index in range(len(self.messages) - 1, -1, -1):
             message = self.messages[index]
             provenance = Provenance.of(message)
@@ -195,8 +206,16 @@ class _Turn:
                 or provenance.human
                 or (provenance.kind == "system" and provenance.sender not in guards)
             ):
+                self.opened_by = provenance
                 self.messages = self.messages[index + 1 :]
                 break
+
+    @property
+    def asked_on_web(self) -> bool:
+        """Whether a person opened the turn from the web, where its answer goes."""
+        return (
+            self.opened_by is not None and self.opened_by.human and self.opened_by.surface == "web"
+        )
 
     def calls(self) -> list[Mapping[str, object]]:
         return [
@@ -231,6 +250,7 @@ class RunLoop:
         self._backend = backend
         self._guidance = RunLocal(_RunGuidance)
         self._classifier = RouteClassifier()
+        self._phase_router = PhaseRouter()
 
     @property
     def rules(self) -> LoopRules:
@@ -304,15 +324,21 @@ class RunLoop:
                     source="task_context",
                 )
             )
-        route = await self._route(held, [*visible, *added])
+        route = await self._route(held, messages)
         if route is not None:
             self._backend.run.route = route.route
-            update.update(self._kept(route))
+            update.update(await self._kept(route))
         elif (
             self._backend.run.route is None
             and (kept := kept_route(held.get("model_route"))) is not None
         ):
             self._backend.run.route = kept
+        if (
+            self.rules.routing is not None
+            and self.rules.routing.mode == "auto"
+            and not held.get("requested_model")
+        ):
+            update["routing_cache_inflight"] = True
         current = {**held, **update}
         model = (
             None
@@ -409,14 +435,7 @@ class RunLoop:
         if route is None:
             return shadowed
         self._backend.run.route = route.route
-        update = {**shadowed, **self._kept(route)}
-        rules = self.rules.routing
-        model_id = rules.route_model_ids.get(route.route) if rules is not None else None
-        if rules is not None and route.route != "default" and model_id:
-            update.update(
-                selected_model_id=model_id, selected_effort=rules.route_efforts.get(route.route)
-            )
-        return update
+        return {**shadowed, **(await self._kept(route)), **(await self._selected(route))}
 
     async def _shadowed(
         self, messages: Sequence[BaseMessage], classifying: asyncio.Task[Route] | None
@@ -432,12 +451,26 @@ class RunLoop:
         self._backend.run.classified = classified.trace_metadata
         return {_SHADOWED: True} if classified.task_type not in (None, TaskRoute.NO_TASK) else {}
 
-    @staticmethod
-    def _kept(route: Route) -> dict[str, JsonValue]:
-        """The route for the thread's later runs, or else for this run alone."""
+    async def _kept(self, route: Route) -> dict[str, JsonValue]:
+        """The persisted routing decision and the model its replies report."""
+        update: dict[str, JsonValue] = {**route.update}
         if route.persist:
-            return {"model_route": route.route}
-        return {"model_route_attempted_for": run_id()}
+            update["model_route"] = route.route
+        else:
+            update["model_route_attempted_for"] = run_id()
+        if route.update:
+            update.update(await self._selected(route))
+        return update
+
+    async def _selected(self, route: Route) -> dict[str, JsonValue]:
+        rules = self.rules.routing
+        update: dict[str, JsonValue] = {}
+        model_id = rules.route_model_ids.get(route.route) if rules is not None else None
+        if rules is not None and route.route != "default" and model_id:
+            update.update(
+                selected_model_id=model_id, selected_effort=rules.route_efforts.get(route.route)
+            )
+        return update
 
     async def _route(
         self,
@@ -452,6 +485,7 @@ class RunLoop:
         requested = held.get("requested_model")
         stored = kept_route(held.get("model_route"))
         persist = True
+        phase_update: dict[str, JsonValue] = {}
         if isinstance(requested, str) and requested:
             route = "default"
         elif rules.mode is None:
@@ -459,6 +493,16 @@ class RunLoop:
         elif stored is not None and not (rules.mode == "auto" and stored == "default"):
             # A thread that ran before routing kept `default`; once routed, it is classified.
             route = stored
+            if (
+                rules.mode == "auto"
+                and stored in ("balanced", "performance")
+                and self._models is not None
+            ):
+                phase = await self._phase_router.consider(held, messages, self._models, stored)
+                phase_update = phase.update
+                if phase.metadata:
+                    self._backend.run.trace.update(phase.metadata)
+                route = phase.route or stored
         elif rules.mode == "fast":
             route = "fast"
         elif held.get("model_route_attempted_for") == run_id():
@@ -467,11 +511,19 @@ class RunLoop:
             classified = await (classifying or self._classifier.classify(messages))
             route, persist = classified.route, classified.persist
             self._backend.run.classified = classified.trace_metadata
+            if (
+                classified.persist
+                and (checkpoint := await PhaseRouter.checkpoint(messages)) is not None
+            ):
+                phase_update["routing_phase"] = {
+                    "checkpoint": checkpoint,
+                    "decision": "initial_route",
+                }
         if rules.mode == "auto" or requested:
             model_id = requested if requested else rules.route_model_ids.get(route)
             if isinstance(model_id, str) and model_id:
                 get_stream_writer()({"type": "model_routed", "route": route, "model_id": model_id})
-        return Route(route=route, persist=persist)
+        return Route(route=route, persist=persist, update=phase_update)
 
     def _system_prompt(self, held: Mapping[str, object]) -> tuple[str, str, str]:
         """The shared, execution and thread partitions of the cached prompt."""
@@ -537,6 +589,16 @@ class RunLoop:
         ]
         return _json_dicts.validate_python(messages_to_dict(added))
 
+    def moved_to_web(self, state: Mapping[str, object]) -> dict[str, JsonValue] | None:
+        """The held state that sends a Slack run's answers to the web once a person asked
+        there: a follow-up the run took while it ran (MDA's steering), as the handoff notice
+        sent with it says. ``None`` when they stay where they are."""
+        if self.rules.reply is None or _held(state).get("reply_surface") != "slack":
+            return None
+        if not _Turn(_messages(state), self._guards).asked_on_web:
+            return None
+        return {"reply_surface": "web", "reply_nudges": 0}
+
     async def _reply(
         self,
         rules: ReplyRules,
@@ -546,6 +608,8 @@ class RunLoop:
     ) -> PhaseResult:
         if held.get("reply_surface") != "slack":
             return PhaseResult(update=update)
+        if (moved := self.moved_to_web(state)) is not None:
+            return PhaseResult(update={**update, **moved})
         turn = _Turn(_messages(state), self._guards)
         if self._replied(rules, turn):
             return PhaseResult(update={**update, "reply_nudges": 0})
@@ -603,9 +667,13 @@ class RunLoop:
         messages = _messages(state)
         current = run_id()
         outbox = self._backend.outbox
+        failure = model_failure_kind(messages[-1]) if messages else None
         if messages and _LIMIT_MARKER in content_text(messages[-1].content):
             outbox.notify(STEP_LIMIT_REACHED, RunRequest(run_id=current))
         for work in self.rules.at_end:
+            if work == "finish_scout_plan" and failure in _RETRIED_FAILURES:
+                # Its retry plans this head once the model can be called again.
+                continue
             if work == "settle_review_check":
                 outbox.notify(SETTLE_REVIEW_CHECK, RunRequest(run_id=current))
             else:
@@ -626,10 +694,15 @@ class RunLoop:
             for message in messages
             if isinstance(message, AIMessage) and message.usage_metadata
         ]
+        if failure is not None:
+            self._backend.run.trace.update(
+                {"end_reason": _END_REASONS.get(failure, failure), "model_failure": failure}
+            )
         ended = RunEnded(
             run_id=current,
             replies=_json_dicts.validate_python(messages_to_dict(replies)),
             invocation_id=self._backend.invocation_id,
+            model_failure=failure,
         )
         outbox.notify(RUN_ENDED, ended)
 

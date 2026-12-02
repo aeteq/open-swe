@@ -6,7 +6,10 @@ import type { SelectedLineRange } from "@pierre/diffs"
 import type { PullRequestReviewEvent } from "@/lib/api"
 import type { DiffStyle } from "@/features/agents/utils/diffUtils"
 import type { CodeExcerpt } from "@/features/agents/utils/codeExcerpt"
-import type { PassageReply } from "@/features/agents/utils/passageReply"
+import {
+  normalizeSelection,
+  type PassageReply,
+} from "@/features/agents/utils/passageReply"
 import type { DiffSide } from "@/features/reviews/lib/chatDiffActions"
 import { rangeBounds } from "@/features/reviews/lib/lineRange"
 import {
@@ -46,6 +49,7 @@ export type LineTarget = Extract<DiffTarget, { kind: "line" }>
 export interface CommentDraftTarget {
   path: string
   range: SelectedLineRange
+  selection?: string
 }
 
 /** Things a click asks another part of the page to do once, whenever that part is next on screen. */
@@ -70,6 +74,7 @@ interface HeadState {
 interface PullRequestState {
   pr: PullRequestRef | null
   composer: CommentDraftTarget | null
+  composerPrefill: string
   /** What's typed in the composer; kept here so a half-written comment is never moved or lost. */
   composerText: string
   /** Replies being written, by thread id; a thread with an entry has its reply box open. */
@@ -99,6 +104,8 @@ interface VisitState {
   atEnd: boolean
   /** Bumped per request so asking for the same target twice still scrolls. */
   jump: { key: number; target: DiffTarget } | null
+  /** A jump that switched the reading order, made once the diff shows that order. */
+  pendingJump: { target: DiffTarget; reveal?: boolean } | null
   chatDraft: { key: number; text: string } | undefined
   /** A question the chat sends as soon as it can, then clears. */
   chatQuestion: string | undefined
@@ -151,11 +158,19 @@ interface ReviewPageActions {
   setWalkthroughToolbar: (step: StepGroup | null) => void
   /**
    * Scrolls to a target. Only `reveal` opens a folded file there; a line
-   * target always does, since a folded file has no line to show.
+   * target always does, since a folded file has no line to show. An `order`
+   * shows the diff in that order for this visit first, without changing the
+   * saved preference, and scrolls once the diff has been laid out in it.
    */
-  jumpTo: (target: DiffTarget, options?: { reveal?: boolean }) => void
+  jumpTo: (
+    target: DiffTarget,
+    options?: { reveal?: boolean; order?: DiffOrder }
+  ) => void
+  /** Makes the jump waiting on a reading-order switch; whether there was one. */
+  takePendingJump: () => boolean
   /** Opens a finding's note and brings its lines into view. */
   showFinding: (id: string, target: DiffTarget) => void
+  hasUnfinishedComment: () => boolean
   setComposer: (target: CommentDraftTarget | null) => void
   setComposerText: (text: string) => void
   setExpandedFinding: (id: string | null) => void
@@ -296,6 +311,7 @@ function freshPullRequest(pr: PullRequestRef | null): PullRequestState {
   return {
     pr,
     composer: null,
+    composerPrefill: "",
     composerText: "",
     replyDrafts: new Map(),
     pendingEdits: new Map(),
@@ -316,6 +332,7 @@ function freshVisit(): VisitState {
     visitedSteps: new Set(),
     atEnd: false,
     jump: null,
+    pendingJump: null,
     chatDraft: undefined,
     chatQuestion: undefined,
     chatReplies: [],
@@ -420,7 +437,8 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
         ...freshHead(pr, headSha),
       })
     },
-    leave: () => set(freshVisit()),
+    // A sidebar click can show the other reading order for one visit; coming back shows the saved one.
+    leave: () => set({ ...freshVisit(), ...storedPreferences() }),
     setRailTab: (railTab) => {
       set({ railTab })
       get().setRailOpen(true)
@@ -478,12 +496,23 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
       const next = order === "guide" ? step : null
       if (walkthroughToolbar !== next) set({ walkthroughToolbar: next })
     },
-    jumpTo: (target, { reveal = target.kind === "line" } = {}) => {
+    jumpTo: (target, { reveal, order } = {}) => {
+      if (order && order !== get().order) {
+        // The entries are still the other order's; the diff makes the jump once it shows this one.
+        set({
+          order,
+          ...(order === "files" && { walkthroughToolbar: null }),
+          pendingJump: { target, reveal },
+          narrowNavigatorOpen: false,
+          narrowRailOpen: false,
+        })
+        return
+      }
       // Claim the target now so a key pressed before the scroll settles moves on from it.
       const landing =
         target.kind === "top" ? undefined : findEntry(get().entryOrder, target)
       const opens =
-        reveal &&
+        (reveal ?? target.kind === "line") &&
         landing &&
         isRenderable(landing.file) &&
         isCollapsed(get(), landing)
@@ -499,17 +528,29 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
           : {}),
       })
     },
+    takePendingJump: () => {
+      const pending = get().pendingJump
+      if (!pending) return false
+      set({ pendingJump: null })
+      get().jumpTo(pending.target, { reveal: pending.reveal })
+      return true
+    },
     showFinding: (id, target) => {
       set({ expandedFinding: id })
       get().jumpTo(target, { reveal: true })
     },
+    hasUnfinishedComment: () => {
+      const { composer, composerText, composerPrefill } = get()
+      const text = composerText.trim()
+      return !!composer && text !== "" && text !== composerPrefill.trim()
+    },
     setComposer: (composer) => {
       const current = get().composer
       if (!composer) {
-        set({ composer: null, composerText: "" })
+        set({ composer: null, composerPrefill: "", composerText: "" })
         return
       }
-      if (current && get().composerText.trim()) {
+      if (current && get().hasUnfinishedComment()) {
         const { hi, side } = rangeBounds(current.range)
         toast("Finish or cancel the comment you started first", {
           id: "review-composer-busy",
@@ -517,7 +558,17 @@ export const useReviewPage = create<ReviewPageState & ReviewPageActions>()((
         get().jumpTo({ kind: "line", path: current.path, line: hi, side })
         return
       }
-      set({ composer, composerText: "" })
+      const selection = normalizeSelection(composer.selection ?? "")
+      const fence = "`".repeat(
+        Math.max(
+          3,
+          ...(selection.match(/`+/g) ?? []).map((run) => run.length + 1)
+        )
+      )
+      const composerPrefill = selection
+        ? `${[fence, ...selection.split("\n"), fence].map((line) => `> ${line}`).join("\n")}\n\n`
+        : ""
+      set({ composer, composerPrefill, composerText: composerPrefill })
     },
     setComposerText: (composerText) => set({ composerText }),
     setExpandedFinding: (expandedFinding) => set({ expandedFinding }),

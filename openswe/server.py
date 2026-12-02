@@ -60,7 +60,9 @@ from openswe.agent_api.tokens import AGENT_TURN_KEY, AgentTurnSettings
 from openswe.analytics.usage import record_agent_invocation_usage
 from openswe.bridge.local_access import (
     local_execute,
+    local_export_file,
     local_import_file,
+    local_ls,
     local_read_file,
     local_write_file,
 )
@@ -138,18 +140,14 @@ from openswe.runtime.constants import (
     DEFAULT_LLM_MODEL_ID as DEFAULT_LLM_MODEL_ID,
 )
 from openswe.runtime.constants import MODEL_CALL_RECURSION_LIMIT
+from openswe.sandboxes.errors import SandboxHandedOverError, SandboxUnreachableError
 from openswe.sandboxes.lifecycle import (
     take_stale_boot,
 )
 from openswe.sandboxes.paths import resolve_sandbox_work_dir
 from openswe.sandboxes.providers.langsmith import TimeoutLangSmithSandbox, service_identity_jwks_url
 from openswe.sandboxes.retry import SANDBOX_ATTACH_MAX_ELAPSED, retry_transient_sandbox_errors
-from openswe.sandboxes.state import (
-    SandboxHandedOverError,
-    SandboxUnreachableError,
-    get_or_create_sandbox_backend_proxy,
-    get_sandbox_metadata,
-)
+from openswe.sandboxes.state import get_or_create_sandbox_backend_proxy, get_sandbox_metadata
 from openswe.sandboxes.this_mac import MOVED_OFF_MAC_KEY
 from openswe.sandboxes.tool_runtime import (
     FILESYSTEM_TOOL_NAMES,
@@ -317,6 +315,7 @@ from openswe.utils.startup_trace import aphase
 from openswe.utils.thread_participants import PARTICIPANT_LOGINS_KEY, participant_logins
 from openswe.utils.thread_reads import read_thread
 from openswe.utils.thread_settings import (
+    THREAD_SETTINGS_KEY,
     ThreadSettings,
     load_thread_settings,
     normalize_thread_settings,
@@ -801,10 +800,12 @@ AGENT_TOOLS: Final = (
     note_on_diff,
     add_review_comment,
     *ADMIN_TOOLS,
+    local_ls,
     local_read_file,
     local_write_file,
     local_execute,
     local_import_file,
+    local_export_file,
     read_only_sql,
     execute_database_sql,
     write_database_rows,
@@ -901,11 +902,11 @@ async def integration_tools(
         return {}
     loaded = None if fresh else _integrations.get(login)
     if loaded is not None and loaded[0] > time.monotonic():
-        return loaded[1]
-    tools = await _run_mcp_tools(cfg.thread_id or "", login, unattended=cfg.unattended)
-    by_name: dict[str, BaseTool] = {tool.name: tool for tool in tools if isinstance(tool, BaseTool)}
-    _keep_integrations(login, by_name)
-    return by_name
+        tools = MCPTools(loaded[1].values())
+    else:
+        tools = await _run_mcp_tools(cfg.thread_id or "", login, unattended=cfg.unattended)
+        _keep_integrations(login, {tool.name: tool for tool in tools})
+    return {tool.name: tool for tool in await BotTools.for_run(tools, cfg)}
 
 
 async def _mcp_tools_for(credential_login: str | None, *, unattended: bool = False) -> MCPTools:
@@ -956,6 +957,9 @@ _DIRECT_IN_CODE_MODE = SANDBOX_TOOL_NAMES | {
     "fetch_url",
     "transcribe_audio",
 }
+# Tools the code arm of the tool-mode experiment still offers directly: `eval` returns
+# text, so an image read from code never reaches the model.
+DIRECT_IN_CODE_ARM = frozenset({"read_file"})
 
 
 def callable_from_code(name: str) -> bool:
@@ -1305,6 +1309,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         requested_model: str | None = None
         requested_effort: str | None = None
         if self._requested_models is not None:
+            models = self._requested_models
             settings = (await load_thread_settings(client, self._thread_id)).copy()
             if not settings.get("model_handoff_complete"):
                 handoff_config = RunConfig.from_config(self._config)
@@ -1389,8 +1394,11 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
                     raise
                 decision.pin_persisted = bool(requested_model)
             else:
+                models = available_requested_models(
+                    fable_enabled=self._turn.fable_enabled, include_hidden=True
+                )
                 requested_model = settings.get("requested_model")
-                if requested_model not in self._requested_models:
+                if requested_model not in models:
                     requested_model = None
                 decision.requested_model = requested_model
                 decision.outcome = "reused_saved_choice" if requested_model else "not_classified"
@@ -1399,7 +1407,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
                 )
                 decision.pin_persisted = bool(requested_model)
             if requested_model:
-                option = self._requested_models[requested_model]
+                option = models[requested_model]
                 requested_effort = settings.get("effort") or option["default_effort"]
                 decision.requested_effort = requested_effort
                 if decision.outcome != "reused_saved_choice":
@@ -1760,6 +1768,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         _timed(thread_id, "factory.thread_settings", _thread_settings(thread_id)),
     )
 
+    new_thread = not thread_settings
     # `profile_login` is whoever sent the message that started this run; it drives
     # authorization. Personal integrations require verified private ownership.
     # Everything else comes from the thread's own settings, seeded from the first
@@ -1803,9 +1812,9 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     logger.info("Using Robin default agent model: model=%s effort=%s", model_id, profile_effort)
 
     adaptive_model_routing = settings.model_routing_enabled if settings else False
-    # A thread a person runs on Auto is routed: half of them, by thread, run on Performance
-    # and the other half go through the classifier, or with routing v2 on run on Balanced. A model a
-    # person picks (in the composer, by a command, or by asking for it in a message) is
+    # A thread a person runs on Auto goes through the classifier, unless the Balanced/Performance
+    # split experiment is enabled. A model a person picks (in the composer, by a command,
+    # or by asking for it in a message) is
     # always run, and system automations, API clients and Slack bots keep the model they
     # would run without routing. A person's own automation runs on Auto, as their threads
     # do: it runs as them and is billed to them.
@@ -1873,9 +1882,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         model_tier = RoutingArm.tier(thread_id)
         model_experiment = model_tier
     elif routed:
-        model_experiment = RoutingArm.adaptive(thread_id)
-        if model_experiment == "performance":
-            model_tier = "performance"
+        model_experiment = "router"
     routing_mode: RoutingMode | None = "auto" if routed and model_tier is None else None
     # The classifier routes from Balanced: an uncertain route never falls back outside the
     # tiers.
@@ -1948,6 +1955,26 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
             repo_instructions = await _resolve_repo_custom_instructions(
                 await _resolve_prompt_default_repo(cfg)
             )
+    indexed_thread = await _timed(thread_id, "factory.indexed_thread", THREADS.get(thread_id))
+    indexed_settings = (
+        indexed_thread.metadata.get(THREAD_SETTINGS_KEY) if indexed_thread is not None else None
+    )
+    tool_mode = thread_settings.get("tool_mode")
+    if isinstance(indexed_settings, dict):
+        tool_mode = normalize_thread_settings(indexed_settings)[0].get("tool_mode")
+    if (
+        indexed_settings is None
+        and new_thread
+        and ENV.TOOL_MODE_EXPERIMENT.get_bool(default=True)
+        and (config.get("metadata") or {}).get("human_input") is True
+        and cfg.source
+        in {"dashboard", "web", "slack", "github", "github_issue", "linear", "claude_code"}
+        and not RoutingArm.automated(cfg)
+        and not cfg.eval
+        and not task_coordination.is_worker
+    ):
+        tool_mode = RoutingArm.tool_mode(thread_id)
+    surface.tool_mode = tool_mode
     # Stored before the Fable gate so a deployment-wide toggle still applies on
     # every run rather than being frozen into the thread.
     resolved_settings: ThreadSettings = {
@@ -1962,6 +1989,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
             for route, (routed_model_id, effort) in routing_defaults.items()
         },
         "repo_instructions": repo_instructions,
+        "tool_mode": tool_mode,
     }
     if settings_changed or {**thread_settings, **resolved_settings} != thread_settings:
         async with aphase(thread_id, "factory.store_settings"):
@@ -2009,7 +2037,9 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     configurable["resolved_agent_effort"] = profile_effort
 
     # Its own span (``factory.mcp_tools``) starts once the credential scope is known.
-    mcp_tools = await _timed(thread_id, "factory.mcp_wait", mcp_tools_task)
+    mcp_tools = await BotTools.for_run(
+        await _timed(thread_id, "factory.mcp_wait", mcp_tools_task), cfg
+    )
     if cfg.source == "incidents_agent":
         # Status-page updates publish to customers; a kickoff run only researches.
         mcp_tools = mcp_tools.without("status_page_update")
@@ -2027,7 +2057,6 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         slack_search,
         slack_breakout_thread,
     ]
-    indexed_thread = await _timed(thread_id, "factory.indexed_thread", THREADS.get(thread_id))
     recovery_thread = (
         indexed_thread is not None and indexed_thread.metadata.get("merge_queue_recovery") is True
     )
@@ -2043,10 +2072,12 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
             ()
             if cfg.local_access_bridge_id
             else (
+                local_ls,
                 local_read_file,
                 local_write_file,
                 local_execute,
                 local_import_file,
+                local_export_file,
                 upload_session,
             )
         ),
@@ -2272,7 +2303,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         )
     ]
     surface.dynamic = dynamic_tool_middleware
-    surface.code_mode = True
+    surface.code_mode = tool_mode != "traditional"
     surface.always_offered = {
         _registered_tool_name(tool): tool
         for tool in apply_tool_descriptions(ALWAYS_OFFERED_TOOLS, _tool_description_values())

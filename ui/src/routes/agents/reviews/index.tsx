@@ -4,6 +4,7 @@ import { Text } from "@langchain/macaw-components/Text"
 import { createFileRoute, redirect } from "@tanstack/react-router"
 import { useEffect } from "react"
 
+import { SidebarUpdateControl } from "@/components/SidebarUpdateControl"
 import { useContextReturn } from "@/lib/contextNavigation"
 import { pageTitle } from "@/lib/pageTitle"
 import { useSession } from "@/lib/session"
@@ -118,7 +119,7 @@ function ReviewsPage() {
   const header = isDesktop ? (
     <div
       data-desktop-drag-region=""
-      className="flex h-11 shrink-0 items-center gap-space-3 border-b border-muted pr-space-3 pl-[80px] [.desktop-fullscreen_&]:pl-space-3 [.version-mismatch_&]:pl-space-3"
+      className="flex h-11 shrink-0 items-center gap-space-3 border-b border-muted pr-space-3 pl-[80px] [.desktop-fullscreen_&]:pl-space-3"
     >
       {back}
       <div className="flex items-center gap-space-3 max-lg:hidden">
@@ -128,19 +129,25 @@ function ReviewsPage() {
       <div className="flex-1" />
       <ReviewTabs />
       <div className="flex-1" />
+      <SidebarUpdateControl compact />
       <OpenPullRequestInput className="min-w-24 shrink" />
     </div>
   ) : (
-    <div className="flex flex-wrap items-center gap-space-3">
-      {back}
-      {heading}
+    <header className="flex flex-col gap-space-4">
+      <div className="flex flex-wrap items-center justify-between gap-space-4">
+        <div className="flex items-center gap-space-3">
+          {back}
+          <span aria-hidden className="h-5 border-l border-muted" />
+          {heading}
+        </div>
+        <div className="flex items-center gap-space-2">
+          <SidebarUpdateControl />
+          <OpenPullRequestInput />
+          <ReviewBookmarklet />
+        </div>
+      </div>
       <ReviewTabs />
-      <OpenPullRequestInput />
-      <ReviewBookmarklet />
-      <span className="hidden text-xs text-secondary lg:inline">
-        Drag to your bookmarks bar
-      </span>
-    </div>
+    </header>
   )
 
   return (
@@ -154,7 +161,7 @@ function ReviewsPage() {
       >
         <div
           className={cn(
-            "mx-auto flex min-h-0 w-full flex-1 flex-col",
+            "mx-auto flex min-h-0 w-full flex-1 flex-col gap-space-6",
             !selection && "max-w-6xl"
           )}
         >

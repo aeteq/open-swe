@@ -6,6 +6,7 @@ from langgraph.config import get_config
 from openswe.audit_logs.tools import audit_tool
 from openswe.dashboard.agent_overrides import resolve_github_login
 from openswe.proactivity.proactivity_engine import OfferRefused, ProactivityEngine
+from openswe.schedules.store import TriggerConfig
 from openswe.tools.access import Policy, access, ack
 from openswe.utils.json_types import as_json_object
 
@@ -15,7 +16,9 @@ _OWN_PRIVATE_THREAD = Policy(trusted="private", actor="owner", sole=ack(), direc
 @audit_tool()
 @access(_OWN_PRIVATE_THREAD)
 async def accept_proactive_offer(
-    playbook: str, details: str = "", cron: str | None = None, timezone: str = "UTC"
+    subject: str,
+    details: str,
+    triggers: list[TriggerConfig],
 ) -> dict[str, object]:
     """Implement the `accept_proactive_offer` tool."""
     config = get_config()
@@ -25,7 +28,7 @@ async def accept_proactive_offer(
     if engine is None:
         return {"ok": False, "error": "Proactivity is not on for this person here"}
     try:
-        automation = await engine.accepted(playbook, details=details, cron=cron, timezone=timezone)
+        automation = await engine.accepted(subject=subject, details=details, triggers=triggers)
     except OfferRefused as exc:
         return {"ok": False, "error": str(exc)}
     except HTTPException as exc:

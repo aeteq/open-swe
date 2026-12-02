@@ -3,12 +3,23 @@
 import asyncio
 import logging
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
+from runtime_api.models import (
+    DEFAULT_REVIEW_SCOUT_MODEL,
+    DEFAULT_ROUTING_BALANCED_MODEL,
+    DEFAULT_ROUTING_FAST_MODEL,
+    DEFAULT_ROUTING_PERFORMANCE_MODEL,
+)
+from runtime_api.models import (
+    DEFAULT_THREAD_TITLE_MODEL as _DEFAULT_THREAD_TITLE_MODEL,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openswe.audit_logs.context import current_audit_log
@@ -33,12 +44,13 @@ from openswe.utils.time import now_iso
 
 logger = logging.getLogger(__name__)
 
+_run_settings: ContextVar[Settings | None] = ContextVar("run_settings", default=None)
+
 # Cap the guidelines so a runaway value can't dominate the reviewer
 # prompt. Generous enough for a detailed policy, small enough to stay bounded.
 ORG_GUIDELINES_MAX_CHARS = 10_000
-DEFAULT_THREAD_TITLE_MODEL = "openai:gpt-6-luna"
-DEFAULT_THREAD_TITLE_REASONING_EFFORT = "low"
-REVIEW_SCOUT_FALLBACK_MODEL = ("openai:gpt-6.1-sol", "medium")
+DEFAULT_THREAD_TITLE_MODEL, DEFAULT_THREAD_TITLE_REASONING_EFFORT = _DEFAULT_THREAD_TITLE_MODEL
+REVIEW_SCOUT_FALLBACK_MODEL = DEFAULT_REVIEW_SCOUT_MODEL
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DOMAIN = re.compile(rf"(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})+")
 # An MCP connection's name, then the name of a tool on its server.
@@ -392,12 +404,12 @@ def _default_settings() -> dict[str, Any]:
         "default_agent_reasoning_effort": fallback_effort,
         "default_agent_subagent_model": fallback_model,
         "default_agent_subagent_reasoning_effort": fallback_effort,
-        "default_agent_routing_fast_model": "openai:gpt-6.1-sol",
-        "default_agent_routing_fast_reasoning_effort": "medium",
-        "default_agent_routing_balanced_model": "openai:gpt-6.1-sol",
-        "default_agent_routing_balanced_reasoning_effort": "medium",
-        "default_agent_routing_performance_model": "anthropic:claude-opus-5-5",
-        "default_agent_routing_performance_reasoning_effort": "high",
+        "default_agent_routing_fast_model": DEFAULT_ROUTING_FAST_MODEL[0],
+        "default_agent_routing_fast_reasoning_effort": DEFAULT_ROUTING_FAST_MODEL[1],
+        "default_agent_routing_balanced_model": DEFAULT_ROUTING_BALANCED_MODEL[0],
+        "default_agent_routing_balanced_reasoning_effort": DEFAULT_ROUTING_BALANCED_MODEL[1],
+        "default_agent_routing_performance_model": DEFAULT_ROUTING_PERFORMANCE_MODEL[0],
+        "default_agent_routing_performance_reasoning_effort": DEFAULT_ROUTING_PERFORMANCE_MODEL[1],
         "default_repo": _env_default_repo(),
         "default_reviewer_model": fallback_model,
         "default_reviewer_reasoning_effort": fallback_effort,
@@ -475,7 +487,7 @@ async def get_instance_settings() -> Settings:
 
 async def get_settings() -> Settings:
     """The global defaults used by every run."""
-    return await get_instance_settings()
+    return Settings.current() or await get_instance_settings()
 
 
 def _record_values(update: SettingsUpdate) -> dict[str, Any]:
@@ -570,6 +582,19 @@ class Settings(Mapping[str, Any]):
 
     def __init__(self, values: Mapping[str, Any]) -> None:
         self._values = dict(values)
+
+    @staticmethod
+    def current() -> Settings | None:
+        return _run_settings.get()
+
+    @contextmanager
+    def bind(self) -> Generator[None]:
+        """Keep catalog decisions and their trace snapshot on the same defaults."""
+        token = _run_settings.set(self)
+        try:
+            yield
+        finally:
+            _run_settings.reset(token)
 
     @staticmethod
     async def load(*, session: AsyncSession) -> Settings:

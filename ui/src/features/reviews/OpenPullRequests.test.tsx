@@ -234,6 +234,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   vi.resetAllMocks()
   // useRepos seeds its query from localStorage, so leftovers would otherwise
   // supply repository options to the next test.
@@ -256,6 +257,15 @@ const searchRepos = (text: string) =>
     screen.getByRole("combobox", { name: "Filter by repository" }),
     { target: { value: text } }
   )
+
+const chooseSort = async (choice: string) => {
+  fireEvent.keyDown(screen.getByRole("button", { name: /^Sort by/ }), {
+    key: "Enter",
+  })
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: choice }))
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
+}
 
 describe("My PRs", () => {
   it("does not offer a fix while the associated thread is running", async () => {
@@ -541,6 +551,72 @@ describe("My PRs", () => {
       )
     }
   )
+
+  it("enables auto-merge without resolving conversations even when checks pass", async () => {
+    vi.mocked(api.openPullRequests).mockResolvedValue({
+      ...payload,
+      pullRequests: [
+        pull(1, {
+          unresolvedThreads: 2,
+          conversationResolutionRequired: true,
+        }),
+      ],
+    })
+    const actual =
+      await vi.importActual<typeof import("@/lib/api")>("@/lib/api")
+    let finish!: (result: Response) => void
+    const fetch = vi.fn<typeof globalThis.fetch>(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    vi.stubGlobal("fetch", fetch)
+    vi.mocked(api.mergePullRequest).mockImplementation(
+      actual.api.mergePullRequest
+    )
+    mount()
+    const card = (await screen.findByText("Change 1")).closest("li")!
+    await chooseMergeMethod(1, "Squash merge")
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Squash and merge" })
+    )
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Enable auto-merge without resolving",
+      })
+    )
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/repos/acme/app/pulls/1/action"),
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            action: "enable-auto-merge",
+            sha: "a".repeat(40),
+            merge_method: "squash",
+          }),
+        })
+      )
+    )
+    expect(within(card).queryByText(/^Merged ·/)).toBeNull()
+    expect(
+      within(card).getByRole("button", { name: "Enabling auto-merge…" })
+    ).toBeTruthy()
+    finish(
+      Response.json({
+        action: "enable-auto-merge",
+        done: true,
+        auto_merge: true,
+      })
+    )
+    expect(
+      await within(card).findByRole("button", { name: "Disable auto-merge" })
+    ).toBeTruthy()
+    expect(within(card).queryByText(/^Merged ·/)).toBeNull()
+    expect(within(card).getByText("2 unresolved conversations")).toBeTruthy()
+  })
 
   it.each([
     ["Squash merge", "Squash and merge", "squash", false, 0],
@@ -1117,7 +1193,7 @@ describe("My PRs", () => {
     for (const name of ["PR", "Pull request", "Diffstat"]) {
       expect(screen.queryByRole("button", { name })).toBeNull()
     }
-    fireEvent.click(screen.getByRole("button", { name: /Created/ }))
+    await chooseSort("Oldest first")
     await waitFor(() =>
       expect(api.openPullRequests).toHaveBeenCalledWith(
         "",
@@ -1127,7 +1203,7 @@ describe("My PRs", () => {
         "mine"
       )
     )
-    fireEvent.click(screen.getByRole("button", { name: /Created/ }))
+    await chooseSort("Newest first")
     await waitFor(() =>
       expect(api.openPullRequests).toHaveBeenCalledWith(
         "",
@@ -1137,12 +1213,12 @@ describe("My PRs", () => {
         "mine"
       )
     )
-    fireEvent.click(screen.getByRole("button", { name: /Last updated/ }))
+    await chooseSort("Last updated")
     await waitFor(() =>
       expect(api.openPullRequests).toHaveBeenCalledWith(
         "",
         "updatedAt",
-        "asc",
+        "desc",
         1,
         "mine"
       )
@@ -1152,7 +1228,8 @@ describe("My PRs", () => {
   it("restores the user's last sort when returning without URL filters", async () => {
     const first = mount()
     await screen.findByText("Change 1")
-    fireEvent.click(screen.getByRole("button", { name: /Last updated/ }))
+    await chooseSort("Last updated")
+    await chooseSort("Oldest first")
     await waitFor(() =>
       expect(api.openPullRequests).toHaveBeenLastCalledWith(
         "",

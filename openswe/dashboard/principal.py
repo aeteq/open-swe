@@ -90,6 +90,7 @@ class DashboardPrincipal:
             "skills",
             "notifications",
             "schedules",
+            "proactivity",
             "github/login",
             "github/desktop/exchange",
             "slack/login",

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { AgentsApiError } from "@/features/agents/lib/api"
 import type { AgentStream } from "@/features/agents/lib/stream/connection"
 import type { RunAcceptance } from "@/features/agents/lib/stream/runAcceptance"
-import { startRun as postRunStart } from "@/features/agents/lib/transcript/api"
+import { startRun as postRunStart } from "@/features/agents/lib/runs/api"
 import { useAgentStreamSource } from "./useAgentStreamSource"
 
 const accepted = vi.fn<() => Promise<RunAcceptance>>()
@@ -50,10 +50,8 @@ vi.mock("@langchain/react", () => ({
 vi.mock("./useCancelRun", () => ({ useCancelRun: () => vi.fn() }))
 const session = { data: { login: "alice", user_id: "u-alice" } }
 vi.mock("@/lib/session", () => ({ useSession: () => session }))
-vi.mock("@/features/agents/lib/transcript/api", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("@/features/agents/lib/transcript/api")
-  >()),
+vi.mock("@/features/agents/lib/runs/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/agents/lib/runs/api")>()),
   startRun: vi.fn(),
 }))
 
@@ -123,6 +121,26 @@ it("drops only the viewer's own queued runs after a stop when the runs can't be 
   await result.current.settleQueue()
 
   expect(queue.cancel.mock.calls).toEqual([["mine"]])
+})
+
+it("shows a follow-up the live run took in the conversation only, not also as queued", () => {
+  const queued = (id: string) => ({
+    id,
+    runId: id,
+    createdAt: new Date(2_000),
+    values: { messages: [{ id: `${id}-message`, content: "Also X" }] },
+  })
+  queue.entries = [queued("taken"), queued("waiting")]
+  stream.messages = [
+    new HumanMessage({ id: "ask", content: "Fix it" }),
+    new HumanMessage({ id: "taken-message", content: "Also X" }),
+  ]
+  const { result } = renderHook(() => useAgentStreamSource("thread-1"))
+
+  expect(result.current.queued.map((turn) => turn.turnId)).toEqual(["waiting"])
+  expect(
+    result.current.messages.filter((message) => message.id === "taken-message")
+  ).toHaveLength(1)
 })
 
 const error = new Error("Run failed")

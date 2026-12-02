@@ -19,6 +19,7 @@ import shlex
 import signal
 import tarfile
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -33,6 +34,13 @@ from harbor.agents.options import AgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.environments.langsmith import LangSmithEnvironment
 from harbor.models.agent.context import AgentContext
+from langsmith.sandbox import (
+    ResourceCreationError,
+    ResourceNotFoundError,
+    ResourceTimeoutError,
+    SandboxClient,
+    SandboxClientError,
+)
 from pydantic import Field
 
 
@@ -68,7 +76,7 @@ class RobinSandbox(LangSmithEnvironment):
     it didn't create. The sandbox API only takes labels at creation."""
 
     LABELS: ClassVar[dict[str, str]] = {"robin.external": "true"}
-    # Harbor 0.24's grace on a command's own timeout before it gives up waiting.
+    # Harbor's grace on a command's own timeout before it gives up waiting.
     EXEC_TIMEOUT_GRACE_SECONDS = 10
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -126,6 +134,11 @@ class RobinSandbox(LangSmithEnvironment):
     # gets less CPU or memory than it declared.
     MIN_MEM_BYTES_PER_VCPU: ClassVar[int] = 2 * 1024**3
     MAX_MEM_BYTES_PER_VCPU: ClassVar[int] = 6 * 1024**3
+    # Stale provisioning marks a sandbox `stopped`, and nothing in recovery restarts it. Treat
+    # `stopped` and `deleting` alongside `failed` as terminal rather than polling until timeout.
+    TERMINAL_RECOVERY_STATUSES: ClassVar[frozenset[str]] = frozenset(
+        {"failed", "stopped", "deleting"}
+    )
 
     @override
     def _create_sandbox_payload(self, snapshot_name: str | None) -> dict[str, object]:
@@ -140,72 +153,138 @@ class RobinSandbox(LangSmithEnvironment):
                 ) // self.MAX_MEM_BYTES_PER_VCPU
         return payload
 
-    # Harbor 0.24's `_create_sandbox`, plus `labels`; Harbor has no option for them.
+    # Harbor's `_create_sandbox`, with `_post_sandbox` adding `labels`; Harbor has no option for
+    # them. Harbor 0.27 adopts the sandbox on a 409 too, but waits out its whole startup timeout on
+    # one that stopped and leaves it behind; this fails fast and deletes it. The SDK
+    # resends a create that got a 502-504, and when the first one went through anyway, the resend
+    # gets a 409 for the name. The name is this trial's own, so the sandbox that holds it is the
+    # one the first request made, with the same payload: it's reused once ready. One that never
+    # gets ready is deleted, and the trial fails as though the first create had; a new one can't
+    # take the name until the deletion finishes.
     @override
     def _create_sandbox(self, snapshot_name: str | None) -> object:
-        payload = self._create_sandbox_payload(snapshot_name)
         client = self._create_sandbox_client()
+        started_at = time.monotonic()
         try:
-            return client.create_sandbox(
-                snapshot_id=payload.get("snapshot_id"),
-                snapshot_name=payload.get("snapshot_name"),
-                name=payload["name"],
-                timeout=self._startup_timeout_seconds,
-                idle_ttl_seconds=payload["idle_ttl_seconds"],
-                delete_after_stop_seconds=payload["delete_after_stop_seconds"],
-                vcpus=payload.get("vcpus"),
-                mem_bytes=payload.get("mem_bytes"),
-                fs_capacity_bytes=payload.get("fs_capacity_bytes"),
-                proxy_config=payload.get("proxy_config"),
-                labels=self.LABELS,
-                headers=self._langsmith_client_headers(),
+            try:
+                return self._post_sandbox(client, self._create_sandbox_payload(snapshot_name))
+            except SandboxClientError as error:
+                # The SDK raises its base error for a 409 on create; its subclasses are other failures.
+                if type(error) is not SandboxClientError:
+                    raise
+                headers = self._langsmith_client_headers()
+                status = self._get_existing_sandbox_status(client, headers)
+                if status is None:
+                    raise
+            self.logger.warning(
+                "LangSmith sandbox %s already exists: a resent create request found the one the "
+                "first made. Reusing it once it's ready.",
+                self._sandbox_name,
             )
+            deadline = started_at + self._recovery_timeout_seconds()
+            try:
+                return self._wait_for_existing_sandbox(
+                    client, initial_status=status, deadline=deadline, headers=headers
+                )
+            except (ResourceCreationError, ResourceTimeoutError):
+                self._delete_abandoned_sandbox(client, headers)
+                raise
         finally:
             client.close()
 
-    # Harbor 0.24's `_run_sandbox_command`, except that a dropped connection doesn't kill the
-    # command: Harbor's `kill_on_disconnect=True` cut verifiers off mid-run, leaving no reward
-    # file. The handle reconnects to the command instead, and its own timeout still bounds it.
+    def _recovery_timeout_seconds(self) -> float:
+        timeout = float(self._startup_timeout_seconds)
+        build_timeout = getattr(getattr(self, "task_env_config", None), "build_timeout_sec", None)
+        if isinstance(build_timeout, (int, float)) and build_timeout > 0:
+            # Stay inside Harbor's environment-start timeout so failed recovery can delete the
+            # sandbox before Harbor cancels start() and orphans this worker thread.
+            timeout = min(timeout, max(1.0, float(build_timeout) - self.EXEC_TIMEOUT_GRACE_SECONDS))
+        return timeout
+
+    def _get_existing_sandbox_status(
+        self, client: SandboxClient, headers: dict[str, str] | None
+    ) -> object | None:
+        try:
+            return client.get_sandbox_status(self._sandbox_name, headers=headers)
+        except ResourceNotFoundError:
+            return None
+
+    def _wait_for_existing_sandbox(
+        self,
+        client: SandboxClient,
+        *,
+        initial_status: object,
+        deadline: float,
+        headers: dict[str, str] | None,
+    ) -> object:
+        poll_interval = float(getattr(self, "_poll_interval_seconds", 1.0))
+        status = initial_status
+        while True:
+            state = getattr(status, "status", None)
+            if state == "ready":
+                return client.get_sandbox(self._sandbox_name, headers=headers)
+            if state in self.TERMINAL_RECOVERY_STATUSES:
+                message = getattr(status, "status_message", None)
+                raise ResourceCreationError(
+                    message
+                    or f"Sandbox '{self._sandbox_name}' entered {state!r} during provisioning",
+                    resource_type="sandbox",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ResourceTimeoutError(
+                    f"Sandbox '{self._sandbox_name}' not ready within recovery deadline",
+                    resource_type="sandbox",
+                    last_status=state,
+                )
+            time.sleep(min(poll_interval, remaining))
+            status = client.get_sandbox_status(self._sandbox_name, headers=headers)
+
+    def _delete_abandoned_sandbox(
+        self, client: SandboxClient, headers: dict[str, str] | None
+    ) -> None:
+        try:
+            client.delete_sandbox(self._sandbox_name, headers=headers)
+        except ResourceNotFoundError:
+            return
+        except SandboxClientError as error:
+            self.logger.warning(
+                "Failed to delete unready LangSmith sandbox %s: %s",
+                self._sandbox_name,
+                error,
+            )
+
+    @override
+    def _post_sandbox(self, client: SandboxClient, payload: dict[str, object]) -> object:
+        return client.create_sandbox(
+            snapshot_id=payload.get("snapshot_id"),
+            snapshot_name=payload.get("snapshot_name"),
+            name=payload["name"],
+            timeout=self._startup_timeout_seconds,
+            idle_ttl_seconds=payload["idle_ttl_seconds"],
+            delete_after_stop_seconds=payload["delete_after_stop_seconds"],
+            vcpus=payload.get("vcpus"),
+            mem_bytes=payload.get("mem_bytes"),
+            fs_capacity_bytes=payload.get("fs_capacity_bytes"),
+            proxy_config=payload.get("proxy_config"),
+            labels=self.LABELS,
+            headers=self._langsmith_client_headers(),
+        )
+
+    # Forwards the SDK's reconnect logs into the trial's log while a command runs.
     @override
     async def _run_sandbox_command(
-        self, command: str, *, cwd: str | None, env: dict[str, str] | None, timeout_sec: int
+        self,
+        command: str,
+        *,
+        cwd: str | None,
+        env: dict[str, str] | None,
+        timeout_sec: int,
+        user: str | None = None,
     ) -> object:
-        client = self._create_async_sandbox_client()
-        try:
-            sandbox = self._async_sandbox_from_state(client)
-            with _TrialLogForwarder.capture(self.logger):
-                async with asyncio.timeout(
-                    None if timeout_sec <= 0 else timeout_sec + self.EXEC_TIMEOUT_GRACE_SECONDS
-                ):
-                    handle = await sandbox.run(
-                        command,
-                        timeout=timeout_sec,
-                        cwd=cwd,
-                        env=env,
-                        idle_timeout=-1,
-                        kill_on_disconnect=False,
-                        ttl_seconds=max(600, timeout_sec + 60),
-                        headers=self._langsmith_client_headers(),
-                        wait=False,
-                    )
-                    # The result is read in a task of its own, so a cancelled wait leaves the
-                    # command's stream open to carry the kill: closing it no longer kills the command.
-                    result = asyncio.ensure_future(handle.result)
-                    try:
-                        return await asyncio.shield(result)
-                    except BaseException:
-                        await self._bounded_command_cleanup(
-                            handle.kill(), "Failed to kill abandoned LangSmith sandbox command"
-                        )
-                        result.cancel()
-                        await self._bounded_command_cleanup(
-                            asyncio.gather(result, return_exceptions=True),
-                            "Failed to stop reading an abandoned LangSmith sandbox command",
-                        )
-                        raise
-        finally:
-            await self._bounded_command_cleanup(
-                client.aclose(), "Failed to close LangSmith async sandbox client"
+        with _TrialLogForwarder.capture(self.logger):
+            return await super()._run_sandbox_command(
+                command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
             )
 
 
@@ -241,14 +320,14 @@ class RobinAgent(BaseAgent):
     options_model = RobinOptions
 
     RELEASES = "https://github.com/langchain-ai/open-swe/releases/download"
-    # The first build with `--sandbox`, which attaches an external sandbox.
-    PINNED_VERSION = "0.3.20-nightly.20261119232528"
-    # robin-SHA256SUMS of desktop-v0.3.20-nightly.20261119232528.
+    # The first build with `--metadata`, which tags each run with its Harbor job, trial, and task.
+    PINNED_VERSION = "0.3.21-nightly.20261201161749"
+    # robin-SHA256SUMS of desktop-v0.3.21-nightly.20261201161749.
     PINNED_SHA256: ClassVar[dict[str, str]] = {
-        "darwin-arm64": "9d7fd91043ff42499bfbd04095b7e67006951a4747c40f591f3d7494cba3fb31",
-        "darwin-x64": "9e97166f677f08600ed3e3fdeb29e722216872c9fcd88c71d261922b14b6ecde",
-        "linux-arm64": "2758ab564e48a9a6dd98b99e440caac5d6415dccc7ab89a3875a0728ef5d96e7",
-        "linux-x64": "1c9780d067c87b7d90b78ba23dabfffda7e41becbc98794a093bfbb2daec8943",
+        "darwin-arm64": "55edb7f5cd2172c7675c39e70cec51b1161eb620133038e484bac066d669d2f2",
+        "darwin-x64": "a7dfbc9825c5b0a228df9277310de33289fb96e79cf3372ace986ebb95372dbb",
+        "linux-arm64": "d73e3f0cd88324d436499e6fa753c16374ba9ec6e0d31c563b1657b40e62b6a2",
+        "linux-x64": "53d8faa5ecab9e8e5e950ececfdb96011d709af212187ffa3b3c8d9a6fda27f3",
     }
     ARCHES: ClassVar[dict[str, str]] = {
         "x86_64": "x64",
@@ -280,6 +359,8 @@ class RobinAgent(BaseAgent):
 
     # One download per Harbor process, shared by its trials.
     _binary: ClassVar[dict[str, Path]] = {}
+    # Whether each downloaded CLI takes `--metadata`, which releases before it reject.
+    _takes_metadata: ClassVar[dict[Path, bool]] = {}
     _download_lock: ClassVar[asyncio.Lock | None] = None
 
     options: RobinOptions
@@ -437,6 +518,30 @@ class RobinAgent(BaseAgent):
         if check.returncode != 0:
             raise RuntimeError(f"robin auth status failed: {output.decode().strip()[-500:]}")
 
+    async def takes_metadata(self, robin: Path) -> bool:
+        if (known := self._takes_metadata.get(robin)) is None:
+            usage = await asyncio.create_subprocess_exec(
+                str(robin),
+                "--help",
+                env=self.cli_env(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            output, _ = await usage.communicate()
+            known = self._takes_metadata[robin] = b"--metadata" in output
+        return known
+
+    @staticmethod
+    def run_metadata(environment: RobinSandbox) -> dict[str, str]:
+        """What the run's traces are tagged with, so one job's or task's runs filter apart:
+        `and(eq(metadata_key, "eval_job"), eq(metadata_value, "<job>"))`."""
+        trial_dir = environment.trial_paths.trial_dir
+        return {
+            "eval_job": trial_dir.parent.name,
+            "eval_trial": trial_dir.name,
+            "eval_task": environment.environment_name,
+        }
+
     async def workdir(self, environment: BaseEnvironment) -> str:
         """The option, or the directory a command starts in: the image's WORKDIR."""
         if self.options.workdir:
@@ -463,7 +568,8 @@ class RobinAgent(BaseAgent):
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
         assert isinstance(environment, RobinSandbox)
-        argv = [str(await self.binary()), "run"]
+        robin = await self.binary()
+        argv = [str(robin), "run"]
         if self.thread_id is not None:
             # The thread keeps its sandbox, so a follow-up names only the thread.
             argv += ["--thread", self.thread_id]
@@ -476,6 +582,9 @@ class RobinAgent(BaseAgent):
             ]
         if model := await self.robin_model():
             argv += ["--model", model, "--effort", str(self.options.effort)]
+        if await self.takes_metadata(robin):
+            for key, value in self.run_metadata(environment).items():
+                argv += ["--metadata", f"{key}={value}"]
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         stdout_path = self.logs_dir / self.STDOUT
         stderr_path = self.logs_dir / self.STDERR

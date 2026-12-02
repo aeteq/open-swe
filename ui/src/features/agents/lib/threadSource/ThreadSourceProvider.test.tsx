@@ -3,7 +3,10 @@ import { cleanup, render, screen, act } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { useState } from "react"
 
-import { setUseStreamPreference } from "@/lib/streamPreference"
+import {
+  THREAD_SOURCE_STORAGE_KEY,
+  setThreadSourcePreference,
+} from "@/lib/threadSourcePreference"
 import {
   ThreadSourceProvider,
   useThreadSource,
@@ -15,9 +18,24 @@ const hydrate = vi.hoisted(() => vi.fn(() => Promise.resolve()))
 vi.mock("./useAgentStreamSource", () => ({
   useAgentStreamSource: () => ({ kind: "stream", stream: { hydrate } }),
 }))
-vi.mock("./useTranscriptSource", () => ({
-  useTranscriptSource: () => ({ kind: "transcript" }),
+vi.mock("./useRuntimeTranscriptSource", () => ({
+  useRuntimeTranscriptSource: () => ({ kind: "use_transcript" }),
 }))
+
+function Conversation() {
+  return <div>{useThreadSource().kind}</div>
+}
+
+function mountedSource(): string {
+  render(
+    <ThreadSourceProvider threadId="thread">
+      <Conversation />
+    </ThreadSourceProvider>
+  )
+  const kind = screen.getByText(/^(stream|use_transcript)$/).textContent!
+  cleanup()
+  return kind
+}
 
 afterEach(() => {
   cleanup()
@@ -42,7 +60,7 @@ it("reads a stream source's thread again in place when refreshed", () => {
     )
   }
   render(
-    <ThreadSourceProvider threadId="thread" transcript={false}>
+    <ThreadSourceProvider threadId="thread">
       <Review />
     </ThreadSourceProvider>
   )
@@ -54,22 +72,53 @@ it("reads a stream source's thread again in place when refreshed", () => {
   expect(hydrate).toHaveBeenCalledOnce()
 })
 
-it("opens a recorded thread through SDK streaming by default, and switches it to the transcript and back without changing its UI", () => {
-  function Conversation() {
-    return <div>{useThreadSource().kind}</div>
-  }
-  const view = (transcript: boolean) => (
-    <ThreadSourceProvider threadId="thread" transcript={transcript}>
+it.each<{ stored: Record<string, string>; mounted: string }>([
+  { stored: {}, mounted: "stream" },
+  { stored: { [THREAD_SOURCE_STORAGE_KEY]: "stream" }, mounted: "stream" },
+  {
+    stored: { [THREAD_SOURCE_STORAGE_KEY]: "use_transcript" },
+    mounted: "use_transcript",
+  },
+  // The retired Robin transcript, and any other unknown value, open on useStream.
+  { stored: { [THREAD_SOURCE_STORAGE_KEY]: "transcript" }, mounted: "stream" },
+  {
+    stored: { [THREAD_SOURCE_STORAGE_KEY]: "runtime_transcript" },
+    mounted: "stream",
+  },
+])("with $stored stored, mounts $mounted", ({ stored, mounted }) => {
+  for (const [key, value] of Object.entries(stored))
+    window.localStorage.setItem(key, value)
+
+  expect(mountedSource()).toBe(mounted)
+  expect(window.localStorage.getItem(THREAD_SOURCE_STORAGE_KEY)).toBe(
+    THREAD_SOURCE_STORAGE_KEY in stored ? mounted : null
+  )
+})
+
+it("switches between sources and back without changing its UI", () => {
+  render(
+    <ThreadSourceProvider threadId="thread">
       <Conversation />
     </ThreadSourceProvider>
   )
-  const rendered = render(view(true))
   expect(screen.getByText("stream")).toBeTruthy()
-  act(() => setUseStreamPreference(false))
-  expect(screen.getByText("transcript")).toBeTruthy()
-  act(() => setUseStreamPreference(true))
+  act(() => setThreadSourcePreference("use_transcript"))
+  expect(screen.getByText("use_transcript")).toBeTruthy()
+  act(() => setThreadSourcePreference("stream"))
   expect(screen.getByText("stream")).toBeTruthy()
-  act(() => setUseStreamPreference(false))
-  rendered.rerender(view(false))
-  expect(screen.getByText("stream")).toBeTruthy()
+})
+
+it("follows a change made in another tab", () => {
+  render(
+    <ThreadSourceProvider threadId="thread">
+      <Conversation />
+    </ThreadSourceProvider>
+  )
+  act(() => {
+    window.localStorage.setItem(THREAD_SOURCE_STORAGE_KEY, "use_transcript")
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: THREAD_SOURCE_STORAGE_KEY })
+    )
+  })
+  expect(screen.getByText("use_transcript")).toBeTruthy()
 })
