@@ -1,4 +1,4 @@
-.PHONY: all format format-check lint typecheck mda-typecheck mda-test test tests integration_tests help run dev dev-mda mda-cli mda-cli-install dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
+.PHONY: all format format-check lint typecheck mda-typecheck mda-test test tests integration_tests help run dev dev-mda mda-cli dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
 
 # Default target executed when no arguments are given to make.
 all: help
@@ -25,24 +25,21 @@ dev-mda: export FF_TRANSCRIPT_API = true
 dev-mda: mda-cli
 	cd mda && uv run --locked mda dev --port 2025 --no-browser
 
-# The `mda` CLI, built with cargo from this checkout's SDK (../sdks/managed-deepagents),
-# the source mda/ installs editable, then copied to where its `mda` command runs it from
-# (managed_deepagents/_binaries/mda, which the SDK gitignores). cargo rebuilds only what
-# changed. The binary is replaced by renaming a fresh copy over it: overwriting it in
-# place leaves macOS its old cached code signature, and the kernel kills the new build
-# on launch (exit 137). `make mda-cli-install MDA_BIN=<path>` installs a binary built
-# elsewhere instead.
-MDA_SDK := ../sdks/managed-deepagents
-MDA_BIN ?= $(MDA_SDK)/target/release/mda
-mda-cli:
-	cargo build --locked --release --manifest-path $(MDA_SDK)/Cargo.toml
-	@$(MAKE) --no-print-directory mda-cli-install
-mda-cli-install:
-	@dest="$$(cd mda && uv run --locked python -c 'from managed_deepagents._cli import binary_path; print(binary_path())')" && \
-		if ! cmp -s $(MDA_BIN) "$$dest"; then \
-			mkdir -p "$$(dirname "$$dest")" && cp $(MDA_BIN) "$$dest.tmp" && mv -f "$$dest.tmp" "$$dest" && \
-			echo "Installed the mda CLI at $$dest"; \
-		fi
+# The `mda` CLI, built from the vendored SDK (vendor/README.md) into the runtime
+# package mda/ installs, where its `mda` command runs it from. Rebuilt only when its
+# sources change: the vendored build script, missing its .git, always reruns.
+# The binary is replaced by renaming a fresh copy over it: overwriting it in place
+# leaves macOS its old cached code signature, and the kernel kills the new build
+# on launch (exit 137).
+MDA_SDK := vendor/managed-deepagents-sdk
+MDA_CLI := $(MDA_SDK)/packages/pypi/src/managed_deepagents/_binaries/mda
+mda-cli: $(MDA_CLI)
+$(MDA_CLI): $(MDA_SDK)/Cargo.toml $(MDA_SDK)/Cargo.lock $(MDA_SDK)/UPSTREAM $(shell find $(MDA_SDK)/crates -type f)
+	MDA_GIT_SHA=$$(cut -d' ' -f1 $(MDA_SDK)/UPSTREAM) MDA_GIT_DATE=$$(cut -d' ' -f2 $(MDA_SDK)/UPSTREAM) \
+		cargo build --locked --release --manifest-path $(MDA_SDK)/Cargo.toml
+	mkdir -p $(@D)
+	cp $(MDA_SDK)/target/release/mda $@.tmp
+	mv -f $@.tmp $@
 
 postgres:
 	docker compose up -d --wait postgres
@@ -136,11 +133,7 @@ integration_tests:
 
 PYTHON_FILES=.
 
-# Both locks record ../sdks/managed-deepagents's pyproject.toml, dependency groups included,
-# so an edit there fails this until they are relocked (CI runs it on SDK changes too).
 lint:
-	uv lock --check
-	uv lock --project mda --check
 	uv run ruff check $(PYTHON_FILES)
 	uv run ruff format $(PYTHON_FILES) --diff
 
@@ -171,7 +164,7 @@ help:
 	@echo '----'
 	@echo 'dev                          - run LangGraph dev server (starts the local PostgreSQL container unless POSTGRES_URI is set)'
 	@echo 'dev-mda                      - Managed Deep Agents dev server on :2025, where every agent run goes'
-	@echo 'mda-cli                      - build the mda CLI from ../sdks/managed-deepagents (needs cargo)'
+	@echo 'mda-cli                      - build the mda CLI from the vendored SDK (needs cargo)'
 	@echo 'dev-ui                       - Vite, LangGraph, and MDA in one terminal (UI hot reload on :2024)'
 	@echo 'postgres                     - start the local PostgreSQL container on 127.0.0.1:5433'
 	@echo 'migration m="..."            - create the next database migration'

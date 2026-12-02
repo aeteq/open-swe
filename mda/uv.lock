@@ -1395,7 +1395,7 @@ wheels = [
 [[package]]
 name = "managed-deepagents"
 version = "0.10.4"
-source = { editable = "../../sdks/managed-deepagents/packages/pypi" }
+source = { editable = "../vendor/managed-deepagents-sdk/packages/pypi" }
 dependencies = [
     { name = "deepagents" },
     { name = "httpx" },
@@ -1740,7 +1740,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1.8.5,<2.0.0" },
     { name = "langchain-quickjs", editable = "../vendor/langchain-quickjs" },
     { name = "langsmith", specifier = ">=0.16.3" },
-    { name = "managed-deepagents", editable = "../../sdks/managed-deepagents/packages/pypi" },
+    { name = "managed-deepagents", editable = "../vendor/managed-deepagents-sdk/packages/pypi" },
     { name = "markdownify", specifier = "==1.2.3" },
     { name = "mcp", specifier = ">=2.2.0" },
     { name = "open-swe-runtime-api", editable = "../packages/runtime-api" },

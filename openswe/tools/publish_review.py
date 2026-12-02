@@ -22,10 +22,12 @@ from openswe.github.thread_token import (
     invalidate_cached_github_token,
     resolve_thread_github_token,
 )
+from openswe.human_review.standard import request_after_ai_review
 from openswe.jobs import queue
 from openswe.review.approval_withdrawal import ApprovalWithdrawal
 from openswe.review.approvals import approval_mode_for
 from openswe.review.assessment_feedback import PublishedAssessment
+from openswe.review.author_handoff import AuthorHandoff
 from openswe.review.diff import compute_diff_line_set, fetch_pr_diff, is_range_in_diff
 from openswe.review.events import ReviewEvents
 from openswe.review.findings import (
@@ -96,6 +98,7 @@ async def publish_review(
     severity_threshold: Severity = "medium",
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
     assessment: ReviewAssessment | None = None,
+    summary: str = "",
 ) -> dict[str, Any]:
     """Implement the `publish_review` tool."""
     if _has_sibling_tool_calls(state):
@@ -177,6 +180,7 @@ async def publish_review(
             assessment=assessment,
             apps_only=apps_only,
             app_results=app_results,
+            summary=summary,
         )
         events = ReviewEvents.from_config(cfg)
         if events is not None:
@@ -339,6 +343,7 @@ async def _publish_review_async(
     base_sha: str = "",
     apps_only: bool = False,
     app_results: tuple[ReviewAppResult, ...] = (),
+    summary: str = "",
 ) -> dict[str, Any]:
     """Publish findings and verified app results without changing the code verdict for apps-only runs."""
     thread_id = get_thread_id_from_runtime()
@@ -489,7 +494,7 @@ async def _publish_review_async(
             token=token,
             findings=findings,
         )
-        await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
+        pull_request = await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
             reviewer_thread_id=thread_id, head_sha=head_sha, finding_count=0
         )
         await set_reviewer_thread_metadata(
@@ -521,6 +526,7 @@ async def _publish_review_async(
             title=check_title,
             summary=check_summary,
         )
+        await request_after_ai_review(pull_request, summary)
         return {
             "success": True,
             "review_id": None,
@@ -795,7 +801,7 @@ async def _publish_review_async(
         return added
 
     try:
-        await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
+        pull_request = await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
             reviewer_thread_id=thread_id,
             github_review_id=review_id if isinstance(review_id, int) else None,
             head_sha=head_sha,
@@ -851,6 +857,21 @@ async def _publish_review_async(
         title=check_title,
         summary=check_summary,
     )
+    published_ids = {finding.get("id") for finding, _ in eligible_with_payload}
+    handed_off = await AuthorHandoff.send(
+        pull_request,
+        review_url=pull_request.url
+        + (f"#pullrequestreview-{review_id}" if isinstance(review_id, int) else ""),
+        findings=[
+            finding
+            for finding in await list_findings_async(thread_id)
+            if finding.get("id") in published_ids
+        ],
+    )
+    if not handed_off:
+        # The opening agent addresses the findings first; its push brings the re-review
+        # that asks a person once nothing new is found.
+        await request_after_ai_review(pull_request, summary)
 
     result: dict[str, Any] = {
         "success": True,

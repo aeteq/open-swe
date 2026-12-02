@@ -1897,7 +1897,7 @@ wheels = [
 [[package]]
 name = "managed-deepagents"
 version = "0.10.4"
-source = { editable = "../sdks/managed-deepagents/packages/pypi" }
+source = { editable = "vendor/managed-deepagents-sdk/packages/pypi" }
 dependencies = [
     { name = "deepagents" },
     { name = "httpx" },
@@ -2285,7 +2285,7 @@ requires-dist = [
     { name = "langgraph-cli", extras = ["inmem"], marker = "extra == 'dev'", specifier = ">=0.4.44" },
     { name = "langgraph-sdk", specifier = ">=0.4.14" },
     { name = "langsmith", extras = ["sandbox-auth"], specifier = ">=0.16.3" },
-    { name = "managed-deepagents", editable = "../sdks/managed-deepagents/packages/pypi" },
+    { name = "managed-deepagents", editable = "vendor/managed-deepagents-sdk/packages/pypi" },
     { name = "markdown-it-py", specifier = "==4.3.0" },
     { name = "markdownify", specifier = ">=1.2.3" },
     { name = "open-swe-runtime-api", editable = "packages/runtime-api" },
