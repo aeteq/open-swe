@@ -32,7 +32,7 @@ from openswe.dashboard.oauth_refresh import refresh_guard
 from openswe.database import postgres
 from openswe.encryption import decrypt_token, encrypt_token
 from openswe.users import User, UserPreferencesPatch
-from openswe.users.preferences import ThreadTitlePreference
+from openswe.users.preferences import AgentPreferencesPatch
 from openswe.users.records import UserRecords, user_id_for_login
 from openswe.utils import ttl_cache
 from openswe.utils.json_types import JsonObject
@@ -112,7 +112,7 @@ PROFILES = ProfileRecords("profile")
 GITHUB_OAUTH_TOKENS = UserRecords("github_oauth_token")
 
 
-class ProfileUpdate(ThreadTitlePreference):
+class ProfileUpdate(AgentPreferencesPatch):
     default_repo: str | None = None
     base_branch: str | None = None
     branch_prefix: str | None = None
@@ -409,15 +409,39 @@ async def dismiss_slack_onboarding(reader: DashboardReadDep) -> dict[str, object
     }
 
 
+@router.patch("/profile/agent-preferences")
+@audit_endpoint
+async def patch_my_agent_preferences(
+    update: AgentPreferencesPatch, reader: DashboardReadDep
+) -> dict[str, object]:
+    """Save only the preferences sent, so a stale profile on another page can't revert others."""
+    preferences = await reader.user.merge_preferences(
+        UserPreferencesPatch.model_validate(update.model_dump(exclude_unset=True)),
+        session=reader.session,
+    )
+    return preferences.model_dump(include=set(AgentPreferencesPatch.model_fields))
+
+
 @router.put("/profile")
 @audit_endpoint
 async def put_my_profile(update: ProfileUpdate, reader: DashboardReadDep) -> dict[str, object]:
+    # The heartbeat reaches back into this module through thread and schedule starts.
+    from openswe.proactivity.heartbeat import ProactiveHeartbeat
+
     login = reader.principal.subject
     patch = UserPreferencesPatch(
         concierge_mode=update.concierge_mode,
         thread_title_instructions=update.thread_title_instructions,
+        progress_updates=update.progress_updates,
         experimental_proactivity=update.experimental_proactivity,
     )
+    was_on = reader.user.typed_preferences.experimental_proactivity
     preferences = await reader.user.merge_preferences(patch, session=reader.session)
+    await ProactiveHeartbeat.turned_on(
+        reader.user,
+        was_on=was_on,
+        preferences=preferences,
+        conn=await reader.session.connection(),
+    )
     profile = await upsert_profile(login, reader.email or "", update, session=reader.session)
     return {**normalize_profile_for_response(profile), **preferences.model_dump()}

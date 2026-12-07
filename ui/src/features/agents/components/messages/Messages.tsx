@@ -36,13 +36,21 @@ import { useTranscriptScroll } from "./useTranscriptScroll"
 import { turnCosts } from "@/features/agents/lib/contextUsage"
 import type { MessagesProps } from "./types"
 import { cn, formatElapsed } from "@/lib/utils"
-import { useSubmitShortcutLabel } from "@/components/SubmitShortcut"
+import { useCommandShortcutLabel } from "@/lib/desktopShortcuts"
 import { SelectionReply } from "@/features/agents/components/SelectionReply"
 import { InlinePlanArtifact } from "@/features/agents/components/InlinePlanArtifact"
 import { WorkflowApprovalCard } from "@/features/agents/components/WorkflowApprovalCard"
 import { useLiveMarkdownMessageId } from "@/features/agents/lib/provider/useLiveMarkdownMessageId"
 import { BackgroundEvent } from "@/features/agents/lib/backgroundEvent"
 import { WorkEntryRow } from "./timeline/WorkEntryRow"
+
+/** System senders whose message is the prompt that started the thread: an automation, the API bot or a workflow. */
+const PROMPT_SENDER_PREFIXES = [
+  "system:schedule:",
+  "system:bot/",
+  "system:api_key/",
+  "system:github_actions/",
+]
 
 function QueuedMessages({
   queuedMessages,
@@ -55,7 +63,10 @@ function QueuedMessages({
   onSteer?: (id: string) => void
   steerShortcutId?: string
 }) {
-  const steerShortcut = useSubmitShortcutLabel()
+  const steerShortcut = useCommandShortcutLabel(
+    "composer-alternate-send",
+    "mod+enter"
+  ).replace("Enter", "↵")
   if (queuedMessages.length === 0) return null
 
   return (
@@ -248,8 +259,9 @@ export const Messages = memo(function MessagesComponent({
           message.taskEvent ||
           BackgroundEvent.fromMessage(message) ||
           message.structuredSenderId === "system:sandbox-handoff" ||
-          message.structuredSenderId?.startsWith("system:api_key/") ||
-          message.structuredSenderId?.startsWith("system:github_actions/")
+          PROMPT_SENDER_PREFIXES.some((prefix) =>
+            message.structuredSenderId?.startsWith(prefix)
+          )
       )
       .map((message) => message.id)
   )
@@ -375,7 +387,7 @@ export const Messages = memo(function MessagesComponent({
         isMarkdownLive={messageIsMarkdownLive}
         repoPath={repoPath}
         activityLabel={messageIsStreaming ? activityLabel : undefined}
-        costUsd={costsByTurn.get(message.id)}
+        cost={costsByTurn.get(message.id)}
         onApprove={onApprove}
         onReject={onReject}
         onAutoApprove={onAutoApprove}

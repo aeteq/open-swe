@@ -1,7 +1,7 @@
 """GitHub Reviews API + GraphQL resolveReviewThread for the reviewer agent.
 
 The reviewer agent calls ``publish_review`` at the end of a run. That tool
-batches eligible findings (severity ≥ threshold, status=open) into a
+batches eligible findings (status=open) into a
 single GitHub PR Review:
 
 - Review body: a host-formatted findings summary and optional advisory assessment.
@@ -38,7 +38,6 @@ from openswe.github.thread_token import GitHubAuthError
 from openswe.review.findings import (
     DiffSide,
     Finding,
-    Severity,
     comment_ids_for_finding,
     filter_findings_for_publish,
     get_thread_metadata,
@@ -341,7 +340,6 @@ class PublishSelection:
         destination: ReviewDestination,
         re_review: bool,
         head_sha: str,
-        severity_threshold: Severity = "medium",
         earlier: Collection[str] = (),
     ) -> None:
         """``earlier`` names findings this publish leaves alone, such as the code review's
@@ -353,7 +351,6 @@ class PublishSelection:
             and (not re_review or finding.get("first_seen_sha") == head_sha)
             and finding.get("id") not in earlier
         ]
-        self.severity_threshold: Severity = severity_threshold
 
     @staticmethod
     def _published(finding: Finding, destination: ReviewDestination) -> bool:
@@ -384,7 +381,7 @@ class PublishSelection:
 
     @property
     def eligible(self) -> list[Finding]:
-        return filter_findings_for_publish(self.in_diff, severity_threshold=self.severity_threshold)
+        return filter_findings_for_publish(self.in_diff)
 
     @property
     def postable(self) -> list[tuple[Finding, dict[str, Any]]]:
@@ -403,23 +400,17 @@ def render_review_body(
     trace_url: str | None = None,
     ui_url: str | None = None,
     out_of_diff_findings: list[Finding] | None = None,
-    additional_findings_count: int = 0,
     assessment: ReviewAssessment | None = None,
     approved: bool = False,
     dry_run: bool = False,
     approval_errors: Sequence[str] = (),
     config_errors: Sequence[str] = (),
+    skills_unavailable: bool = False,
     app_results: Sequence[ReviewAppResult] = (),
     apps_only: bool = False,
 ) -> str:
-    """Compose the top-level review body.
-
-    When ``surfaced_count`` is 0 but ``additional_findings_count`` is > 0,
-    the headline says "No issues found" and a second line directs the reader
-    to the web app for the remaining sub-threshold findings.
-    """
+    """Compose the top-level review body."""
     out_of_diff_findings = out_of_diff_findings or []
-    has_additional = additional_findings_count > 0
     if surfaced_count == 0 and not out_of_diff_findings:
         headline = (
             "## ✅ Robin Review: No issues found\n\n"
@@ -434,6 +425,12 @@ def render_review_body(
     if apps_only and surfaced_count == 0 and not out_of_diff_findings:
         headline = "**Robin app review completed.**"
     parts = [headline]
+    if skills_unavailable:
+        parts.append(
+            "> [!WARNING]\n"
+            "> **Robin could not load all of this repository’s trusted skills.** "
+            "The review continued, but may have missed repository-specific issues."
+        )
     if config_errors:
         parts.append(
             "**Changes requested: invalid Robin configuration.** "
@@ -446,9 +443,6 @@ def render_review_body(
             "could not be applied:\n\n"
             + "\n".join(f"- {escape(error)}" for error in approval_errors)
         )
-    if has_additional:
-        noun = "finding" if additional_findings_count == 1 else "findings"
-        parts.append(f"{additional_findings_count} additional {noun} can be viewed in the web app.")
     if out_of_diff_findings:
         parts.append(render_out_of_diff_section(out_of_diff_findings))
     if assessment is not None:
@@ -524,17 +518,27 @@ FAILED_REVIEW_FOLLOW_UP = "Push a commit or re-request a review from Robin to ru
 
 
 def render_failed_status_comment(
-    *, pr_number: int, thread_id: str, reason: str, follow_up: str = FAILED_REVIEW_FOLLOW_UP
+    *,
+    pr_number: int,
+    thread_id: str,
+    reason: str,
+    follow_up: str = FAILED_REVIEW_FOLLOW_UP,
+    reviewed: bool = False,
 ) -> str:
     """Compose the status comment left by a review run that died before publishing.
 
-    It takes the place of the "in progress" comment, so the next review deletes
-    it when it starts or publishes.
+    ``reviewed`` says the run finished reviewing and only GitHub's refusal of the review
+    kept it off the PR. It takes the place of the "in progress" comment, so the next
+    review deletes it when it starts or publishes.
     """
-    parts = [
-        "## ⚠️ Robin Review: couldn't run\n\n"
+    headline = (
+        "## ⚠️ Robin Review: couldn't publish\n\n"
+        f"Robin reviewed this PR, but GitHub refused the review: {reason}. {follow_up}"
+        if reviewed
+        else "## ⚠️ Robin Review: couldn't run\n\n"
         f"Robin stopped before it could review this PR: {reason}. {follow_up}"
-    ]
+    )
+    parts = [headline]
     if ui_url := dashboard_thread_url(thread_id):
         parts.append(f"[Open in Robin]({ui_url})")
     parts.append(status_comment_marker(pr_number))
@@ -600,11 +604,26 @@ async def post_review_started_comment(
     fresh comment and stores its id so ``clear_review_started_comment`` can
     delete it once the review lands.
     """
+    body = render_status_comment(pr_number=pr_number, thread_id=thread_id, trace_url=trace_url)
+    return await replace_status_comment(
+        thread_id=thread_id, owner=owner, repo=repo, pr_number=pr_number, body=body, token=token
+    )
+
+
+async def replace_status_comment(
+    *,
+    thread_id: str,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+    token: str,
+) -> int | None:
+    """Post ``body`` as the PR's status comment in place of the one the thread tracks."""
     metadata = await get_thread_metadata(thread_id)
     existing_id = metadata.get("status_comment_id")
     if isinstance(existing_id, int):
         await delete_status_comment(owner=owner, repo=repo, comment_id=existing_id, token=token)
-    body = render_status_comment(pr_number=pr_number, thread_id=thread_id, trace_url=trace_url)
     new_id = await post_status_comment(
         owner=owner, repo=repo, pr_number=pr_number, body=body, token=token
     )
@@ -747,8 +766,8 @@ async def open_swe_review_exists(
             params["page"] += 1
 
 
-async def approval_allowed_for_head(
-    *, owner: str, repo: str, pr_number: int, head_sha: str, token: str
+async def approval_allowed_for_diff(
+    *, owner: str, repo: str, pr_number: int, base_sha: str, head_sha: str, token: str
 ) -> bool:
     async with github_client(token=token) as client:
         response = await github_request(
@@ -758,9 +777,12 @@ async def approval_allowed_for_head(
         pr = response.json()
     if not isinstance(pr, dict):
         return False
-    head = pr.get("head")
+    base, head = pr.get("base"), pr.get("head")
     return (
-        pr.get("state") == "open"
+        bool(base_sha)
+        and isinstance(base, dict)
+        and base.get("sha") == base_sha
+        and pr.get("state") == "open"
         and pr.get("draft") is False
         and isinstance(head, dict)
         and head.get("sha") == head_sha
@@ -834,6 +856,13 @@ async def post_pull_request_review(
                     message = error.get("message") if isinstance(error, dict) else error
                     if isinstance(message, str) and "your own pull request" in message:
                         error_kind = "self_review"
+                        break
+                    # GitHub allows each user one unsubmitted review per pull request.
+                    if (
+                        isinstance(message, str)
+                        and "one pending review per pull request" in message
+                    ):
+                        error_kind = "pending_review"
                         break
             return {
                 "_error": f"HTTP {e.response.status_code}: {body}",

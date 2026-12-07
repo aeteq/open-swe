@@ -43,11 +43,14 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic.alias_generators import to_camel
 
+from openswe.github.merge_file import MergeFileError, blob_oid, merge_file
 from openswe.github.metering import MeteredTransport
 from openswe.github.queue import (
     Artifact,
     CommitComparison,
     GitReference,
+    GitSHA,
+    NativeEntry,
     NativeQueueSnapshot,
     ValidationJob,
     ValidationRun,
@@ -75,6 +78,14 @@ _PAGE_CONCURRENCY = 10
 _TEAM_MAX_PAGES = 10
 _FILES_PER_QUERY = 100
 _HISTORIES_PER_QUERY = 10
+_SQUASH_TREES_PER_QUERY = 50
+_SQUASH_DIRECTORIES = 200
+_TREE_MODE = 0o040000
+_SQUASH_MERGED_PATHS = 50
+_SQUASH_BLOB_BYTES = 5 * 1024 * 1024
+_REGULAR_FILE_MODES = frozenset({0o100644, 0o100755})
+_SQUASH_PROOFS_KEPT = 1024
+_squash_proofs: dict[tuple[str, str, str, str, str, str | None], bool] = {}
 
 
 class _HistoryUser(BaseModel):
@@ -1300,7 +1311,9 @@ class RepoClient:
             raise ValueError("GitHub answered the repository without an object")
         return payload
 
-    async def native_queue(self, branch: str) -> NativeQueueSnapshot:
+    async def native_queue(
+        self, branch: str, *, squash_timeout: float | None = None, prove_squashes: bool = True
+    ) -> NativeQueueSnapshot:
         """Read a bounded, complete queue view; candidate ancestry determines membership."""
         data = await self.graphql(
             """query($owner:String!,$repo:String!,$branch:String!,$ref:String!) {
@@ -1317,7 +1330,7 @@ class RepoClient:
                       headCommit { oid parents(first:2) { totalCount nodes { oid } } }
                       pullRequest {
                         mergeable
-                        number headRefOid state reviewDecision isDraft baseRefName
+                        number headRefOid headRefName state reviewDecision isDraft baseRefName baseRefOid
                         stack { baseRefName }
                         reviewThreads(first:20) {
                           nodes { isResolved }
@@ -1335,7 +1348,244 @@ class RepoClient:
         snapshot = NativeQueueSnapshot.model_validate(data.get("repository"))
         if snapshot.repository.lower() != self.full_name.lower() or snapshot.branch != branch:
             raise ValueError("Native queue repository or target changed")
-        return snapshot
+        if not prove_squashes:
+            return snapshot
+        async with asyncio.timeout(squash_timeout):
+            return await self._prove_squashes(snapshot)
+
+    async def _prove_squashes(self, snapshot: NativeQueueSnapshot) -> NativeQueueSnapshot:
+        """Check every single-parent entry's squash; unproven entries end the candidates."""
+        if snapshot.queue is None:
+            return snapshot
+        prior_heads: set[tuple[str, str]] = set()
+        squashes: list[tuple[NativeEntry, str | None]] = []
+        for entry in snapshot.buildable:
+            pull = entry.pull
+            if entry.head_sha is None:
+                continue
+            if entry.parent_count == 1 and len(entry.parents) == 1:
+                base = None
+                if pull.stack_base == snapshot.branch and pull.branch != snapshot.branch:
+                    base = pull.base_ref_sha
+                    if base is None or (pull.branch, base) not in prior_heads:
+                        continue
+                squashes.append((entry, base))
+            if pull.head_branch and (pull.repository or "").lower() == snapshot.repository.lower():
+                prior_heads.add((pull.head_branch, pull.head_sha))
+        if not squashes:
+            return snapshot
+        semaphore = asyncio.Semaphore(_PAGE_CONCURRENCY)
+
+        async def prove(entry: NativeEntry, base: str | None) -> bool | None:
+            assert entry.head_sha is not None
+            async with semaphore:
+                try:
+                    return await self.squash_includes(
+                        entry.head_sha,
+                        entry.parents[0]["oid"],
+                        entry.pull.head_sha,
+                        stack_base=base,
+                    )
+                except Exception:
+                    # Unknown is unproven for this snapshot only; the next one asks again.
+                    logger.warning("Squash proof for %s failed", entry.head_sha, exc_info=True)
+                    return None
+
+        results = await asyncio.gather(*(prove(entry, base) for entry, base in squashes))
+        proven = {entry.id: result for (entry, _), result in zip(squashes, results, strict=True)}
+        entries = snapshot.queue.entries
+        nodes = tuple(
+            entry.model_copy(
+                update={
+                    "squash_proven": proven.get(entry.id) is True,
+                    "squash_disproven": proven.get(entry.id, True) is False,
+                }
+            )
+            for entry in entries.nodes
+        )
+        return snapshot.model_copy(
+            update={
+                "queue": snapshot.queue.model_copy(
+                    update={"entries": entries.model_copy(update={"nodes": nodes})}
+                )
+            }
+        )
+
+    async def squash_includes(
+        self, commit: str, parent: str, head: str, *, stack_base: str | None = None
+    ) -> bool | None:
+        """Whether ``commit`` is exactly the merge of ``head`` into ``parent``, by content.
+
+        For stacks, use the newer of the stack parent and the ordinary merge base when
+        they are on the same ancestry path; divergent bases leave the squash unproven.
+        Walks the trees of ``commit``, ``parent``, ``head`` and the base together.
+        Where only one side changed an entry, ``commit`` must hold that side's entry; where
+        both changed a regular file, Git's clean three-way merge of it. Anything else, such
+        as a conflict or both sides changing a submodule, mode or file type, answers False.
+        Proofs over these immutable commits are kept for the process, per credential; a Git
+        failure answers None, unknown, without being kept, so the next snapshot retries.
+        """
+        authorization = self.github.http.headers.get("Authorization", "")
+        key = (
+            hashlib.sha256(authorization.encode()).hexdigest(),
+            self.full_name.lower(),
+            commit,
+            parent,
+            head,
+            stack_base,
+        )
+        if (cached := _squash_proofs.get(key)) is not None:
+            return cached
+        base = await self.merge_base(parent, head)
+        if stack_base is not None and base != stack_base:
+            shared = await self.merge_base(base, stack_base)
+            if shared != stack_base:
+                if shared != base or await self.merge_base(stack_base, head) != stack_base:
+                    return None
+                base = stack_base
+        try:
+            proven = await self._merged_tree(base, parent, commit, head)
+        except MergeFileError:
+            logger.warning("Squash proof for %s deferred: Git failed", commit, exc_info=True)
+            return None
+        if len(_squash_proofs) >= _SQUASH_PROOFS_KEPT:
+            _squash_proofs.pop(next(iter(_squash_proofs)))
+        _squash_proofs[key] = proven
+        return proven
+
+    async def _merged_tree(self, base: str, parent: str, commit: str, head: str) -> bool:
+        """``commit``'s tree is ``head`` merged into ``parent`` from ``base``, entry by entry.
+
+        Entries come from directory listings, which name submodule commits and file modes;
+        only directories both sides changed differently are listed further down, and a
+        directory a revision lacks lists as empty, since Git tracks no empty directories.
+        """
+        revisions = (base, parent, commit, head)
+        directories, listed = [""], 0
+        merges: list[tuple[tuple[str, int], ...]] = []
+        while directories:
+            listed += len(directories)
+            if listed > _SQUASH_DIRECTORIES:
+                return False
+            listings = await self._tree_listings(
+                [(revision, directory) for directory in directories for revision in revisions]
+            )
+            deeper = []
+            for directory in directories:
+                trees = [listings[(revision, directory)] for revision in revisions]
+                for name in sorted(set().union(*trees)):
+                    base_entry, parent_entry, commit_entry, head_entry = (
+                        tree.get(name) for tree in trees
+                    )
+                    if base_entry == parent_entry or parent_entry == head_entry:
+                        if commit_entry != head_entry:
+                            return False
+                    elif base_entry == head_entry:
+                        if commit_entry != parent_entry:
+                            return False
+                    elif all(
+                        entry is None or entry[1] == _TREE_MODE
+                        for entry in (base_entry, parent_entry, head_entry, commit_entry)
+                    ):
+                        deeper.append(f"{directory}/{name}" if directory else name)
+                    elif (
+                        base_entry is None
+                        or parent_entry is None
+                        or head_entry is None
+                        or commit_entry is None
+                        or len({e[1] for e in (base_entry, parent_entry, head_entry, commit_entry)})
+                        != 1
+                    ):
+                        return False
+                    elif commit_entry[1] in _REGULAR_FILE_MODES:
+                        merges.append((base_entry, parent_entry, head_entry, commit_entry))
+                    else:
+                        return False
+            if len(merges) > _SQUASH_MERGED_PATHS:
+                return False
+            directories = deeper
+        for base_entry, parent_entry, head_entry, commit_entry in merges:
+            base_blob, parent_blob, head_blob = await asyncio.gather(
+                *(self._blob(entry[0]) for entry in (base_entry, parent_entry, head_entry))
+            )
+            if base_blob is None or parent_blob is None or head_blob is None:
+                return False
+            merged = await merge_file(base_blob, parent_blob, head_blob)
+            if merged is None or blob_oid(merged) != commit_entry[0]:
+                return False
+        return True
+
+    async def _tree_listings(
+        self, requests: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], dict[str, tuple[str, int]]]:
+        """Each ``(revision, directory)``'s entries, in batched GraphQL queries."""
+        listings: dict[tuple[str, str], dict[str, tuple[str, int]]] = {}
+        for start in range(0, len(requests), _SQUASH_TREES_PER_QUERY):
+            chunk = requests[start : start + _SQUASH_TREES_PER_QUERY]
+            query = (
+                "query($owner:String!,$repo:String!,"
+                + ",".join(f"$e{i}:String!" for i in range(len(chunk)))
+                + "){repository(owner:$owner,name:$repo){"
+                + " ".join(
+                    f"t{i}:object(expression:$e{i}){{__typename ... on Tree{{entries{{name oid mode}}}}}}"
+                    for i in range(len(chunk))
+                )
+                + "}}"
+            )
+            data = await self.graphql(
+                query,
+                {
+                    f"e{i}": f"{revision}:{directory}"
+                    for i, (revision, directory) in enumerate(chunk)
+                },
+            )
+            repository = data.get("repository")
+            if not isinstance(repository, Mapping):
+                raise ValueError("GitHub answered the squash proof without a repository")
+            for i, request in enumerate(chunk):
+                if f"t{i}" not in repository:
+                    raise ValueError("GitHub left a squash proof tree unanswered")
+                listings[request] = self._tree_entries(repository[f"t{i}"])
+        return listings
+
+    async def _blob(self, oid: str) -> bytes | None:
+        """Blob ``oid``'s bytes, checked against its object ID; None when it is too large."""
+        response = await self.github.request(
+            "GET",
+            f"repos/{self.full_name}/git/blobs/{self.inside(oid)}",
+            headers={"Accept": "application/vnd.github.raw"},
+        )
+        data = response.content
+        if len(data) > _SQUASH_BLOB_BYTES:
+            return None
+        if blob_oid(data) != oid:
+            raise ValueError("GitHub answered a squash proof blob with other content")
+        return data
+
+    @staticmethod
+    def _tree_entries(tree: object) -> dict[str, tuple[str, int]]:
+        """A directory's entries by name; no directory, or a file in its place, has none."""
+        if tree is None:
+            return {}
+        if not isinstance(tree, Mapping) or not isinstance(tree.get("__typename"), str):
+            raise ValueError("GitHub answered a squash proof tree in an unexpected shape")
+        if tree["__typename"] != "Tree":
+            return {}
+        entries = tree.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("GitHub answered a squash proof tree without its entries")
+        listing: dict[str, tuple[str, int]] = {}
+        for entry in entries:
+            if (
+                not isinstance(entry, Mapping)
+                or not isinstance(name := entry.get("name"), str)
+                or not isinstance(oid := entry.get("oid"), str)
+                or type(mode := entry.get("mode")) is not int
+                or name in listing
+            ):
+                raise ValueError("GitHub answered a squash proof tree entry in an unexpected shape")
+            listing[name] = (oid, mode)
+        return listing
 
     async def labels(self) -> list[dict[str, Any]]:
         return await self.pages("labels")
@@ -1515,6 +1765,14 @@ class RepoClient:
         if len(sha) != 40:
             raise ValueError("GitHub answered the commit without a SHA")
         return sha
+
+    async def commit_tree_sha(self, sha: str) -> str:
+        commit = _CommitTree.model_validate(
+            await self.get(f"git/commits/{quote(self.inside(sha), safe='')}")
+        )
+        if commit.sha != sha:
+            raise ValueError("GitHub returned a different commit")
+        return commit.tree.sha
 
     async def tree(self, sha: str) -> RepoTree:
         """Every file and directory in commit ``sha``, recursively."""
@@ -1947,6 +2205,15 @@ class _RateLimits(BaseModel):
 
 
 _RATE_LIMITS = TypeAdapter(_RateLimits)
+
+
+class _CommitTreeReference(BaseModel):
+    sha: GitSHA
+
+
+class _CommitTree(BaseModel):
+    sha: GitSHA
+    tree: _CommitTreeReference
 
 
 class TreeEntry(BaseModel):

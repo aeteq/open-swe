@@ -27,8 +27,8 @@ from openswe.merge_queue.dispatch import (
 )
 from openswe.merge_queue.models import Batch, Lease
 from openswe.merge_queue.runtime import JOB_KIND, QueueJob
-from openswe.merge_queue.store import LeaseLost, MergeQueue, NativeSelection
-from openswe.merge_queue.validation import InvalidValidation, ValidationEvidence
+from openswe.merge_queue.store import LeaseLost, MergeQueue, NativeSelection, NativeWork
+from openswe.merge_queue.validation import FailedValidation, InvalidValidation, ValidationEvidence
 from openswe.merge_queue.validation_contract import WORKFLOW
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,9 @@ class NativeQueueRuntime:
     ):
         self.queue_id, self.repository_id, self.open_repo = queue_id, repository_id, open_repo
         self.config, self.dispatcher = config, dispatcher
+
+    async def _snapshot(self, repo: RepoClient, queue: MergeQueue) -> NativeQueueSnapshot:
+        return await repo.native_queue(queue.target_branch, squash_timeout=5)
 
     async def _timeout(self, repo: RepoClient, policy: QueuePolicy | None = None) -> int:
         config = self.config
@@ -84,7 +87,7 @@ class NativeQueueRuntime:
         assert validation is not None
         timeout = rule.check_response_timeout_minutes * 60
         if (
-            rule.merge_method != "MERGE"
+            rule.merge_method not in {"MERGE", "SQUASH"}
             or rule.grouping_strategy != "HEADGREEN"
             or rule.min_entries_to_merge != 1
             or policy.max_batch_size > min(rule.max_entries_to_build, rule.max_entries_to_merge)
@@ -103,19 +106,20 @@ class NativeQueueRuntime:
         trust = config.native_trust
         history = await queue.native_validation_history(lease)
         previous = history[0] if history else None
+        batch = previous.batch if previous else await queue.active_native_batch(lease)
         for work in history:
             if work.attempt.state == "succeeded" and snapshot.main_sha != work.request.workflow_sha:
                 landed = False
                 for candidate_sha in (*work.accepted_candidates, work.request.candidate_sha):
                     if await repo.merge_base(candidate_sha, snapshot.main_sha) == candidate_sha:
                         await queue.record_native_landing(work, lease)
-                        previous, landed = None, True
+                        previous, batch, landed = None, None, True
                         break
                 if landed:
                     break
         policy = (
-            QueuePolicy.model_validate(previous.batch.policy["policy"])
-            if previous is not None and previous.batch.policy.get("trust") == trust
+            QueuePolicy.model_validate(batch.policy["policy"])
+            if batch is not None and batch.policy.get("trust") == trust
             else config.policy
         )
         timeout = await self._timeout(repo, policy)
@@ -127,11 +131,7 @@ class NativeQueueRuntime:
             actual_digest = hashlib.sha256(workflow).hexdigest() if workflow is not None else None
         if config.workflow_digest is not None and actual_digest != config.workflow_digest:
             raise ValueError("Queue workflow changed")
-        main_advance = (
-            await self._validation_advance_from(repo, snapshot, previous.batch)
-            if previous
-            else None
-        )
+        main_advance = await self._validation_advance_from(repo, snapshot, batch) if batch else None
         work = await queue.prepare_native_validation(
             snapshot,
             timeout,
@@ -140,12 +140,15 @@ class NativeQueueRuntime:
             trust=trust,
             allow_main_advance=config.allow_main_advance,
             main_advance_from=main_advance,
+            equivalent_candidates=await self._equivalent_candidates(
+                repo, snapshot, previous, main_advance
+            ),
             recovery_enabled=config.recovery is not None,
         )
         if work is None:
             return
         if work.dispatch:
-            if config.sync_workflow_policy:
+            if config.sync_workflow_policy and not work.rerun:
                 await queue.record_evidence(
                     work.attempt.id,
                     "workflow-policy",
@@ -165,8 +168,12 @@ class NativeQueueRuntime:
                     workflow_policy_revision=revision,
                     workflow_digest=workflow_digest,
                     members=work.members,
+                    rerun=work.rerun,
                 )
             except WorkflowPolicyMismatch:
+                if work.rerun:
+                    await queue.abandon_rerun(work, lease)
+                    return
                 logger.info(
                     "Queue dispatch deferred until gateway policy agrees",
                     extra={"attempt_id": str(work.attempt.id)},
@@ -174,6 +181,13 @@ class NativeQueueRuntime:
                 await queue.record_evidence(work.attempt.id, "dispatch-policy-deferred", {}, lease)
                 return
             except DispatchRejected as exc:
+                if work.rerun:
+                    await queue.abandon_rerun(work, lease)
+                    return
+                if exc.status == 409 and await self._discard_outdated_dispatch(
+                    queue, repo, work, lease
+                ):
+                    return
                 await queue.record_evidence(
                     work.attempt.id, "dispatch-rejected", {"status": exc.status}, lease
                 )
@@ -189,6 +203,7 @@ class NativeQueueRuntime:
                     workflow_policy_revision=revision,
                     workflow_digest=workflow_digest,
                     members=work.members,
+                    acceptance=work.acceptance,
                 )
             return
         await self._reconcile_checks(queue, repo, lease, attempt_id=work.attempt.id)
@@ -199,19 +214,28 @@ class NativeQueueRuntime:
                 run_id = await evidence.find_run(work.request, work.attempt.created_at, run_id)
                 if run_id is None:
                     return
+                run = await evidence.verified_run(
+                    work.request, run_id, run_attempt=work.run_attempt
+                )
                 await queue.bind_validation_run(work.attempt.id, run_id, lease)
-                result = await evidence.result(work.request, run_id)
+                result = await evidence.result(work.request, run, run_attempt=work.run_attempt)
                 if result is None:
                     return
             except InvalidValidation as exc:
                 await queue.finish_native_validation(
-                    work, {"error": str(exc)}, lease, succeeded=False
+                    work,
+                    {
+                        "error": str(exc),
+                        **({"rerunnable": True} if isinstance(exc, FailedValidation) else {}),
+                    },
+                    lease,
+                    succeeded=False,
                 )
                 return
             await queue.finish_native_validation(work, result, lease, succeeded=True)
         # Saved results are final; the gateway verifies evidence before any new success write.
         assert run_id is not None
-        snapshot = await repo.native_queue(queue.target_branch)
+        snapshot = await self._snapshot(repo, queue)
         if snapshot.repository_id != self.repository_id:
             raise ValueError("Native queue repository identity changed")
         if await self._timeout(repo, policy) != timeout:
@@ -219,7 +243,13 @@ class NativeQueueRuntime:
         await queue.renew(lease, timedelta(seconds=60))
         main_advance = await self._validation_advance_from(repo, snapshot, work.batch)
         if await queue.authorize_native_result(
-            work, snapshot, lease, main_advance_from=main_advance
+            work,
+            snapshot,
+            lease,
+            main_advance_from=main_advance,
+            equivalent_candidates=await self._equivalent_candidates(
+                repo, snapshot, work, main_advance
+            ),
         ):
             candidate = NativeSelection.model_validate(work.batch.candidate).candidate(snapshot)
             assert candidate is not None
@@ -243,6 +273,76 @@ class NativeQueueRuntime:
 
             if work.test_exception is not None:
                 await queue.record_evidence(work.attempt.id, "test-exception-published", {}, lease)
+
+    async def cancel_validation(
+        self, queue: MergeQueue, work: NativeWork, run_id: int, lease: Lease
+    ) -> None:
+        config, dispatcher = self.config, self.dispatcher
+        if config is None or dispatcher is None:
+            raise PermissionError("Queue validation gateway is unavailable")
+        async with self.open_repo(queue) as repo:
+            snapshot = await repo.native_queue(queue.target_branch)
+            if snapshot.repository_id != self.repository_id:
+                raise PermissionError("Queue repository identity changed")
+            candidate = NativeSelection.model_validate(work.batch.candidate).candidate(snapshot)
+            if candidate is None:
+                raise ValueError("Queue candidate is no longer current")
+            if (candidate.head_sha, snapshot.main_sha) != (
+                work.request.candidate_sha,
+                work.batch.base_sha,
+            ):
+                advance = await self._validation_advance_from(repo, snapshot, work.batch)
+                equivalent = await self._equivalent_candidates(repo, snapshot, work, advance)
+                if not await work.replacement(
+                    snapshot, main_advance_from=advance, equivalent_candidates=equivalent
+                ):
+                    raise ValueError("Queue candidate changed before cancellation")
+        async with queue.native_publication(lease, timeout_seconds=30):
+            if min(work.attempt.deadline, work.batch.deadline) <= datetime.now(UTC):
+                raise ValueError("Validation attempt expired before cancellation")
+            await dispatcher.report(
+                work.request,
+                work.attempt.deadline,
+                "cancel_validation",
+                run_id=run_id,
+                workflow_policy_revision=config.workflow_policy_revision
+                if config.sync_workflow_policy
+                else None,
+                workflow_digest=config.workflow_digest if config.sync_workflow_policy else None,
+                members=work.members,
+            )
+
+    async def _discard_outdated_dispatch(
+        self, queue: MergeQueue, repo: RepoClient, work: NativeWork, lease: Lease
+    ) -> bool:
+        """Drop an attempt the gateway refused because GitHub rebuilt its candidate first.
+
+        The gateway rejects a request whose main or candidate is no longer current before it
+        records a receipt, so nothing ran and the attempt should not spend the batch's budget.
+        """
+        try:
+            snapshot = await self._snapshot(repo, queue)
+        except TimeoutError:
+            raise
+        except Exception:
+            logger.exception(
+                "Queue could not reread GitHub after a rejected dispatch",
+                extra={"attempt_id": str(work.attempt.id)},
+            )
+            return False
+        if not work.outdated_by(snapshot) or not await queue.discard_undispatched_attempt(
+            work, lease
+        ):
+            return False
+        logger.info(
+            "Queue dispatch raced a GitHub candidate rebuild; validating the new candidate",
+            extra={
+                "attempt_id": str(work.attempt.id),
+                "tested_main": work.request.workflow_sha,
+                "current_main": snapshot.main_sha,
+            },
+        )
+        return True
 
     async def _main_advance_from(
         self, repo: RepoClient, snapshot: NativeQueueSnapshot, batch: Batch
@@ -271,6 +371,47 @@ class NativeQueueRuntime:
                 return None
         return base
 
+    async def _equivalent_candidates(
+        self,
+        repo: RepoClient,
+        snapshot: NativeQueueSnapshot,
+        work: NativeWork | None,
+        main_advance_from: str | None,
+    ) -> tuple[str, str] | None:
+        if work is None or main_advance_from in {None, snapshot.main_sha}:
+            return None
+        candidate = await work.shrunk_candidate(snapshot)
+        if candidate is None:
+            return None
+        tested, replacement = work.request.candidate_sha, candidate.head_sha
+        try:
+            original_tree, replacement_tree = await asyncio.gather(
+                repo.commit_tree_sha(tested), repo.commit_tree_sha(replacement)
+            )
+        except httpx2.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            logger.info("Queue candidate tree unavailable for reuse", extra={"candidate": tested})
+            return None
+        return (tested, replacement) if original_tree == replacement_tree else None
+
+    @staticmethod
+    def _deferral_prefix(
+        snapshot: NativeQueueSnapshot, cutoff: int
+    ) -> dict[int, dict[str, object]]:
+        assert snapshot.queue is not None
+        return {
+            entry.position: entry.model_dump(
+                exclude={
+                    "squash_proven": True,
+                    "squash_disproven": True,
+                    "pull": {"mergeable", "review_threads"},
+                }
+            )
+            for entry in snapshot.queue.entries.nodes
+            if entry.position <= cutoff
+        }
+
     async def _recover(
         self,
         queue: MergeQueue,
@@ -284,14 +425,38 @@ class NativeQueueRuntime:
         try:
             history = await queue.history(decision.proposal.batch_id)
             main_advance = await self._main_advance_from(repo, snapshot, history.batch)
-            if (
-                main_advance is not None
-                and snapshot.main_sha != history.batch.base_sha
-                and decision.status == "pending"
-                and history.batch.policy.get("allow_main_advance") is True
-            ):
-                await queue.settle_native_deferral(decision, snapshot, lease, supersede=True)
-                return False
+            if snapshot.main_sha != history.batch.base_sha and decision.status == "pending":
+                # A compatible advance keeps the tested PRs and heads, so the removal stands;
+                # any other advance needs replacement validation before attributing a culprit.
+                selection = NativeSelection.model_validate(history.batch.candidate)
+                saved = next(
+                    (
+                        evidence.reference.get("members")
+                        for evidence in history.evidence
+                        if evidence.attempt_id == decision.proposal.attempt_id
+                        and evidence.key == "native-members"
+                    ),
+                    None,
+                )
+                built = selection.candidate(snapshot) is not None
+                if (
+                    history.batch.state != "active"
+                    or history.batch.deadline <= datetime.now(UTC)
+                    or (
+                        built
+                        and saved
+                        != [
+                            member.model_dump(mode="json")
+                            for member in await selection.members(snapshot)
+                        ]
+                    )
+                    or (not built and snapshot.queue is not None and selection.settled(snapshot))
+                    or await self._validation_advance_from(repo, snapshot, history.batch) is None
+                ):
+                    await queue.settle_native_deferral(decision, snapshot, lease, supersede=True)
+                    return False
+                if not built or history.batch.policy.get("observed_main_sha") != snapshot.main_sha:
+                    return False
             if decision.status == "applying":
                 # A previous worker may have sent the mutation. Read the outcome; never resend it.
                 await queue.settle_native_deferral(
@@ -304,7 +469,11 @@ class NativeQueueRuntime:
                 raise ValueError("Recovery policy changed")
             if history.batch.state != "active" or history.batch.deadline <= datetime.now(UTC):
                 raise ValueError("Recovery batch is inactive or expired")
-            if decision.proposal.candidate_sha not in snapshot.candidates:
+            candidate = NativeSelection.model_validate(history.batch.candidate).candidate(snapshot)
+            if candidate is None or (
+                candidate.head_sha != decision.proposal.candidate_sha
+                and snapshot.main_sha == history.batch.base_sha
+            ):
                 raise ValueError("Recovery candidate changed")
             policy = QueuePolicy.model_validate(history.batch.policy["policy"])
             if await self._timeout(repo, policy) != history.batch.policy.get("timeout_seconds"):
@@ -330,15 +499,52 @@ class NativeQueueRuntime:
                     "members": references.get("native-members", {}).get("members", []),
                 }
             )
-            current = await repo.native_queue(queue.target_branch)
-            ignored = {"mergeable", "review_threads"}
-            exclude = {"queue": {"entries": {"nodes": {"__all__": {"pull": ignored}}}}}
-            if current.model_dump(exclude=exclude) != snapshot.model_dump(exclude=exclude):
-                raise ValueError("Queue changed during dependency checks; operator review required")
+            current = await self._snapshot(repo, queue)
+            if (
+                snapshot.queue is None
+                or current.queue is None
+                or current.queue.id != snapshot.queue.id
+                or current.repository_id != snapshot.repository_id
+                or current.repository != snapshot.repository
+                or current.branch != snapshot.branch
+            ):
+                raise ValueError("Queue identity changed during dependency checks")
+            if current.main_sha != snapshot.main_sha:
+                logger.info(
+                    "Main advanced during deferral checks", extra={"queue_id": str(queue.id)}
+                )
+                return True
+            cutoff = snapshot.buildable[len(candidate.members) - 1].position
+            if self._deferral_prefix(current, cutoff) != self._deferral_prefix(snapshot, cutoff):
+                raise ValueError(
+                    "Queue prefix changed during dependency checks; operator review required"
+                )
+            targets = {member.entry_id for member in await decision.proposal.targets()}
+            checked_heads = {
+                entry.pull.head_sha
+                for entry in snapshot.queue.entries.nodes
+                if entry.id not in targets
+            }
+            unchecked_heads = {
+                entry.pull.head_sha
+                for entry in current.queue.entries.nodes
+                if entry.id not in targets
+            } - checked_heads
+            if unchecked_heads:
+                logger.info(
+                    "New PR heads need deferral dependency checks",
+                    extra={"queue_id": str(queue.id), "unchecked_heads": len(unchecked_heads)},
+                )
+                return True
             await queue.renew(lease, timedelta(seconds=60))
             await queue.start_native_deferral(decision, current, lease)
             member = decision.proposal.member
             assert member is not None
+            acceptance = (
+                CandidateAcceptance(base_sha=current.main_sha, candidate_sha=candidate.head_sha)
+                if candidate.head_sha != envelope.contract.candidate_sha
+                else None
+            )
             try:
                 async with queue.native_publication(
                     lease,
@@ -350,6 +556,7 @@ class NativeQueueRuntime:
                         member,
                         additional_members=decision.proposal.additional_members,
                         expires_at=history.batch.deadline,
+                        acceptance=acceptance,
                     )
             except (httpx2.HTTPError, TimeoutError) as exc:
                 if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code < 500:
@@ -359,7 +566,7 @@ class NativeQueueRuntime:
                     extra={"queue_id": str(queue.id)},
                     exc_info=True,
                 )
-            after = await repo.native_queue(queue.target_branch)
+            after = await repo.native_queue(queue.target_branch, prove_squashes=False)
             if after.repository_id != self.repository_id:
                 raise ValueError("Native queue repository identity changed")
             await queue.settle_native_deferral(
@@ -368,7 +575,7 @@ class NativeQueueRuntime:
                 lease,
                 main_advance_from=await self._main_advance_from(repo, after, history.batch),
             )
-        except LeaseLost:
+        except LeaseLost, TimeoutError:
             raise
         except Exception as exc:
             logger.exception(
@@ -385,7 +592,7 @@ class NativeQueueRuntime:
         self, queue: MergeQueue, repo: RepoClient, lease: Lease, *, attempt_id: UUID | None = None
     ) -> None:
         assert self.dispatcher is not None
-        snapshot = await repo.native_queue(queue.target_branch)
+        snapshot = await self._snapshot(repo, queue)
         if snapshot.repository_id != self.repository_id:
             raise ValueError("Native queue repository identity changed")
         history = await queue.native_validation_history(lease)
@@ -395,7 +602,13 @@ class NativeQueueRuntime:
             else None
         )
         async with queue.native_check_update(
-            snapshot, lease, main_advance_from=main_advance, attempt_id=attempt_id
+            snapshot,
+            lease,
+            main_advance_from=main_advance,
+            equivalent_candidates=await self._equivalent_candidates(
+                repo, snapshot, history[0] if history else None, main_advance
+            ),
+            attempt_id=attempt_id,
         ) as update:
             if update is None:
                 return
@@ -424,13 +637,24 @@ class NativeQueueRuntime:
         now = datetime.now(UTC)
         for entry in sorted(snapshot.queue.entries.nodes, key=lambda entry: entry.position):
             pull = entry.pull
-            if (
-                pull.state != "OPEN"
-                or pull.branch != queue.target_branch
-                or (pull.repository or "").lower() != snapshot.repository.lower()
+            unmergeable = entry.state == "UNMERGEABLE"
+            stale_head = entry.stale_head or entry.squash_disproven
+            if pull.state != "OPEN" or (
+                not unmergeable
+                and not stale_head
+                and (
+                    pull.branch != queue.target_branch
+                    or (pull.repository or "").lower() != snapshot.repository.lower()
+                )
             ):
                 continue
-            if pull.mergeable == "CONFLICTING":
+            if unmergeable:
+                reason = "unmergeable"
+            elif entry.stale_head:
+                reason = "stale_head"
+            elif stale_head:
+                reason = "unproven_squash"
+            elif pull.mergeable == "CONFLICTING":
                 reason = "conflict"
             elif pull.review_decision == "REVIEW_REQUIRED":
                 reason = "review_required"
@@ -451,6 +675,14 @@ class NativeQueueRuntime:
                 enqueued_at=entry.enqueued_at,
                 expires_at=now + timedelta(minutes=5),
                 reason=reason,
+                candidate_sha=entry.head_sha if reason == "unproven_squash" else None,
+            )
+            key = (
+                f"merge-queue-{reason}:{queue.id}:{entry.id}:{pull.head_sha}:{entry.head_sha}"
+                if reason == "unproven_squash"
+                else f"merge-queue-{reason}:{queue.id}:{entry.id}:{pull.head_sha}"
+                if reason == "stale_head"
+                else f"merge-queue-{reason}:{queue.id}:{entry.id}:{pull.head_sha}:{snapshot.main_sha}"
             )
             async with queue.native_publication(lease):
                 await jobs.schedule(
@@ -458,8 +690,10 @@ class NativeQueueRuntime:
                     QueueJob(
                         queue_id=queue.id, routing_id=queue.bound_routing_id, conflict=request
                     ).model_dump(mode="json"),
-                    due_at=now if reason == "conflict" else now + timedelta(minutes=1),
-                    key=f"merge-queue-{reason}:{queue.id}:{entry.id}:{pull.head_sha}:{snapshot.main_sha}",
+                    due_at=now
+                    if reason in {"conflict", "unmergeable"}
+                    else now + timedelta(minutes=1),
+                    key=key,
                     replace=False,
                 )
 
@@ -469,6 +703,24 @@ class NativeQueueRuntime:
         queue = await MergeQueue.load(payload.queue_id, payload.routing_id)
         if queue is None or queue.mode != "native":
             return
+        async with self.open_repo(queue) as repo:
+            if payload.conflict is None:
+                await self._warm_squash_proofs(repo, queue)
+            await self._reconcile(queue, repo, payload)
+
+    async def _warm_squash_proofs(self, repo: RepoClient, queue: MergeQueue) -> None:
+        """Fill the immutable proof cache before claiming the queue lease."""
+        try:
+            async with asyncio.timeout(60):
+                await repo.native_queue(queue.target_branch)
+        except Exception:
+            logger.warning(
+                "Native squash proof warm-up deferred",
+                extra={"queue_id": str(queue.id)},
+                exc_info=True,
+            )
+
+    async def _reconcile(self, queue: MergeQueue, repo: RepoClient, payload: QueueJob) -> None:
         lease = await queue.claim(uuid7(), timedelta(seconds=60), config=self.config)
         if lease is None:
             if payload.conflict is not None:
@@ -477,26 +729,33 @@ class NativeQueueRuntime:
         result: ConflictRemovalResult | None = None
         recovery = None
         try:
-            async with asyncio.timeout(45), self.open_repo(queue) as repo:
-                snapshot = await repo.native_queue(queue.target_branch)
+            async with asyncio.timeout(45):
+                current = await MergeQueue.load(queue.id, queue.bound_routing_id)
+                if current is None or current.mode != "native":
+                    return
+                queue = current
+                if self.dispatcher is not None and payload.conflict is not None:
+                    snapshot = await repo.native_queue(queue.target_branch, prove_squashes=False)
+                    if snapshot.repository_id != self.repository_id:
+                        raise ValueError("Native queue repository identity changed")
+                    request = payload.conflict.model_copy(
+                        update={
+                            "receipt_only": queue.paused
+                            or payload.conflict.expires_at <= datetime.now(UTC)
+                        }
+                    )
+                    async with (
+                        nullcontext()
+                        if request.receipt_only
+                        else queue.native_publication(lease, timeout_seconds=30)
+                    ):
+                        result = await self.dispatcher.remove_conflict(request)
+                    return
+                snapshot = await self._snapshot(repo, queue)
                 if snapshot.repository_id != self.repository_id:
                     raise ValueError("Native queue repository identity changed")
                 await queue.record_native_snapshot(snapshot, lease)
                 if self.dispatcher is not None:
-                    if payload.conflict is not None:
-                        request = payload.conflict.model_copy(
-                            update={
-                                "receipt_only": queue.paused
-                                or payload.conflict.expires_at <= datetime.now(UTC)
-                            }
-                        )
-                        async with (
-                            nullcontext()
-                            if request.receipt_only
-                            else queue.native_publication(lease, timeout_seconds=30)
-                        ):
-                            result = await self.dispatcher.remove_conflict(request)
-                        return
                     try:
                         await self._schedule_conflict(queue, snapshot, lease)
                         if not await self._recover(queue, repo, snapshot, lease):

@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, cast
 
 import httpx2
@@ -48,7 +49,7 @@ from openswe.slack import client as slack_utils
 from openswe.slack.allowed_bots import AllowedSlackBot, resolve_allowed_slack_bot
 from openswe.slack.channels import SlackChannel
 from openswe.slack.dm import DmOrigin, dm_thread_title, is_concierge_thread, is_dm_channel
-from openswe.slack.failures import report_slack_failure
+from openswe.slack.failures import SlackRequestError, report_slack_failure
 from openswe.slack.parsed_message import ParsedSlackMessage
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
@@ -80,6 +81,10 @@ from openswe.webhooks import common
 
 _CONCIERGE_CONTEXT = prompt("runs/slack-concierge")
 _MESSAGE_UPDATE_PREAMBLE = prompt("runs/slack-message-update")
+_PRIVATE_THREAD_REFUSAL = (
+    "This Robin thread is private, so only its owner can prompt it. "
+    "Mention Robin in a new thread to start your own."
+)
 
 
 def _is_explicit_slack_request(
@@ -574,10 +579,8 @@ async def process_slack_mention(
         else None
     )
     try:
-        status_handed_off = await _process_slack_mention_impl(
-            request, repo, status_shown=status_shown
-        )
-        if status_shown is not None and not status_handed_off:
+        outcome = await _process_slack_mention_impl(request, repo, status_shown=status_shown)
+        if status_shown is not None and outcome is not SlackRunOutcome.STARTED:
             await asyncio.wait({status_shown})
             await _clear_early_status_if_idle(request, status_ts)
     except Exception as exc:  # noqa: BLE001
@@ -587,13 +590,19 @@ async def process_slack_mention(
         await notify_slack_processing_error(request, repo.repo if repo else None, exc)
 
 
+class SlackRunOutcome(StrEnum):
+    STARTED = "started"
+    FOLDED = "folded"
+    FAILED = "failed"
+
+
 async def start_slack_run(
     request: SlackRequest,
     repo: common.SlackRepoResolution | None,
     *,
     wait_for_completion: bool = True,
-) -> bool:
-    """Process ``request`` without the error reply ``process_slack_mention`` posts; whether a run started."""
+) -> SlackRunOutcome:
+    """Hand off a request without posting an error reply on failure."""
     return await _process_slack_mention_impl(request, repo, wait_for_completion=wait_for_completion)
 
 
@@ -612,7 +621,8 @@ async def notify_slack_processing_error(
             thread_id = await common.lookup_slack_thread_id(request.channel_id, request.thread_ts)
         except Exception:  # noqa: BLE001
             thread_id = None
-    if thread_id:
+    # A refused request never ran, so the thread it was refused from is left as it was.
+    if thread_id and not isinstance(exc, SlackRequestError):
         await _mark_slack_thread_errored(thread_id, request, repo)
     await report_slack_failure(request.model_copy(update={"thread_id": thread_id}).target, exc)
 
@@ -727,6 +737,11 @@ class SlackAuthorization:
     @property
     def github_login(self) -> str | None:
         return self.identity.github_login if self.identity and self.github_available else None
+
+    @property
+    def linked_github_login(self) -> str | None:
+        """The person's linked GitHub login, even when Robin holds no usable token for it."""
+        return self.identity.github_login if self.identity else None
 
     def subject_for(self, metadata: Mapping[str, object]) -> str:
         if self.identity is None or self.user is None:
@@ -875,11 +890,12 @@ async def process_slack_web_mention(
     model_choice: tuple[str, str | None] | None = None,
 ) -> bool:
     """Dispatch a web-only request seeded from Slack without Slack delivery."""
-    return await _process_slack_mention_impl(
+    outcome = await _process_slack_mention_impl(
         request.model_copy(update={"web_only": True}),
         repo,
         model_choice=model_choice,
     )
+    return outcome is SlackRunOutcome.STARTED
 
 
 @dataclass
@@ -946,7 +962,7 @@ async def _process_slack_mention_impl(
     status_shown: asyncio.Future[bool] | None = None,
     channel_run: _ChannelRunCapture | None = None,
     wait_for_completion: bool = True,
-) -> bool:
+) -> SlackRunOutcome:
     resolution = repo_resolution or common.SlackRepoResolution()
     repo = resolution.repo
     channel_id = request.channel_id
@@ -978,7 +994,7 @@ async def _process_slack_mention_impl(
             thread_ts,
             event_ts,
         )
-        return False
+        return SlackRunOutcome.FAILED
 
     langgraph_client = get_langgraph_client()
     thread_id = request.thread_id or await common.resolve_slack_thread_id(channel_id, thread_ts)
@@ -991,9 +1007,9 @@ async def _process_slack_mention_impl(
             app_id=request.triggering_bot_app_id,
         )
         if allowed_bot is None:
-            return False
+            return SlackRunOutcome.FAILED
         if _slack_thread_visibility(channel_context) == "private":
-            return False
+            return SlackRunOutcome.FAILED
         try:
             existing_thread = await langgraph_client.threads.get(thread_id)
         except Exception as exc:
@@ -1013,7 +1029,7 @@ async def _process_slack_mention_impl(
                     "Ignoring Slack bot mention in a thread with another owner",
                     extra={"agent_thread_id": thread_id, "slack_bot_id": allowed_bot.bot_id},
                 )
-                return False
+                return SlackRunOutcome.FAILED
     sender_profile = asyncio.ensure_future(
         SlackSenderProfile.lookup(user_id)
         if allowed_bot is None
@@ -1042,7 +1058,7 @@ async def _process_slack_mention_impl(
         ) and await authorization.allows_signed_out_ask(channel_id, channel_context)
         if not signed_out_ask:
             await needed.prompt(channel_id, reply_thread_ts or thread_ts)
-            return False
+            return SlackRunOutcome.FAILED
         authorization = None
         user_email = None
         if not resolution.explicit:
@@ -1060,10 +1076,16 @@ async def _process_slack_mention_impl(
     if authorization is not None and mapped_login is None:
         repo = None
         resolution = common.SlackRepoResolution()
-    thread_metadata = thread_record.authorize(
-        authorization.subject_for(thread_record.metadata) if authorization else "",
-        public_opening=allowed_bot is not None or signed_out_ask,
-    )
+    try:
+        thread_metadata = thread_record.authorize(
+            authorization.subject_for(thread_record.metadata) if authorization else "",
+            public_opening=allowed_bot is not None or signed_out_ask,
+        )
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        # A private thread refuses everyone but its owner; Retry can't change that.
+        raise SlackRequestError(_PRIVATE_THREAD_REFUSAL) from exc
     # A new thread's metadata links back to Slack. Looking that link up here keeps
     # it off the metadata write, which would otherwise wait on it before dispatch.
     opening_permalink = asyncio.ensure_future(
@@ -1399,6 +1421,8 @@ async def _process_slack_mention_impl(
         "slack_search_message_ts": request.original_message_ts,
     }
 
+    if request.reviewer_pick_wake_id is not None:
+        configurable["reviewer_pick_wake_id"] = request.reviewer_pick_wake_id
     if request.option_selection and not request.web_only:
         configurable["slack_option_selection"] = True
     if authorization is not None:
@@ -1529,7 +1553,7 @@ async def _process_slack_mention_impl(
             trigger_ts=event_ts,
             interrupts=interrupt_active_run,
         )
-        return True
+        return SlackRunOutcome.STARTED
     visible_context_hashes, dispatched_timestamps = await dispatched_context
     # The run describes the sender and, on a follow-up, every linked person in
     # the Slack thread — the same set persisted as this thread's participants.
@@ -1581,7 +1605,7 @@ async def _process_slack_mention_impl(
             queued["content"] = [{"type": "text", "text": _MESSAGE_UPDATE_PREAMBLE}, *blocks]
         if await queue_message_for_thread(thread_id, queued):
             common.logger.info("Queued Slack message edit for thread %s", thread_id)
-            return False
+            return SlackRunOutcome.FOLDED
     receipt_ts = original_message_ts if concierge_mode and not message_update else ""
     if receipt_ts:
         await slack_utils.add_slack_reaction(channel_id, receipt_ts, "hourglass_flowing_sand")
@@ -1593,7 +1617,7 @@ async def _process_slack_mention_impl(
             concierge_message_ts=receipt_ts,
             interrupts=interrupt_active_run,
         )
-        return True
+        return SlackRunOutcome.STARTED
     if status_shown is not None:
         await asyncio.wait({status_shown})
     try:
@@ -1631,8 +1655,11 @@ async def _process_slack_mention_impl(
             score=1,
             source_info={"model_id": selected_model[0], "effort": selected_model[1]},
         )
+    outcome = (
+        SlackRunOutcome.STARTED if isinstance(run_id, str) and run_id else SlackRunOutcome.FAILED
+    )
     if request.web_only:
-        return bool(isinstance(run_id, str) and run_id)
+        return outcome
     if is_first_mention:
         if isinstance(run_id, str) and run_id:
             await common.store_slack_run_mapping(
@@ -1666,4 +1693,4 @@ async def _process_slack_mention_impl(
             thread_ts=thread_ts,
             wait_for_completion=wait_for_completion,
         )
-    return bool(isinstance(run_id, str) and run_id)
+    return outcome

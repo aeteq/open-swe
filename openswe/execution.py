@@ -10,7 +10,6 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openswe.dashboard.execution_defaults import EXECUTION_DEFAULTS
 from openswe.dashboard.settings_records import SettingsRecords
 from openswe.database import postgres
 from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions
@@ -52,8 +51,7 @@ class ExecutionProfile(BaseModel):
         from openswe.execution_images import EXECUTION_IMAGES
         from openswe.sandboxes.lifecycle import SandboxCreateConfig
 
-        defaults = await EXECUTION_DEFAULTS.load()
-        image = await EXECUTION_IMAGES.state()
+        defaults, image = await EXECUTION_IMAGES.published()
         return cls(
             uses_defaults=True,
             create=SandboxCreateConfig.from_defaults(defaults).langsmith_options(),
@@ -141,6 +139,12 @@ class SandboxExecutionBindings:
                 session=session,
             )
         await THREADS.update(thread_id=thread_id, metadata=metadata)
+
+    async def release(self, thread_id: str, sandbox_id: str) -> None:
+        """Forget the creation authority of ``thread_id``'s sandbox ``sandbox_id``, only once
+        LangSmith confirms it deleted: MDA creates its replacement under the same name, bound
+        with the authority of the run that creates it."""
+        await _records.delete(f"sandbox:{thread_id}:{sandbox_id}")
 
 
 SANDBOX_EXECUTION = SandboxExecutionBindings()

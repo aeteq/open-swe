@@ -8,6 +8,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "@/components/AppShell"
+import { DesktopTabsPreference } from "@/features/settings/components/DesktopTabsPreference"
 import { ThreadSourcePreference } from "@/features/settings/components/ThreadSourcePreference"
 import { ProfileSwitchRow } from "@/features/settings/components/ProfileSwitchRow"
 import { api } from "@/lib/api"
@@ -27,6 +28,7 @@ function FeatureFlagsPage() {
     >
       <SettingsSection title="Interface">
         <ThreadSourcePreference />
+        <DesktopTabsPreference />
       </SettingsSection>
       <SettingsSection title="Slack">
         <ProfileSwitchRow
@@ -44,7 +46,7 @@ function FeatureFlagsPage() {
         <ProfileSwitchRow
           field="experimental_proactivity"
           label="Proactive Robin"
-          description="Every few hours on weekdays Robin checks what changed in your pull requests, reviews, Slack mentions and threads, and suggests what it could do, in a private “Robin check-ins” thread."
+          description="Once an hour from 5am to midnight on weekdays, Robin checks what changed in your pull requests, reviews, Slack mentions and threads, and suggests what it could do, in a private “Robin check-ins” thread."
         />
         <RunProactivityRow />
       </SettingsSection>

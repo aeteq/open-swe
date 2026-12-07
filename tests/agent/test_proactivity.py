@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4, uuid7
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import HTTPException
@@ -8,21 +9,25 @@ from fastapi import HTTPException
 from openswe.github.pull_requests import PullRequest
 from openswe.jobs.queue import Job
 from openswe.proactivity import heartbeat as heartbeat_module
+from openswe.proactivity import proactivity_engine as engine_module
 from openswe.proactivity import signals as signals_module
 from openswe.proactivity.heartbeat import ProactiveHeartbeat
-from openswe.proactivity.proactivity_engine import OfferRefused, ProactivityEngine
+from openswe.proactivity.proactivity_engine import OfferRefused, ProactivityEngine, check_in_id
 from openswe.proactivity.signals import CheckInSignals, PullRequestSignal
 from openswe.run_config import RunConfig
 from openswe.schedules.store import ScheduleTrigger
+from openswe.slack.availability import ReviewerAvailability, WorkHours
 from openswe.slack.thread_mentions import SlackThreadMention
 from openswe.threads.index import IndexedThread, ThreadSearch
 from openswe.threads.read_state import THREAD_READ_STATES
 from openswe.threads.store import THREADS
-from openswe.tools.access import direct_user_run
-from openswe.users import User, UserPreferencesPatch
+from openswe.tools import access as access_module
+from openswe.tools import proactivity as proactivity_tools
+from openswe.tools.access import Access, direct_user_run
+from openswe.users import User, UserPreferences, UserPreferencesPatch
 from openswe.webhooks.event_log import EventLog, LoggedEvent
 
-NOW = datetime(2026, 11, 20, 15, tzinfo=UTC)
+NOW = datetime(2026, 11, 19, 15, tzinfo=UTC)
 
 
 def _thread(
@@ -112,8 +117,8 @@ class _CheckIns:
         ) -> CheckInSignals:
             return signals or CheckInSignals(since=since)
 
-        async def notify(_self: ProactiveHeartbeat, thread_id: str) -> None:
-            self.notified.append(thread_id)
+        async def notify(_user: User, *, key: str, body: str, **_: object) -> None:
+            self.notified.append(f"{key}: {body}")
 
         async def mark(_login: str, thread_id: str, *, viewed: bool, **_: object) -> None:
             if not viewed:
@@ -130,7 +135,8 @@ class _CheckIns:
         monkeypatch.setattr(heartbeat_module, "dispatch_agent_run", dispatch)
         monkeypatch.setattr(User, "merge_preferences", merge)
         monkeypatch.setattr(ProactiveHeartbeat, "_recent_threads", recent)
-        monkeypatch.setattr(ProactiveHeartbeat, "_notify", notify)
+        monkeypatch.setattr(engine_module.AppNotification, "send", notify)
+        monkeypatch.setattr(engine_module, "dashboard_thread_url", lambda thread_id: thread_id)
         monkeypatch.setattr(CheckInSignals, "gather", classmethod(gather))
 
 
@@ -156,7 +162,7 @@ async def test_check_ins_happen_in_one_thread_when_something_changed(
     engine = ProactivityEngine(User(id=uuid7(), preferences={}), "alice")
 
     first = await ProactiveHeartbeat(engine, NOW).beat()
-    second = await ProactiveHeartbeat(engine, NOW + timedelta(hours=3)).beat()
+    second = await ProactiveHeartbeat(engine, NOW + timedelta(hours=1)).beat()
 
     assert (first, second) == ("started", "checking_in")
     assert len(check_ins.started) == 1
@@ -164,15 +170,60 @@ async def test_check_ins_happen_in_one_thread_when_something_changed(
     assert "changes_requested" in check_ins.started[0]
     thread_id = check_ins.saved[0].proactive_thread_id
     assert check_ins.dispatched == [(thread_id, "enqueue")]
-    assert check_ins.surfaced == [thread_id]
-    assert check_ins.unread == [thread_id, thread_id]
+    assert check_ins.surfaced == check_ins.unread == check_ins.notified == []
     assert direct_user_run(RunConfig.parse({"source": "dashboard"}))
     assert not any(
         direct_user_run(RunConfig.parse({**configurable, "source": "dashboard"}))
         for configurable in check_ins.configurables
     )
-    assert check_ins.notified == [thread_id, thread_id]
-    assert check_ins.saved[-1].proactive_checked_at == (NOW + timedelta(hours=3)).isoformat()
+    assert check_ins.saved[-1].proactive_checked_at == (NOW + timedelta(hours=1)).isoformat()
+
+
+async def test_recorded_offer_surfaces_the_check_in_once_it_has_a_suggestion(
+    monkeypatch: pytest.MonkeyPatch, registry_db: None
+) -> None:
+    thread = _thread(NOW - timedelta(hours=1))
+    check_ins = _CheckIns(monkeypatch, {thread.thread_id: thread})
+    user = User(
+        id=uuid7(),
+        preferences={
+            "experimental_proactivity": True,
+            "proactive_thread_id": thread.thread_id,
+            "proactive_checked_at": NOW.isoformat(),
+        },
+    )
+    monkeypatch.setattr(User, "github_login", property(lambda _: "alice"))
+    configurable: dict[str, object] = {
+        "github_login": "alice",
+        "proactive_check_in": False,
+        "thread_id": thread.thread_id,
+    }
+    check_in = check_in_id(user.id, NOW.isoformat())
+    metadata = {
+        "proactive_check_in_id": check_in,
+        "proactive_check_in_headline": "1 review request",
+    }
+    config = {"configurable": configurable, "metadata": metadata}
+
+    async def person(_cls: type[User], _provider: str, _login: str) -> User:
+        return user
+
+    async def authorized() -> Access:
+        return Access(private=True, owner=True)
+
+    monkeypatch.setattr(User, "for_login", classmethod(person))
+    monkeypatch.setattr(access_module, "resolve_access", authorized)
+    monkeypatch.setattr(proactivity_tools, "get_config", lambda: config)
+    assert not (await proactivity_tools.record_proactive_offer("one_off", 1))["ok"]
+    assert check_ins.notified == []
+    configurable["proactive_check_in"] = True
+    for position in (1, 1, 2):
+        assert (await proactivity_tools.record_proactive_offer("one_off", position))["ok"]
+    assert thread.thread_id in check_ins.surfaced and thread.thread_id in check_ins.unread
+    assert set(check_ins.notified) == {
+        f"proactive-check-in:{check_in}: New since your last check-in: 1 review request. "
+        "Robin has suggestions for you."
+    }
 
 
 async def test_quiet_check_ins_wait_until_a_day_has_passed(
@@ -191,6 +242,42 @@ async def test_quiet_check_ins_wait_until_a_day_has_passed(
     assert await ProactiveHeartbeat(engine, NOW, manual=True).beat() == "checking_in"
     assert await ProactiveHeartbeat(engine, NOW + timedelta(days=1)).beat() == "checking_in"
     assert check_ins.notified == []
+
+
+@pytest.mark.parametrize(
+    ("now", "zone", "out_of_office", "expected"),
+    [
+        (NOW, "America/Los_Angeles", False, "started"),
+        (datetime(2026, 11, 19, 12, tzinfo=UTC), "America/Los_Angeles", False, "away"),
+        (datetime(2026, 11, 20, 7, 30, tzinfo=UTC), "America/Los_Angeles", False, "started"),
+        (datetime(2026, 11, 20, 8, tzinfo=UTC), "America/Los_Angeles", False, "away"),
+        (NOW, "America/New_York", True, "away"),
+        (NOW, "America/New_York", None, "started"),
+        (NOW, None, False, "started"),
+        (datetime(2026, 12, 6, 20, tzinfo=UTC), "Pacific/Auckland", False, "started"),
+        (datetime(2026, 12, 6, 20, tzinfo=UTC), None, False, "away"),
+    ],
+)
+async def test_check_ins_wait_for_working_hours(
+    monkeypatch: pytest.MonkeyPatch,
+    now: datetime,
+    zone: str | None,
+    out_of_office: bool | None,
+    expected: str,
+) -> None:
+    check_ins = _CheckIns(monkeypatch, {}, _changed(now))
+
+    async def availability(
+        _user: User, *, on_shift_at: datetime, hours: WorkHours
+    ) -> ReviewerAvailability:
+        return ReviewerAvailability(ZoneInfo(zone) if zone else None, out_of_office, hours)
+
+    monkeypatch.setattr(ReviewerAvailability, "for_user", availability)
+    engine = ProactivityEngine(User(id=uuid7(), preferences={}), "alice")
+
+    assert await ProactiveHeartbeat(engine, now).beat() == expected
+    assert len(check_ins.started) == (expected == "started")
+    assert await ProactiveHeartbeat(engine, now, manual=True).beat() != "away"
 
 
 async def test_a_busy_check_in_thread_waits_for_the_next_beat(
@@ -306,6 +393,11 @@ async def test_signals_keep_only_what_the_person_can_read(
     assert [pull.label for pull in signals.pull_requests] == [readable.label]
     assert signals.pull_requests[0].title == "Fix bbilling/b"
     assert signals.changed
+    assert signals.headline() == "1 pull request update and 1 review request"
+    assert (
+        CheckInSignals(since=NOW, mentions=["a", "b"]).headline()
+        == "2 Slack threads mentioning you"
+    )
     (update,) = signals.pull_requests[0].updates
     assert "@bob changes_requested" in update
     assert "@robin-agent[bot]" in signals.review_requests[0]
@@ -351,6 +443,25 @@ async def test_a_manual_run_beats_only_for_someone_opted_in(
         await ProactiveHeartbeat.run_for(Job.model_construct(payload={"user_id": str(user_id)}))
 
     assert beats == [opted_in]
+
+
+async def test_turning_proactivity_on_checks_in_right_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    triggered: list[User] = []
+
+    async def trigger(_cls: type[ProactiveHeartbeat], user: User, **_: object) -> None:
+        triggered.append(user)
+
+    monkeypatch.setattr(ProactiveHeartbeat, "trigger", classmethod(trigger))
+    user = User(id=uuid7())
+    on, off = UserPreferences(experimental_proactivity=True), UserPreferences()
+
+    await ProactiveHeartbeat.turned_on(user, was_on=False, preferences=on)
+    await ProactiveHeartbeat.turned_on(user, was_on=True, preferences=on)
+    await ProactiveHeartbeat.turned_on(user, was_on=True, preferences=off)
+
+    assert triggered == [user]
 
 
 async def test_heartbeat_reads_past_a_page_of_automation_runs(

@@ -146,6 +146,7 @@ async def test_pr_ready_for_review_submits_approval_withheld_on_draft(
         decision="would_approve",
         explanation="Dead code removal.",
         policy_sha256=PublishedAssessment.policy_digest(policy.render()),
+        skills_unavailable=True,
     ).save()
     fake_client = MagicMock()
     fake_client.runs.create = AsyncMock()
@@ -161,14 +162,40 @@ async def test_pr_ready_for_review_submits_approval_withheld_on_draft(
     findings = AsyncMock(return_value=[])
     monkeypatch.setattr(assessment_feedback, "list_findings", findings)
     approvals: list[dict[str, Any]] = []
+    changed_path = "open-swe/openswe/resources/default_prompt.md"
+    base = "b" * 40
 
     def github(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/graphql":
+            return httpx2.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "baseRefOid": base,
+                                "headRefOid": head,
+                                "reviews": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                            }
+                        }
+                    }
+                },
+            )
         if request.method == "POST" and request.url.path.endswith("/pulls/7/reviews"):
             approvals.append(json.loads(request.content))
             return httpx2.Response(200, json={"id": 11})
+        if request.method == "GET" and request.url.path.endswith("/pulls/7/files"):
+            return httpx2.Response(200, json=[{"filename": changed_path, "status": "modified"}])
         if request.method == "GET" and request.url.path.endswith("/pulls/7"):
             return httpx2.Response(
-                200, json={"number": 7, "state": "open", "draft": False, "head": {"sha": head}}
+                200,
+                json={
+                    "number": 7,
+                    "state": "open",
+                    "draft": False,
+                    "head": {"sha": head},
+                    "base": {"sha": base},
+                },
             )
         return httpx2.Response(404, json={})
 
@@ -194,6 +221,12 @@ async def test_pr_ready_for_review_submits_approval_withheld_on_draft(
     fake_client.runs.create.assert_not_called()
     mode.return_value = "approve"
 
+    await github_webhooks.process_github_pr_ready(payload)
+    assert approvals == []
+    assert fake_client.runs.create.await_count == 1
+    fake_client.runs.create.reset_mock()
+    changed_path = "docs/guide.md"
+
     findings.return_value = [{"id": "f1", "status": "open"}]
     await github_webhooks.process_github_pr_ready(payload)
     current_policy.return_value = ApprovalPolicy(
@@ -215,6 +248,7 @@ async def test_pr_ready_for_review_submits_approval_withheld_on_draft(
     assert len(approvals) == 1
     assert approvals[0]["event"] == "APPROVE"
     assert approvals[0]["commit_id"] == head
+    assert "> [!WARNING]" in approvals[0]["body"]
     latest = await PublishedAssessment.latest("lc", "repo", 7)
     assert latest is not None and latest.review_id == 11 and latest.approved
 

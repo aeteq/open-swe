@@ -86,6 +86,8 @@ class LangSmithServer:
     revocations: list[str] = field(default_factory=list)
     checking_membership: asyncio.Event | None = None
     resume_membership: asyncio.Event | None = None
+    issued_at: datetime | None = None
+    identity_delay: float = 0.0
 
     async def expire_authorization(self, key: str) -> None:
         credential = await load_credential("langsmith_login", key)
@@ -152,12 +154,14 @@ class LangSmithServer:
             else:
                 assert body["code_verifier"][0]
                 assert body["redirect_uri"] == [CALLBACK]
+            self.issued_at = datetime.now(UTC)
             return httpx2.Response(
                 200, json={"access_token": "access", "refresh_token": "refresh", "expires_in": 3600}
             )
         assert request.headers["authorization"] == "Bearer access"
         if request.url.path == "/userinfo":
             self.authorizations += 1
+            await asyncio.sleep(self.identity_delay)
             return httpx2.Response(
                 200,
                 json={
@@ -296,12 +300,16 @@ async def test_langsmith_credentials_authenticate_without_a_robin_cookie(
             "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()],
         }
     )
-    assert (await oauth.require_session(request))["user_id"] == str(user.id)
+    session = await oauth.require_session(request)
+    assert session["user_id"] == str(user.id)
+    assert DashboardPrincipal.from_session(session).tenant_id == server.deployment_workspace
     if (
         headers.get("Authorization") in {f"Bearer {token}" for token in LANGSMITH_BEARERS}
         or "Cookie" in headers
     ):
-        assert (await require_principal(request)).person == user.session_login
+        principal = await require_principal(request)
+        assert principal.person == user.session_login
+        assert principal.tenant_id == server.deployment_workspace
     assert await agent_server_auth.authenticate(request.scope) == {
         "identity": user.session_login,
         "permissions": [],
@@ -469,6 +477,7 @@ async def test_langsmith_passthrough_keeps_robin_path_and_csrf_checks(langsmith_
 
 async def test_desktop_login_is_independent_and_pkce_bound(langsmith_client) -> None:
     server, client = langsmith_client
+    server.identity_delay = 0.05
     github_user = await User.sign_in("github", "1", login="alice", email="alice@example.com")
     callback = await server.desktop_login(client)
     assert callback.status_code == 302
@@ -482,6 +491,9 @@ async def test_desktop_login_is_independent_and_pkce_bound(langsmith_client) -> 
     assert (await client.get("/dashboard/api/me")).status_code == 401
     client.cookies.delete(oauth.COOKIE_NAME)
     assert (await server.exchange(client, callback, "wrong-verifier")).status_code == 400
+    access_path = "/dashboard/api/auth/desktop/langsmith-access"
+    desktop_origin = {"Origin": "robin://app"}
+    assert (await client.post(access_path, headers=desktop_origin)).status_code == 401
     exchanged = await server.exchange(client, callback)
     assert exchanged.status_code == 200
     session = oauth.decode_session(exchanged.json()["session"])
@@ -498,6 +510,29 @@ async def test_desktop_login_is_independent_and_pkce_bound(langsmith_client) -> 
     profile = await get_profile(session["sub"])
     assert profile is not None and profile["draft_prs"] is False
     client.cookies.set(oauth.COOKIE_NAME, exchanged.json()["session"])
+    assert (
+        await client.post(access_path, headers={"Origin": "https://dashboard.example"})
+    ).status_code == 403
+    granted = await client.post(
+        access_path, headers={**desktop_origin, "X-User-Id": "another-user"}
+    )
+    assert granted.status_code == 200
+    assert granted.headers["cache-control"] == "no-store"
+    access = granted.json()
+    assert access["api_url"] == ISSUER
+    assert access["headers"] == {
+        "Authorization": "Bearer access",
+        "X-Organization-Id": server.deployment_org,
+        "X-Tenant-Id": server.deployment_workspace,
+        "X-User-Id": server.subject,
+    }
+    assert "refresh_token" not in access
+    assert server.issued_at is not None
+    assert (
+        datetime.now(UTC)
+        < datetime.fromisoformat(access["expires_at"])
+        <= server.issued_at + timedelta(seconds=3600)
+    )
     me = await client.get("/dashboard/api/me")
     assert me.status_code == 200
     assert me.json()["github_login"] is None and me.json()["auth_provider"] == "langsmith"
@@ -770,13 +805,21 @@ async def test_expired_login_tokens_refresh_and_revoked_grants_fail_closed(
     )
     server.revoked = revoked
     client.cookies.set(oauth.COOKIE_NAME, exchanged.json()["session"])
-    response = await client.get("/dashboard/api/me")
+    response = await client.post(
+        "/dashboard/api/auth/desktop/langsmith-access", headers={"Origin": "robin://app"}
+    )
     assert response.status_code == (401 if revoked else 200)
     stored = await load_credential("langsmith_login", session["sub"])
     if revoked:
         assert stored is None
     else:
         assert stored is not None and decrypt_token(stored.encrypted_access_token) == "access"
+        assert response.json()["headers"]["Authorization"] == "Bearer access"
+        assert (
+            datetime.fromisoformat(response.json()["expires_at"]) == stored.access_token_expires_at
+        )
+        assert server.issued_at is not None
+        assert stored.access_token_expires_at <= server.issued_at + timedelta(seconds=3600)
         assert (await client.get("/dashboard/api/me")).status_code == 200
     assert server.refreshes == 1
 
@@ -1172,6 +1215,23 @@ async def test_a_run_calls_models_as_the_person_who_started_it(
     assert await langsmith_oauth.LangSmithModelAccess.for_run(review).credential() == (
         GatewayCredential()
     )
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["deployed", "local"])
+async def test_backend_model_calls_use_the_explicit_gateway_key_locally(
+    monkeypatch: pytest.MonkeyPatch, local: bool
+) -> None:
+    monkeypatch.setenv("LANGSMITH_LANGGRAPH_API_VARIANT", "local_dev" if local else "licensed")
+    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "test-gateway-key")
+
+    async def access_token(login: str) -> str:
+        return "person-token"
+
+    monkeypatch.setattr(langsmith_oauth, "langsmith_access_token", access_token)
+    access = langsmith_oauth.LangSmithModelAccess(uuid4())
+
+    assert await access.token() == ("test-gateway-key" if local else "person-token")
+    assert await access.credential() == GatewayCredential(token="person-token")
 
 
 @pytest.mark.parametrize("case", ["never_linked", "lapsed", "langsmith_down", "langsmith_blip"])

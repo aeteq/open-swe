@@ -100,6 +100,8 @@ describe("Messages", () => {
         ],
         ["system:api_key/key-1", "Investigate the nightly job failure"],
         ["system:github_actions/org/repo", "Fix the deployment check"],
+        ["system:schedule:nightly-triage", "Triage yesterday's failed runs"],
+        ["system:bot/workspace-1", "Summarize open incidents"],
       ].map(
         ([sender, text]) =>
           new HumanMessage({
@@ -129,6 +131,8 @@ describe("Messages", () => {
     ).toBeTruthy()
     expect(screen.getByText("Investigate the nightly job failure")).toBeTruthy()
     expect(screen.getByText("Fix the deployment check")).toBeTruthy()
+    expect(screen.getByText("Triage yesterday's failed runs")).toBeTruthy()
+    expect(screen.getByText("Summarize open incidents")).toBeTruthy()
     expect(screen.queryByTestId("system-message-toggle")).toBeNull()
   })
 
@@ -1354,6 +1358,86 @@ describe("Messages", () => {
     expect(details.getAttribute("aria-expanded")).toBe("true")
     expect(await screen.findByText("Provider returned 503")).toBeTruthy()
     expect(loadOutput).toHaveBeenCalledTimes(1)
+  })
+
+  it("shows a subagent whose run ended without a result as stopped", () => {
+    const messages = streamMessagesToUi(
+      [
+        new AIMessage({
+          id: "delegate",
+          content: "",
+          tool_calls: [
+            {
+              id: "task-1",
+              name: "task",
+              args: {
+                subagent_type: "general-purpose",
+                description: "Investigate test failure",
+              },
+            },
+          ],
+        }),
+      ],
+      [
+        {
+          id: "task-1",
+          callId: "task-1",
+          name: "task",
+          namespace: ["tools:task-1"],
+          input: {},
+          args: {},
+          output: null,
+          status: "incomplete",
+          error: undefined,
+        },
+      ]
+    )
+
+    render(<Messages messages={messages} isStreaming={false} />, { wrapper })
+
+    expect(screen.getByText("Canceled")).toBeTruthy()
+    expect(screen.queryByText("Running")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Worked · 1 action" }))
+    expect(screen.getByText("general-purpose stopped")).toBeTruthy()
+    expect(screen.queryByText("general-purpose running")).toBeNull()
+  })
+
+  it("shows the proposed diff of an edit its run stopped", () => {
+    const message: Message = {
+      id: "stopped-edit",
+      author: "agent",
+      timestamp: "2026-09-03T10:00:05Z",
+      chunks: [
+        {
+          kind: "tool-execution",
+          toolCallId: "edit-1",
+          title: "edit_file",
+          toolName: "edit_file",
+          toolKind: "edit",
+          status: "stopped",
+          input: { file_path: "/workspace/app.py" },
+          diffData: {
+            filePath: "/workspace/app.py",
+            originalContent: "greeting = 'hi'\n",
+            newContent: "greeting = 'hello'\n",
+            isNewFile: false,
+            isBinary: false,
+            isTruncated: false,
+            totalLines: 1,
+          },
+        },
+      ],
+    }
+
+    const { container } = render(
+      <Messages messages={[message]} isStreaming={false} />,
+      { wrapper }
+    )
+
+    expect(screen.queryByText("Editing")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Details for Edit" }))
+    expect(screen.getAllByText("app.py")).toHaveLength(2)
+    expect(container.textContent).not.toContain("file_path")
   })
 
   it("times work after an interjection from the new agent message", () => {

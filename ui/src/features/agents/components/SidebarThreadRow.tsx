@@ -30,18 +30,21 @@ import { DotsThreeIcon } from "@phosphor-icons/react/dist/ssr/DotsThree"
 import { FolderIcon } from "@phosphor-icons/react/dist/ssr/Folder"
 import { GitMergeIcon } from "@phosphor-icons/react/dist/ssr/GitMerge"
 import { GitPullRequestIcon } from "@phosphor-icons/react/dist/ssr/GitPullRequest"
-import { LockIcon } from "@phosphor-icons/react/dist/ssr/Lock"
 import { RobotIcon } from "@phosphor-icons/react/dist/ssr/Robot"
 import { WarningCircleIcon } from "@phosphor-icons/react/dist/ssr/WarningCircle"
 import { Link, useSearch } from "@tanstack/react-router"
 import { useContext, useEffect, useRef, useState } from "react"
+import { toast } from "sonner"
 
 import type { PullRequestSnapshot } from "@/features/agents/lib/api"
 import type {
   AgentSubagentSummary,
   AgentThread,
 } from "@/features/agents/lib/types"
-import type { SidebarThreadItem } from "@/features/agents/lib/sidebarThreads"
+import {
+  threadIndicator,
+  type SidebarThreadItem,
+} from "@/features/agents/lib/sidebarThreads"
 import { DeleteThreadDialog } from "@/features/agents/components/DeleteThreadDialog"
 import { parsePullRequestReference } from "@/features/reviews/search"
 import { ThreadMenuItems } from "@/features/agents/components/ThreadMenuItems"
@@ -369,6 +372,31 @@ function TreeBranch() {
   )
 }
 
+function openDesktopThreadTab(event: React.MouseEvent<HTMLAnchorElement>) {
+  const openThreadTab = window.openSweDesktop?.openThreadTab
+  if (
+    !openThreadTab ||
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return
+  const target = new URL(event.currentTarget.href)
+  if (
+    target.pathname.replace(/\/$/, "") ===
+    window.location.pathname.replace(/\/$/, "")
+  )
+    return
+  event.preventDefault()
+  void openThreadTab(event.currentTarget.href).catch((error: unknown) => {
+    console.error("Could not open desktop thread tab", error)
+    toast.error("Could not open thread tab")
+  })
+}
+
 export function PendingSidebarThreadRow({
   item,
   isActive,
@@ -519,7 +547,14 @@ export function SidebarThreadRow({
   const activeRowRef = useRef<HTMLAnchorElement>(null)
   useScrollIntoView(activeRowRef, rowIsActive && !hidden)
 
-  const unread = !item.viewed
+  const indicator = threadIndicator.forThread(item, needsApproval)
+  const failure =
+    indicator !== "error"
+      ? undefined
+      : item.reviewPage
+        ? "Review failed"
+        : "Last run failed"
+  const rowLabel = `${item.title}${failure ? `, ${failure.toLowerCase()}` : ""}${selected ? ", selected" : ""}`
   const isDeleting =
     deleteThread.isPending && deleteThread.variables === item.id
 
@@ -538,6 +573,7 @@ export function SidebarThreadRow({
     if (event.pointerType !== "mouse" || event.button !== 0) return
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     if (isActive || contextMenuOpen || moreMenuOpen) return
+    if (window.openSweDesktop?.openThreadTab) return
     const control =
       event.target instanceof Element &&
       event.target.closest("button, [role=button]")
@@ -559,6 +595,7 @@ export function SidebarThreadRow({
     if (selection?.click(event, item)) return
     markViewed()
     onNavigate?.()
+    if (!item.reviewPage) openDesktopThreadTab(event)
   }
 
   const saveTitle = () => {
@@ -616,15 +653,15 @@ export function SidebarThreadRow({
           (moreMenuOpen || titleDraft !== null) && "invisible min-w-6"
         )}
       >
-        {needsApproval ? (
+        {indicator === "approval" ? (
           <Badge size="xxs" color="warning">
             Needs approval
           </Badge>
-        ) : item.status === "running" || item.waitingForDelegatedWork ? (
+        ) : indicator === "running" ? (
           <RunningIndicator label="Thread running" />
-        ) : item.status === "error" ? (
+        ) : indicator === "error" ? (
           <ErrorIndicator label="Thread error" />
-        ) : unread ? (
+        ) : indicator === "unread" ? (
           <span
             className="size-2 rounded-full bg-brand"
             aria-label="Unread thread"
@@ -671,7 +708,7 @@ export function SidebarThreadRow({
         data-thread-title={item.title}
         data-thread-pinned={pinned}
         data-thread-archived={archived}
-        aria-label={selected ? `${item.title}, selected` : item.title}
+        aria-label={rowLabel}
       >
         {rowContent}
       </Link>
@@ -689,7 +726,7 @@ export function SidebarThreadRow({
         data-thread-title={item.title}
         data-thread-pinned={pinned}
         data-thread-archived={archived}
-        aria-label={selected ? `${item.title}, selected` : item.title}
+        aria-label={rowLabel}
       >
         {rowContent}
       </Link>
@@ -742,7 +779,9 @@ export function SidebarThreadRow({
           >
             <RowHoverCard
               trigger={link}
-              card={<ThreadHoverCard item={item} live={live} />}
+              card={
+                <ThreadHoverCard item={item} live={live} failure={failure} />
+              }
             >
               {titleDraft !== null ? (
                 <IconButton
@@ -961,9 +1000,11 @@ function RowHoverCard({
 function ThreadHoverCard({
   item,
   live,
+  failure,
 }: {
   item: SidebarThreadItem
   live?: PullRequestSnapshot
+  failure?: string
 }) {
   const reference = parsePullRequestReference(item.pr?.url ?? "")
   const prContent = item.pr && (
@@ -979,22 +1020,25 @@ function ThreadHoverCard({
 
   return (
     <div className="flex min-w-0 flex-col gap-space-2">
-      <div className="flex items-start gap-space-2">
+      <div className="flex items-baseline gap-space-2">
         <span className="min-w-0 flex-1 text-xs font-medium text-primary">
           {item.title}
         </span>
-        {item.thread.visibility === "private" && (
-          <LockIcon
-            size={ICON_SIZE}
-            weight="regular"
-            className="mt-0.5 shrink-0 text-icon-secondary"
-            aria-label="Private thread"
-          />
+        {item.thread.visibility === "public" && (
+          <Badge size="xxs" color="secondary" className="shrink-0">
+            Shared
+          </Badge>
         )}
-        <span className="mt-px shrink-0 text-xxs text-secondary">
+        <span className="shrink-0 text-xxs text-secondary">
           {compactAge(item.updatedAt)}
         </span>
       </div>
+      {failure && (
+        <p className="text-xs text-error-secondary">
+          {failure}. Open the {item.reviewPage ? "review" : "thread"} for
+          details.
+        </p>
+      )}
       {item.repoLabel && (
         <div className="flex min-w-0 items-center gap-space-2 text-secondary">
           <FolderIcon size={ICON_SIZE} weight="regular" className="shrink-0" />
@@ -1112,7 +1156,10 @@ function SidebarTaskWorkerRow({
         search={{}}
         aria-current={rowIsActive ? "page" : undefined}
         title={`${worker.title} — ${status}`}
-        onClick={onNavigate}
+        onClick={(event) => {
+          onNavigate?.()
+          openDesktopThreadTab(event)
+        }}
         {...sidebarRowProps({
           active: rowIsActive,
           archived: worker.resolved === true,

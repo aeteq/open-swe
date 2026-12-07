@@ -22,22 +22,33 @@ from langchain.agents.middleware.types import (
     ModelResponse,
 )
 from langchain_anthropic import ChatAnthropic
+from langchain_anthropic import StreamChunkTimeoutError as AnthropicStreamChunkTimeoutError
+from langchain_anthropic.chat_models import AnthropicConnectionError, AnthropicTimeoutError
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     AnyMessage,
     BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.runnables import RunnableBinding
 from langchain_core.tools import tool
 from langchain_fireworks import ChatFireworks
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from langchain_openai import ChatOpenAI
-from langchain_openai.chat_models.base import OpenAIInvalidRequestError, OpenAIStreamServerError
+from langchain_openai.chat_models._client_utils import StreamChunkTimeoutError
+from langchain_openai.chat_models.base import (
+    OpenAIConnectionError,
+    OpenAIInvalidRequestError,
+    OpenAIStreamServerError,
+    OpenAITimeoutError,
+)
 from langgraph.runtime import Runtime
 from langsmith.run_trees import RunTree
 from pydantic import SecretStr
@@ -48,8 +59,8 @@ from rt.middleware import BackendRunMiddleware, ModelCall, ReportRepliesMiddlewa
 from rt.model_calls import (
     MODEL_OUTAGE_MESSAGE,
     LooseOpenAIToolsMiddleware,
-    ModelCallTimeoutError,
     ModelCallTimeoutMiddleware,
+    OpenAIAttemptTimeoutMiddleware,
     OutputLimitContinuationMiddleware,
     OutputLimitMiddleware,
     ReplayableHistoryMiddleware,
@@ -57,11 +68,10 @@ from rt.model_calls import (
     is_transient,
     model_call_guards,
 )
-from rt.model_retries import ModelRetriesMiddleware
+from rt.model_retries import ModelCallTimeoutError, ModelRetriesMiddleware
 from rt.models import ModelSpec, build_model
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
 from rt.run_tools import RunModelCallLimit
-from rt.tools import STATE_KEY
 from rt.tracing import TurnTrace
 from runtime_api.catalog import (
     Catalog,
@@ -195,7 +205,22 @@ async def test_personal_context_follows_shared_context_without_crossing_conversa
     assert replayed.messages == forwarded.messages
 
 
-async def test_empty_thinking_blocks_are_dropped_only_for_anthropic() -> None:
+async def test_unreplayable_thinking_blocks_are_dropped_only_for_anthropic() -> None:
+    gemini = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "unsigned thought", "index": 0},
+            {"type": "thinking", "thinking": "signed thought", "signature": "g", "index": 1},
+            {"type": "text", "text": "ok"},
+        ],
+        response_metadata={"model_provider": "google_genai"},
+    )
+    assert (await _forwarded(ReplayableHistoryMiddleware(), [gemini], _ANTHROPIC)).messages[
+        0
+    ].content == [{"type": "text", "text": "ok"}]
+    assert (await _forwarded(ReplayableHistoryMiddleware(), [gemini], _OPENAI)).messages[
+        0
+    ] is gemini
+
     reply = AIMessage(
         content=[
             {"type": "thinking", "signature": "s", "thinking": ""},
@@ -394,6 +419,91 @@ async def test_a_provider_timeout_is_not_reported_as_budget_exhaustion() -> None
         )
 
     assert raised.value is error
+
+
+_RETRIED_OPENAI = ChatOpenAI(model="gpt-6.2-sol", api_key=SecretStr("test"), max_retries=0)
+_RETRIED_ANTHROPIC = ChatAnthropic(
+    model_name="claude-opus-5-5", api_key=SecretStr("test"), max_retries=0
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "script", "attempts", "answered"),
+    [
+        (_RETRIED_OPENAI, ["runaway"], 2, True),
+        # A reply that runs away again goes to the fallback rather than a third attempt.
+        (_RETRIED_OPENAI, ["runaway"] * 6, 2, False),
+        # A stream that stalls after its first chunk is not a deadline: the runaway after
+        # it still gets its retry.
+        (_RETRIED_OPENAI, ["stall", "runaway"], 3, True),
+        (_RETRIED_ANTHROPIC, ["runaway"], 1, True),
+        # The integration's `stream_chunk_timeout` firing before any chunk counts as one.
+        (_RETRIED_OPENAI, ["silent"], 2, True),
+        (_RETRIED_OPENAI, ["silent"] * 6, 2, False),
+        (_RETRIED_OPENAI, ["silent", "runaway"], 2, False),
+        (_RETRIED_ANTHROPIC, ["silent-anthropic"] * 6, 2, False),
+        (
+            ChatOpenAI(
+                model="grok-4.7",
+                api_key=SecretStr("test"),
+                base_url="https://gateway.smith.langchain.com/xai/v1",
+                max_retries=0,
+            ),
+            ["silent", "silent"],
+            3,
+            True,
+        ),
+    ],
+    ids=[
+        "openai-recovers",
+        "openai-runs-away-again",
+        "stall-then-runaway",
+        "anthropic-unbounded",
+        "silent-then-answers",
+        "silent-again",
+        "silent-then-runaway",
+        "anthropic-silent-again",
+        "grok-silent-twice-then-answers",
+    ],
+)
+async def test_model_timeout_retry_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    model: BaseChatModel,
+    script: list[str],
+    attempts: int,
+    answered: bool,
+) -> None:
+    monkeypatch.setattr("rt.model_retries.random.uniform", lambda *args: 0.0)
+    monkeypatch.setattr("rt.model_retries.get_stream_writer", lambda: lambda event: None)
+    models: list[object] = []
+
+    async def provider(request: ModelRequest) -> ModelResponse:
+        models.append(request.model)
+        step = script[len(models) - 1] if len(models) <= len(script) else "answer"
+        if step == "stall":
+            raise StreamChunkTimeoutError(120.0, model_name="gpt-6.2-sol", chunks_received=3)
+        if step == "silent":
+            raise StreamChunkTimeoutError(120.0, model_name="gpt-6.2-sol")
+        if step == "silent-anthropic":
+            raise AnthropicStreamChunkTimeoutError(
+                120.0, model_name="claude-opus-5-5", phase="stream_open"
+            )
+        if step == "runaway":
+            await asyncio.sleep(0.2)
+        return ModelResponse(result=[AIMessage(content="answered")])
+
+    attempt = OpenAIAttemptTimeoutMiddleware(timeout_seconds=0.05)
+    call = ModelRetriesMiddleware().awrap_model_call(
+        ModelRequest(model=model, messages=[HumanMessage(content="go")]),
+        lambda request: attempt.awrap_model_call(request, provider),
+    )
+
+    if answered:
+        assert (await call).result[0].content == "answered"
+    else:
+        with pytest.raises(TimeoutError):
+            await call
+    assert models == [model] * attempts
 
 
 @pytest.mark.parametrize(
@@ -888,21 +998,7 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
         assert await RUN_GATEWAY.route() == ("auto" if request.model is _ANTHROPIC else "default")
         if request.model is _ANTHROPIC:
             raise TimeoutError("overloaded")
-        return ModelResponse(
-            result=[
-                AIMessage(
-                    content="",
-                    tool_calls=[{"name": "_search", "args": {"query": "checks"}, "id": "search-1"}],
-                    response_metadata={"model_name": "gpt"},
-                    usage_metadata={
-                        "input_tokens": 1000,
-                        "output_tokens": 10,
-                        "total_tokens": 1010,
-                        "input_token_details": {"cache_read": 900},
-                    },
-                )
-            ]
-        )
+        return ModelResponse(result=[AIMessage(content="ok")])
 
     layers: list[AgentMiddleware] = [
         RunPromptMiddleware(),
@@ -928,15 +1024,7 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
             tools=[_search],
             state=cast(AgentState, {"messages": messages, "open_swe_call": call.model_dump()}),
         )
-        response = await BackendRunMiddleware(run.backend).awrap_model_call(
-            request, _through(layers, handler)
-        )
-        assert isinstance(response, ExtendedModelResponse) and response.command is not None
-        assert isinstance(response.command.update, dict)
-        held = response.command.update[STATE_KEY]
-        assert held["routing_cache_inflight"] is False
-        assert held["routing_cache"]["model_id"] == "openai:gpt"
-        assert held["routing_cache"]["cache_read_tokens"] == 900
+        await BackendRunMiddleware(run.backend).awrap_model_call(request, _through(layers, handler))
 
     cached = {"type": "ephemeral", "ttl": "1h"}
     first, first_fallback, second, _ = sent
@@ -1543,8 +1631,6 @@ async def test_streamed_partial_output_is_superseded_on_retry_or_fallback(
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-    from langchain_core.messages import AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
 
     attempts = 0
@@ -1625,9 +1711,27 @@ async def test_streamed_partial_output_is_superseded_on_retry_or_fallback(
     assert f"attempt-{expected}" not in superseded
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadError("provider temporarily unavailable"),
+        # The integrations re-raise a dropped or timed-out stream as their own subclass.
+        OpenAIConnectionError(
+            message="Connection error.", request=httpx2.Request("POST", "https://gateway")
+        ),
+        OpenAITimeoutError(request=httpx2.Request("POST", "https://gateway")),
+        AnthropicConnectionError(
+            message="Connection error.", request=httpx2.Request("POST", "https://gateway")
+        ),
+        AnthropicTimeoutError(request=httpx2.Request("POST", "https://gateway")),
+        # Streams that keep stalling are retried like any other transient failure.
+        StreamChunkTimeoutError(120.0, model_name="gpt-6.2-sol", chunks_received=3),
+    ],
+    ids=type,
+)
 @pytest.mark.parametrize("jitter", ["lower", "upper"])
 async def test_retry_backoff_allows_a_temporary_provider_outage_to_recover(
-    monkeypatch: pytest.MonkeyPatch, jitter: str
+    monkeypatch: pytest.MonkeyPatch, jitter: str, error: Exception
 ) -> None:
     elapsed = 0.0
     attempts = 0
@@ -1641,7 +1745,7 @@ async def test_retry_backoff_allows_a_temporary_provider_outage_to_recover(
         nonlocal attempts
         attempts += 1
         if elapsed < 20:
-            raise httpx.ReadError("provider temporarily unavailable")
+            raise error
         return ModelResponse(result=[AIMessage(content="recovered")])
 
     monkeypatch.setattr("rt.model_retries.asyncio.sleep", sleep)

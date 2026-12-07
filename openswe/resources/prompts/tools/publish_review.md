@@ -1,6 +1,7 @@
 Post all current findings to the PR as a GitHub Review.
 
 Call this once at the end of a review run, after you have finished adding findings (and, on a re-review, after marking resolved findings via ``update_finding``).
+It runs after the other tool calls in its turn, ``eval`` included, so it may share a turn with the last ``update_finding`` or ``record_app_review_outcome`` calls.
 The tool posts one GitHub PR Review for eligible inline findings, records the GitHub comment/thread IDs for future re-reviews, resolves GitHub threads for findings now marked resolved, and advances the reviewer thread's ``last_reviewed_sha``.
 
 On a re-review with no new findings or assessment, it skips posting a new GitHub Review but still resolves fixed threads and updates reviewer state.
@@ -22,9 +23,8 @@ Args:
 - summary: One plain sentence, in your own words, on what the PR does and why, for a person deciding whether to review it (at most 200 characters), such as "Lets back-office users duplicate a workspace tab".
   No Markdown, file paths or code.
   Shown on the human review card Robin may post after this review; ignored once the PR already has one.
-- severity_threshold: Lowest severity to surface as inline GitHub comments (default ``medium``).
-  Lower-severity findings stay in state and are mentioned in the review summary with a link to the web app, but are not posted as inline PR comments.
-  Returns: Dictionary with ``success``, ``review_id``, ``surfaced_count``, ``hidden_count``, ``resolved_thread_count``, and sometimes ``unresolvable_findings``, plus the flags below.
+
+Returns: Dictionary with ``success``, ``review_id``, ``surfaced_count``, ``hidden_count``, ``resolved_thread_count``, and sometimes ``unresolvable_findings``, plus the flags below.
 
   ``success: true`` alone does NOT mean a GitHub Review was posted — check the flags:
 
@@ -35,3 +35,6 @@ Args:
       Do not claim publication.
 
     Only a numeric ``review_id`` (with neither flag set) confirms a real GitHub Review was created.
+
+When GitHub refuses the review, the call fails with the result as its error.
+``error_kind: pending_review`` means an unsubmitted review of Robin's own blocked it and could not be cleared: follow its ``hint`` instead of calling again.

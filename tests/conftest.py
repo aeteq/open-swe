@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openswe.dashboard import langsmith_api_keys
 from openswe.dashboard.github_link import GitHubLink
-from openswe.dashboard.langsmith_login import LangSmithLogin
+from openswe.dashboard.langsmith_login import LangSmithAccessToken, LangSmithLogin
 from openswe.dashboard.principal import DashboardPrincipal
 from openswe.github.changed_files import CHANGED_FILES
 from openswe.sandboxes.state import SANDBOX_BACKENDS, SANDBOX_CONNECTIONS
@@ -44,6 +44,8 @@ from tests.support.postgres import MigratedTemplate, isolated_database
 # What `langgraph dev` sets for its in-memory runtime; langgraph_api.config reads them on import.
 os.environ.setdefault("REDIS_URI", "fake")
 os.environ.setdefault("DATABASE_URI", ":memory:")
+# The Python in-memory runtime, as `make dev` runs it; Go core would need its gRPC server.
+os.environ.setdefault("FF_INMEM_CORE", "false")
 # A test that wants the stall watchdog turns it back on.
 os.environ.setdefault("EVENT_LOOP_STALL_MS", "0")
 
@@ -217,7 +219,7 @@ class LangSmithUsers:
 
     async def authorize_session(
         self, principal: DashboardPrincipal, *, user: User | None = None
-    ) -> str:
+    ) -> LangSmithAccessToken:
         user = self.people.get(principal.user_id) if principal.user_id else None
         if (
             user is None
@@ -229,7 +231,7 @@ class LangSmithUsers:
             )
         ):
             raise HTTPException(401, "LangSmith login expired — sign in again")
-        return "langsmith-test-token"
+        return LangSmithAccessToken("langsmith-test-token", datetime.now(UTC) + timedelta(hours=1))
 
 
 @pytest.fixture
@@ -395,6 +397,11 @@ def _execution_defaults(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
 
     monkeypatch.setattr(EXECUTION_DEFAULTS, "load", AsyncMock(return_value=ExecutionDefaults()))
     monkeypatch.setattr(EXECUTION_IMAGES, "state", AsyncMock(return_value=ImageState()))
+
+    async def published() -> tuple[ExecutionDefaults, ImageState]:
+        return await EXECUTION_DEFAULTS.load(), await EXECUTION_IMAGES.state()
+
+    monkeypatch.setattr(EXECUTION_IMAGES, "published", published)
     monkeypatch.setattr(SANDBOX_EXECUTION, "bound", AsyncMock(return_value=None))
 
 
@@ -456,6 +463,7 @@ def _refusal(url: httpx.URL | httpx2.URL) -> str | None:
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     """Refuse real network requests; MockTransport, ASGITransport and local fakes still work."""
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     send_async = httpx.AsyncHTTPTransport.handle_async_request
     send = httpx.HTTPTransport.handle_request
     send_async2 = httpx2.AsyncHTTPTransport.handle_async_request
@@ -465,24 +473,24 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
         self: httpx.AsyncHTTPTransport, request: httpx.Request
     ) -> httpx.Response:
         if refusal := _refusal(request.url):
-            raise httpx.ConnectError(refusal, request=request)
+            raise httpx.RequestError(refusal, request=request)
         return await send_async(self, request)
 
     def guarded(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
         if refusal := _refusal(request.url):
-            raise httpx.ConnectError(refusal, request=request)
+            raise httpx.RequestError(refusal, request=request)
         return send(self, request)
 
     async def guarded_async2(
         self: httpx2.AsyncHTTPTransport, request: httpx2.Request
     ) -> httpx2.Response:
         if refusal := _refusal(request.url):
-            raise httpx2.ConnectError(refusal, request=request)
+            raise httpx2.RequestError(refusal, request=request)
         return await send_async2(self, request)
 
     def guarded2(self: httpx2.HTTPTransport, request: httpx2.Request) -> httpx2.Response:
         if refusal := _refusal(request.url):
-            raise httpx2.ConnectError(refusal, request=request)
+            raise httpx2.RequestError(refusal, request=request)
         return send2(self, request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", guarded_async)

@@ -33,6 +33,7 @@ SelectField = Literal[
 
 # When someone last stopped the thread, in epoch milliseconds.
 STOPPED_AT_KEY: Final = "stopped_at_ms"
+_LIVE_RUN: Final = frozenset({"pending", "running"})
 # What the index keeps of an Agent Server thread; its values are its whole conversation.
 INDEXED_FIELDS: Final[list[ThreadSelectField]] = [
     "thread_id",
@@ -115,6 +116,11 @@ class IndexedThread(BaseModel):
     @classmethod
     def from_row(cls, row: RowMapping) -> Self:
         return cls.model_validate(dict(row))
+
+    @property
+    def latest_run_live(self) -> bool:
+        """Whether the latest run recorded in its metadata is still pending or running."""
+        return self.metadata.get("latest_run_status") in _LIVE_RUN
 
     @property
     def on_a_mac(self) -> bool:
@@ -519,7 +525,8 @@ async def update(
 
 
 async def set_status(thread_id: str, status: ThreadStatus) -> None:
-    """Record the thread's status; starting or stopping work makes its pull requests' pages stale."""
+    """Record the thread's status; starting or stopping work makes its owner's thread lists and
+    its pull requests' pages stale."""
     async with transaction() as conn:
         row = (
             (
@@ -539,7 +546,9 @@ async def set_status(thread_id: str, status: ThreadStatus) -> None:
         )
         if row is None or (row["previous_status"] == "busy") == (status == "busy"):
             return
-        for key in await IndexedThread.from_row(row).pull_requests(conn):
+        thread = IndexedThread.from_row(row)
+        await Topic.THREADS.run_status(conn, thread.metadata)
+        for key in await thread.pull_requests(conn):
             await Topic.PULL_REQUESTS.invalidate(conn, key=key)
 
 

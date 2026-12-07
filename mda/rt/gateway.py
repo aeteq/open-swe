@@ -5,6 +5,8 @@ deployment's own key (``runtime_api.models.gateway_api_key``). The backend decid
 which from the run's token (``gateway_credential``) and hands over the person's
 current token, never this deployment's key.
 
+Local runs with a configured LANGSMITH_GATEWAY_API_KEY use that key for model calls.
+
 Models are built once for every run (``rt.models``), so the one ``GATEWAY_BEARER``
 every gateway-routed model holds finds, on each request, the run it serves and that
 run's credential and current model route.
@@ -12,6 +14,7 @@ run's credential and current model route.
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Final
@@ -116,11 +119,22 @@ class RunGateway:
         """Start reading the gateway credential of a run that calls models, so its first
         model call, which checks it before the provider hears, finds it kept."""
         run = current_run()
-        if run.catalog.models is None or not run.has_run or run.awaiting_adoption:
+        if (
+            self._uses_local_key()
+            or run.catalog.models is None
+            or not run.has_run
+            or run.awaiting_adoption
+        ):
             return
         self._kept.get(run).read_ahead(run)
 
-    async def credential(self, *, strict: bool = False) -> GatewayCredential:
+    @staticmethod
+    def _uses_local_key() -> bool:
+        return os.environ.get("MDA_LOCAL_DEV") == "1" and bool(
+            os.environ.get("LANGSMITH_GATEWAY_API_KEY", "").strip()
+        )
+
+    async def credential(self) -> GatewayCredential:
         """The run's credential; this deployment's key outside a run that may ask for one.
 
         A backend that cannot answer (mid-rollout, or one from before this call) leaves
@@ -130,20 +144,16 @@ class RunGateway:
         try:
             run = current_run()
         except RuntimeError:
-            if strict:
-                raise
             # No graph context (BackendCallError is one too): not a run's call.
             logger.warning("A gateway model call outside a run uses the deployment key")
             return GatewayCredential()
         if not run.has_run or run.awaiting_adoption:
-            if strict:
-                raise RuntimeError("Contextual classification requires an active run")
+            return GatewayCredential()
+        if self._uses_local_key():
             return GatewayCredential()
         try:
             return await self._kept.get(run).get(run)
         except BackendCallError:
-            if strict:
-                raise
             logger.warning("Could not read the run's gateway credential", exc_info=True)
             return GatewayCredential()
 
@@ -159,9 +169,9 @@ class RunGateway:
         """The current call's attribution, independent of cached models and other tasks."""
         return self._route.get()
 
-    async def token(self, *, strict: bool = False) -> str:
+    async def token(self) -> str:
         """The bearer for one gateway request."""
-        credential = await self.credential(strict=strict)
+        credential = await self.credential()
         if credential.unavailable is not None:
             raise GatewaySignInRequired(credential.unavailable)
         if credential.token is not None:

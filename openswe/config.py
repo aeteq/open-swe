@@ -230,8 +230,9 @@ ENV.var(
 ENV.var(
     "MDA_DEPLOYMENT_ID",
     "LangSmith deployment id of the deployment at MDA_RUNTIME_URL (its "
-    "LANGSMITH_HOST_PROJECT_ID, `host.project_id` of its /info). Set: the backend reads the "
-    "Slack bot token MDA's Slack channel keeps in Agent Auth (mda/slack-bot-token) in "
+    "LANGSMITH_HOST_PROJECT_ID, shown as Deployment ID in the Deploy MDA workflow summary). "
+    "Set: the backend reads the Slack bot token MDA's Slack channel keeps in Agent Auth "
+    "(mda/slack-bot-token) in "
     "MDA_WORKSPACE_ID, with MDA_RUNTIME_API_KEY. Unset: it reads SLACK_BOT_TOKEN.",
 )
 ENV.var(
@@ -567,13 +568,6 @@ ENV.var(
     "OPENSWE_SOURCE_PATH",
     "Directory of OPENSWE_SOURCE_REPO that holds Open SWE, when it is not the repository root.",
 )
-ENV.var(
-    "POSTHOG_API_KEY",
-    "Optional PostHog project API key; public by design, it is also served to the dashboard "
-    "for browser capture.",
-    default="",
-)
-ENV.var("POSTHOG_HOST", "PostHog ingestion host.", default="https://us.i.posthog.com")
 ENV.var(
     "SEGMENT_BROWSER_WRITE_KEY",
     "Optional public Segment source write key for browser and backend capture, served to "

@@ -1,5 +1,5 @@
 import { Kbd } from "@langchain/macaw-components/Kbd"
-import { useShortcutLabel } from "@/lib/hotkeys"
+import { useCommandShortcutLabel } from "@/lib/desktopShortcuts"
 import {
   CaretDownIcon,
   CaretRightIcon,
@@ -100,7 +100,10 @@ import {
 } from "@/features/agents/components/MenuCheckItem"
 import { useSidebarPullRequests } from "@/features/agents/lib/prChecks"
 import { reviewPageRoute } from "@/features/reviews/lib/reviewEntry"
-import { useRunCompletionNotifier } from "@/features/agents/lib/useRunCompletionNotifier"
+import {
+  RunCompletions,
+  useRunCompletionNotifier,
+} from "@/features/agents/lib/useRunCompletionNotifier"
 import {
   cloudSidebarThread,
   groupSidebarThreadsByRecency,
@@ -164,6 +167,7 @@ export function AgentsSidebar({
   sidebarHidden,
 }: AgentsSidebarProps) {
   const pendingState = usePendingThreadStarts()
+  const [completions] = useState(() => new RunCompletions())
   const pendingStarts = pendingState.entries.filter(
     (entry) => entry.userId === user.user_id
   )
@@ -234,7 +238,8 @@ export function AgentsSidebar({
     setView,
   } = useSidebarPrefs()
   const isDesktop = Boolean(desktop)
-  const newThreadShortcut = useShortcutLabel(
+  const newThreadShortcut = useCommandShortcutLabel(
+    "new-thread",
     isDesktop ? "mod+n" : "mod+shift+o"
   )
   const repoMode = prefs.organize === "repo"
@@ -322,7 +327,12 @@ export function AgentsSidebar({
     [...pinnedThreads, ...recentsQuery.items],
     activeThreadId
   )
-  useRunCompletionNotifier(visibleThreads, activeThreadId, openThread)
+  useRunCompletionNotifier(
+    completions,
+    visibleThreads,
+    activeThreadId,
+    openThread
+  )
 
   const serverFolders = sidebarReposQuery.data ?? []
   const serverRepos = serverFolders.filter(
@@ -673,6 +683,7 @@ export function AgentsSidebar({
       includeSlack={prefs.filters.includeSlack}
       activeThreadId={activeThreadId}
       openThread={openThread}
+      completions={completions}
       hydrate={hydrateRepoThreads}
       onToggleCollapsed={() => toggleRepoCollapsed(group.key)}
       onExpand={() => expandRepo(group.key)}
@@ -792,7 +803,8 @@ export function AgentsSidebar({
         )}
       >
         <Link
-          to="/my-settings"
+          to="/agents"
+          onClick={layout.closeOnMobile}
           className="min-w-0 truncate font-heading text-lg font-semibold tracking-tight text-primary"
         >
           Robin
@@ -1050,6 +1062,7 @@ function RepoGroup({
   includeSlack,
   activeThreadId,
   openThread,
+  completions,
   hydrate,
   onToggleCollapsed,
   onExpand,
@@ -1073,6 +1086,7 @@ function RepoGroup({
   includeSlack: boolean
   activeThreadId?: string
   openThread: (threadId: string) => void
+  completions: RunCompletions
   hydrate: (threads: Array<AgentThread>) => Array<SidebarThreadItem>
   onToggleCollapsed: () => void
   onExpand: () => void
@@ -1110,7 +1124,12 @@ function RepoGroup({
       : []),
   ])
   useSeedAgentThreadDetails(cloudThreads, activeThreadId)
-  useRunCompletionNotifier(cloudThreads, activeThreadId, openThread)
+  useRunCompletionNotifier(
+    completions,
+    cloudThreads,
+    activeThreadId,
+    openThread
+  )
   const threads = hydrate(
     withoutNestedWorkers(
       pendingThreadStarts.merge(
@@ -1488,14 +1507,14 @@ export function AgentsShell({
     <SidebarLayoutProvider value={layout}>
       <TooltipProvider>
         <SidebarRowHoverProvider>
-          <div className="agents-ui flex h-svh overflow-hidden bg-surface-level-1">
+          <div className="agents-ui flex h-app overflow-hidden bg-surface-level-1">
             <AgentsSidebar
               user={user}
               activeThreadId={activeThreadId}
               layout={layout}
               sidebarHidden={hideThreadSidebar}
             />
-            <main className="relative flex min-w-0 flex-1 overflow-hidden bg-surface-level-1">
+            <main className="relative flex min-w-0 flex-1 overflow-hidden bg-surface-level-1 pb-safe">
               {children}
             </main>
           </div>

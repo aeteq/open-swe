@@ -14,6 +14,7 @@ from pydantic import JsonValue
 from runtime_api.provenance import PROVENANCE_KEY, Provenance
 from runtime_api.slack import SlackMessageOrigin
 
+from openswe.dashboard.langsmith_login import LangSmithAccessToken
 from openswe.github.token_scope import GITHUB_TOKEN_REPOSITORIES_KEY
 from openswe.routing.store import INTEGRATIONS
 from openswe.run_config import Repo
@@ -24,6 +25,7 @@ from openswe.slack.channels import SlackChannel
 from openswe.slack.client import (
     format_slack_messages_for_prompt,
 )
+from openswe.slack.failures import SlackRequestError
 from openswe.slack.payloads import SlackChannelContext, SlackChannelPayload
 from openswe.slack.request import SlackRequest
 from openswe.source_context import SourceContext
@@ -511,7 +513,9 @@ def _setup_slack_mention_fakes(
 
     monkeypatch.setattr(User, "for_identity", fake_slack_user)
     monkeypatch.setattr(
-        slack_webhooks.LangSmithLogin, "authorize_session", AsyncMock(return_value="ls_token")
+        slack_webhooks.LangSmithLogin,
+        "authorize_session",
+        AsyncMock(return_value=LangSmithAccessToken("ls_token", None)),
     )
 
     async def fake_slack_accounts(user_ids: list[str]) -> tuple[dict[str, str], dict[str, str]]:
@@ -1322,9 +1326,9 @@ async def test_signed_out_ask_preserves_account_and_private_boundaries(
         if boundary == "owned-person":
             threads.metadata.pop("owner_login")
             threads.metadata["owner_user_id"] = "11111111-1111-4111-8111-111111111111"
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(SlackRequestError) as exc:
             await slack_webhooks._process_slack_mention_impl(request, None)
-        assert exc.value.status_code == 404
+        assert "only its owner can prompt it" in exc.value.user_message
     else:
         await slack_webhooks._process_slack_mention_impl(request, None)
         assert "prompt" in captured
@@ -1887,8 +1891,8 @@ def test_queued_slack_edit_names_people_and_public_channels(
     monkeypatch.setattr(slack_webhooks, "queue_message_for_thread", fake_queue_message_for_thread)
     monkeypatch.setattr(slack_webhooks.SlackChannel, "load", fake_load)
 
-    asyncio.run(
-        slack_webhooks.process_slack_mention(
+    outcome = asyncio.run(
+        slack_webhooks.start_slack_run(
             SlackRequest.model_validate(
                 {
                     "channel_id": "C123",
@@ -1909,6 +1913,7 @@ def test_queued_slack_edit_names_people_and_public_channels(
         )
     )
 
+    assert outcome is slack_webhooks.SlackRunOutcome.FOLDED
     queued = captured["queued"]
     assert isinstance(queued, dict)
     delivered = convert_to_messages([queued])[0]
@@ -1926,6 +1931,36 @@ def test_queued_slack_edit_names_people_and_public_channels(
     text = envelope.text or ""
     assert "ask <@U456|Teammate> in <#C9|eng> not <#C8|>" in text
     assert "U777" in cast(list, captured["user_ids"])
+
+
+async def test_reviewer_picker_wake_id_reaches_the_slack_run(
+    monkeypatch: pytest.MonkeyPatch, registry_db
+) -> None:
+    from openswe.slack import thread_owner
+
+    captured: dict[str, object] = {}
+    _setup_slack_mention_fakes(monkeypatch, captured)
+    monkeypatch.setattr(
+        thread_owner, "resolve_slack_thread_id", AsyncMock(return_value="mapped-thread")
+    )
+    monkeypatch.setattr(webhook_common, "get_slack_repo_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(webhook_common, "thread_exists", AsyncMock(return_value=True))
+    monkeypatch.setattr(webhook_common, "store_slack_run_mapping", AsyncMock())
+    monkeypatch.setattr(slack_webhooks, "show_slack_thinking_status", AsyncMock())
+
+    await thread_owner.wake_thread_owner(
+        "C123",
+        "1700000000.000100",
+        "U123",
+        "Pick a reviewer",
+        workflow=thread_owner.WakeWorkflow.REVIEWER_PICK,
+        reviewer_pick_wake_id="wake-1",
+    )
+
+    run = captured["run_create"]
+    assert isinstance(run, dict)
+    assert run["kwargs"]["config"]["configurable"]["reviewer_pick_wake_id"] == "wake-1"
+    assert run["kwargs"]["multitask_strategy"] == "enqueue"
 
 
 def test_process_slack_mention_runs_an_edit_when_queueing_fails(

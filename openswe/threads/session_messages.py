@@ -52,10 +52,16 @@ class SessionMessages:
         self._calls: dict[str, str] = {}
         self._pending: dict[str, None] = {}
         self._deferred: list[HumanMessage] = []
+        self._prompts: list[tuple[str, bool]] = []
 
-    def human(self, text: str, message_id: str | None) -> None:
+    def human(
+        self, text: str, message_id: str | None, *, typed: bool = True, names_work: bool = True
+    ) -> None:
+        """Add a human turn; titles skip untyped ones (summaries) and prefer ones naming the work."""
         if not text:
             return
+        if typed:
+            self._prompts.append((text, names_work))
         message = HumanMessage(content=text, id=message_id)
         if self._pending:
             self._deferred.append(message)
@@ -95,6 +101,7 @@ class SessionMessages:
                 tool_call_id=call_id,
                 name=name,
                 status="error" if error else "success",
+                id=None,
             )
         )
         if not self._pending:
@@ -105,18 +112,21 @@ class SessionMessages:
         return self.messages
 
     def title(self, clean: Callable[[str], str]) -> str | None:
-        """The first human prompt as the person typed it, cut to a title."""
-        first = next((m for m in self.messages if isinstance(m, HumanMessage)), None)
-        if first is None:
-            return None
-        return clean(str(first.content))[:MAX_TITLE_CHARS] or None
+        """The first prompt the person typed that names the work, or failing that the first typed."""
+        prompts = [(text, names) for prompt, names in self._prompts if (text := clean(prompt))]
+        named = next((text for text, names in prompts if names), None)
+        title = named or next((text for text, _ in prompts), None)
+        return title[:MAX_TITLE_CHARS] if title else None
 
     def _flush_deferred(self) -> None:
         """Close calls that never got a result, then release the humans held behind them."""
         for call_id in list(self._pending):
             self.messages.append(
                 ToolMessage(
-                    content=MISSING_TOOL_RESULT, tool_call_id=call_id, name=self._calls[call_id]
+                    content=MISSING_TOOL_RESULT,
+                    tool_call_id=call_id,
+                    name=self._calls[call_id],
+                    id=None,
                 )
             )
         self._pending.clear()

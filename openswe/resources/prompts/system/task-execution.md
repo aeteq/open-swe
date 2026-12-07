@@ -30,6 +30,7 @@ A current PR-bound coding thread continues its own work; dedicated automated/hum
 **Fixing review findings:** Findings and fix suggestions from the review page may exist only in Robin, without a GitHub comment or review thread.
 Fix the supplied finding based on its description and code location; a matching GitHub comment is not a prerequisite.
 Reply on GitHub only when an actual review thread is supplied or linked.
+Use `gh api` to POST inline replies to `repos/{owner}/{repo}/pulls/{pr}/comments/{root_comment_id}/replies` with the top-level comment's numeric ID, not the GraphQL review-reply mutation.
 For review-page-only findings, report the outcome in the current conversation without creating a GitHub comment or mentioning that there was no GitHub thread to reply to.
 
 **Blockers:** Do not stop at reporting that a task is blocked.
@@ -38,6 +39,11 @@ This applies to any blocker, including merge conflicts, failing checks, missing 
 Draft status is excluded: never undraft a PR yourself; ask its author to review the changes carefully and click the readiness button.
 Preserve existing work and respect authorization requirements; never bypass safeguards or force-push without explicit authorization.
 If the request is information-only, the fix is outside scope, or you need access or a behavioral decision, explain the specific blocker and offer to fix it or ask for the concrete action needed to proceed rather than making unrequested changes.
+
+**Merge conflicts in stacked PRs:** GitHub checks a stacked PR's mergeability against the whole stack, including the stack's base branch (usually the default branch), not just its parent.
+Before resolving conflicts or calling a PR conflict-free, fetch both the PR's base branch and the stack's base branch, then check the head against each (for example, `git merge-tree --write-tree origin/main HEAD`).
+Never dismiss GitHub's `CONFLICTING` or `DIRTY` state as stale because the merge with the parent is clean; find the conflicting branch.
+After a parent layer changes, recheck every layer above it against its updated parent and the stack base.
 
 **Zero-diff PRs after conflict resolution:** After resolving merge conflicts, refresh the target branch and compare the PR head against it using the PR's three-dot diff (for example, `git diff --quiet origin/<base>...HEAD`).
 If no changes remain, stop the merge workflow: do not merge, request review, or nominate the empty PR for approval.

@@ -50,7 +50,6 @@ from openswe.dashboard.repo_access import repo_is_private
 from openswe.dashboard.settings_cache import cached_settings
 from openswe.execution import ExecutionProfile
 from openswe.github.app import get_github_app_installation_token_with_expiry
-from openswe.github.http import GitHubClient
 from openswe.github.org_membership import OPEN_SWE_AUTHOR_LOGINS
 from openswe.github.pull_requests import PullRequest
 from openswe.github.thread_token import cache_github_token_for_thread
@@ -71,6 +70,7 @@ from openswe.review.approvals import (
 )
 from openswe.review.diff import (
     changed_files,
+    compute_diff_in_sandbox,
     compute_diff_line_set,
     fetch_pr_diff,
     fetch_pr_metadata,
@@ -256,6 +256,7 @@ def _build_re_review_context(
     last_reviewed_sha: str,
     head_sha: str,
     existing_findings_block: str,
+    base_sha: str = "",
     pr_title: str = "",
     pr_body: str = "",
     existing_threads_block: str = "",
@@ -267,6 +268,7 @@ def _build_re_review_context(
         repo_name=repo_name,
         pr_number=pr_number,
         pr_url=pr_url,
+        base_sha=base_sha,
         last_reviewed_sha=last_reviewed_sha,
         head_sha=head_sha,
         overview=_format_pr_overview(pr_title, pr_body),
@@ -454,7 +456,7 @@ class PrepareReviewerRunState(PrepareRunState):
     review_approval_policy: NotRequired[str | None]
     review_approval_errors: NotRequired[list[str]]
     review_config_errors: NotRequired[list[str]]
-    review_changes_approval: NotRequired[bool]
+    review_skills_unavailable: NotRequired[bool]
     # A run for a deployed preview: the findings there were when it started, which its
     # publish leaves to the review that recorded them.
     review_earlier_finding_ids: NotRequired[list[str] | None]
@@ -503,31 +505,59 @@ class _ReviewCheckout(NamedTuple):
     repo_ready: bool
     sandbox_backend: SandboxBackendProtocol
     skills_prompt: str | None = None
+    skills_unavailable: bool = False
+
+
+_TRUSTED_SKILLS_TIMEOUT_SECONDS: Final = 30
 
 
 async def _trusted_skills_prompt(
     sandbox_backend: SandboxBackendProtocol,
-    sources: list[str],
     runtime: Runtime,
     config: RunnableConfig,
-) -> str | None:
-    """The skills section of the system prompt, listing the trusted skills in ``sources``."""
-    skill_middleware = SkillsMiddleware(backend=sandbox_backend, sources=sources)
-    skill_update = (
-        await skill_middleware.abefore_agent(cast(SkillsState, {}), runtime, config) or {}
-    )
-    if not skill_middleware.system_prompt_template:
-        return None
-    # Deepagents exposes no public formatter for the skills prompt sections.
-    return skill_middleware.system_prompt_template.format(
-        skills_locations=skill_middleware._format_skills_locations(),  # noqa: SLF001
-        skills_load_warnings=skill_middleware._format_skills_load_warnings(  # noqa: SLF001
-            skill_update.get("skills_load_errors", [])
-        ),
-        skills_list=skill_middleware._format_skills_list(  # noqa: SLF001
-            skill_update.get("skills_metadata", [])
-        ),
-    )
+    *,
+    repo_dir: str,
+    trusted_ref: str,
+) -> tuple[str | None, bool]:
+    """Load the pinned skills prompt and report whether any source failed."""
+    prompt = None
+    error_type = None
+    try:
+        async with asyncio.timeout(_TRUSTED_SKILLS_TIMEOUT_SECONDS):
+            sources, extraction_failed = await materialize_trusted_skills(
+                sandbox_backend, repo_dir=repo_dir, trusted_ref=trusted_ref
+            )
+            if extraction_failed:
+                error_type = "SkillsExtractionFailed"
+            if sources:
+                middleware = SkillsMiddleware(backend=sandbox_backend, sources=sources)
+                update = (
+                    await middleware.abefore_agent(cast(SkillsState, {}), runtime, config) or {}
+                )
+                errors = update.get("skills_load_errors", [])
+                if errors and error_type is None:
+                    error_type = "SkillsSourceLoadFailed"
+                if middleware.system_prompt_template:
+                    prompt = middleware.system_prompt_template.format(
+                        skills_locations=middleware._format_skills_locations(),  # noqa: SLF001
+                        skills_load_warnings=middleware._format_skills_load_warnings(errors),  # noqa: SLF001
+                        skills_list=middleware._format_skills_list(  # noqa: SLF001
+                            update.get("skills_metadata", [])
+                        ),
+                    )
+    except Exception as exc:  # noqa: BLE001
+        error_type = type(exc).__name__
+    if error_type is not None:
+        cfg = RunConfig.from_config(config)
+        logger.warning(
+            "Failed to load some or all trusted skills",
+            extra={
+                "thread_id": cfg.thread_id,
+                "error_type": error_type,
+                "review_skills_fallback": not (cfg.review_shadow or cfg.is_eval),
+            },
+        )
+    return prompt, error_type is not None
 
 
 class PrepareReviewerRunMiddleware(BasePrepareRunMiddleware):
@@ -636,15 +666,18 @@ async def prepare_reviewer_run(
                 base_sha=base_sha,
             )
             skills_prompt = None
+            skills_unavailable = False
             if repo_ready and repo_name:
-                skill_sources = await materialize_trusted_skills(
-                    sandbox_backend, repo_dir=f"{work_dir}/{repo_name}", trusted_ref=base_sha
+                skills_prompt, skills_unavailable = await _trusted_skills_prompt(
+                    sandbox_backend,
+                    runtime,
+                    config,
+                    repo_dir=f"{work_dir}/{repo_name}",
+                    trusted_ref=base_sha,
                 )
-                if skill_sources:
-                    skills_prompt = await _trusted_skills_prompt(
-                        sandbox_backend, skill_sources, runtime, config
-                    )
-            return _ReviewCheckout(work_dir, repo_ready, sandbox_backend, skills_prompt)
+            return _ReviewCheckout(
+                work_dir, repo_ready, sandbox_backend, skills_prompt, skills_unavailable
+            )
 
     pr_url = cfg.pr_url or ""
     last_reviewed_sha = cfg.last_reviewed_sha or ""
@@ -658,12 +691,13 @@ async def prepare_reviewer_run(
         pr_number is not None and bool(repo_owner) and bool(repo_name) and bool(github_token)
     )
 
-    async def _fetch_diff_context() -> tuple[str, dict[str, dict[str, set[int]]] | None]:
+    async def _fetch_diff_context() -> tuple[str, str, dict[str, dict[str, set[int]]] | None]:
         nonlocal full_review
         if not can_fetch_pr or github_token is None or not isinstance(pr_number, int):
-            return "", None
+            return "", "", None
+        incremental_re_review = bool(is_re_review and last_reviewed_sha)
         fetched_diff: str | None = None
-        if not (is_re_review and last_reviewed_sha):
+        if not incremental_re_review:
             fetched_diff = await fetch_pr_diff(
                 owner=repo_owner,
                 repo=repo_name,
@@ -671,8 +705,9 @@ async def prepare_reviewer_run(
                 token=github_token,
             )
             if fetched_diff is None:
-                return "", None
+                return "", "", None
         checkout = await checkout_task
+        repo_dir = f"{checkout.work_dir}/{repo_name}"
         try:
             diff_base, diff_head, merge_base = review_diff_range(
                 base_sha=base_sha,
@@ -682,7 +717,7 @@ async def prepare_reviewer_run(
             )
             materialized = await materialize_review_diff(
                 checkout.sandbox_backend,
-                work_dir=f"{checkout.work_dir}/{repo_name}",
+                work_dir=repo_dir,
                 base_ref=diff_base,
                 head_ref=diff_head,
                 merge_base=merge_base,
@@ -691,7 +726,25 @@ async def prepare_reviewer_run(
             )
             if materialized.merge_base:
                 full_review = True
-            diff_text = materialized.diff_text
+            review_diff = materialized.diff_text
+            anchor_diff = review_diff
+            if incremental_re_review and not materialized.merge_base and checkout.repo_ready:
+                try:
+                    pr_base, pr_head, _ = review_diff_range(
+                        base_sha=base_sha, head_sha=head_sha, re_review=False
+                    )
+                    anchor_diff = await compute_diff_in_sandbox(
+                        checkout.sandbox_backend,
+                        repo_dir,
+                        pr_base,
+                        pr_head,
+                        merge_base=True,
+                    )
+                except RuntimeError, ValueError:
+                    logger.warning(
+                        "Pinned PR diff unavailable; using review diff for anchors",
+                        exc_info=True,
+                    )
         except RuntimeError, ValueError:
             logger.exception("Failed to materialize review diff")
             if fetched_diff is None:
@@ -700,11 +753,12 @@ async def prepare_reviewer_run(
                 )
                 full_review = True
             if fetched_diff is None:
-                return "", None
-            diff_text = fetched_diff
+                return "", "", None
+            review_diff = fetched_diff
+            anchor_diff = fetched_diff
         # Parsing a large diff takes seconds of CPU, which on the event loop would stall
         # every other request this server is answering.
-        return diff_text, await asyncio.to_thread(compute_diff_line_set, diff_text)
+        return review_diff, anchor_diff, await asyncio.to_thread(compute_diff_line_set, anchor_diff)
 
     async def _fetch_pr_overview() -> tuple[str, str]:
         if not can_fetch_pr or github_token is None or not isinstance(pr_number, int):
@@ -791,7 +845,7 @@ async def prepare_reviewer_run(
         return content
 
     async def _fetch_scoped_agents_md() -> dict[str, str]:
-        diff_text, _ = await diff_context_task
+        diff_text, _, _ = await diff_context_task
         checkout = await checkout_task
         if not checkout.repo_ready:
             return {}
@@ -825,12 +879,6 @@ async def prepare_reviewer_run(
             repo_owner, repo_name, pr_number, head_sha, token=github_token
         )
 
-    async def _fetch_changes_approval() -> bool:
-        if reviewer_eval or not isinstance(pr_number, int):
-            return False
-        async with GitHubClient.connect(token=github_token) as github:
-            return await ApprovalPolicy.changed_by(github.repo(repo_owner, repo_name), pr_number)
-
     # Only the diff waits on the checkout.
     checkout_task = asyncio.create_task(_check_out())
     diff_context_task = asyncio.create_task(_fetch_diff_context())
@@ -841,7 +889,6 @@ async def prepare_reviewer_run(
     org_guidelines_task = asyncio.create_task(_fetch_org_guidelines())
     approval_policy_task = asyncio.create_task(_fetch_approval_policy())
     config_errors_task = asyncio.create_task(_fetch_config_errors())
-    changes_approval_task = asyncio.create_task(_fetch_changes_approval())
     api_standards_task = asyncio.create_task(_fetch_api_standards_skill())
     scoped_agents_md_task = asyncio.create_task(_fetch_scoped_agents_md())
     tasks = (
@@ -854,13 +901,12 @@ async def prepare_reviewer_run(
         org_guidelines_task,
         approval_policy_task,
         config_errors_task,
-        changes_approval_task,
         api_standards_task,
         scoped_agents_md_task,
     )
     try:
         checkout = await checkout_task
-        pr_diff_text, pr_diff_line_set = await diff_context_task
+        _, pr_diff_text, pr_diff_line_set = await diff_context_task
         pr_overview = await pr_overview_task
         existing_threads_block = await existing_threads_task
         repo_style_prompt = await repo_style_task
@@ -869,7 +915,6 @@ async def prepare_reviewer_run(
         org_guidelines = await org_guidelines_task
         policy = await approval_policy_task
         config_errors = await config_errors_task
-        changes_approval = await changes_approval_task
         api_standards_skill = await api_standards_task
     finally:
         for task in tasks:
@@ -917,6 +962,7 @@ async def prepare_reviewer_run(
                 repo_owner=repo_owner,
                 repo_name=repo_name,
                 pr_number=pr_number,
+                base_sha=base_sha,
                 last_reviewed_sha=last_reviewed_sha,
                 head_sha=head_sha,
                 full_review=full_review,
@@ -993,7 +1039,7 @@ async def prepare_reviewer_run(
         "review_approval_policy": approval_policy,
         "review_approval_errors": policy.errors if policy is not None else [],
         "review_config_errors": config_errors,
-        "review_changes_approval": changes_approval,
+        "review_skills_unavailable": checkout.skills_unavailable,
         "review_earlier_finding_ids": earlier_finding_ids,
         "diff_text": pr_diff_text,
         "diff_line_set": pr_diff_line_set,

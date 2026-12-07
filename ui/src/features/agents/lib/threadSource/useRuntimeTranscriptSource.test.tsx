@@ -5,8 +5,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { cleanup, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 
+import { dashboardApiUrl } from "@/lib/dashboard-fetch"
 import { DELIVERY_STATUS, type Message } from "@/features/agents/lib/types"
 import { INPUT_STATUS } from "@/features/agents/lib/runtimeTranscript/useTranscript"
+import {
+  ensureThreadLoad,
+  resetThreadLoadTracking,
+  threadTranscriptPainted,
+} from "@/lib/perf/threadLoad"
+import { clearPerfSpans, getPerfSpans } from "@/lib/perf/trace"
 import { useRuntimeTranscriptSource } from "./useRuntimeTranscriptSource"
 
 const THREAD_ID = "0a0a1da6-3079-464a-a711-b6854644f93c"
@@ -176,45 +183,84 @@ const PDF = {
   mime_type: "application/pdf",
   filename: "spec.pdf",
 }
+/** An image whose bytes MDA moved into the thread's sandbox, as the transcript shows it. */
+const DIGEST = "a".repeat(64)
+const OFFLOADED = {
+  type: "image",
+  mime_type: "image/png",
+  extras: { deepagents_blob: DIGEST },
+}
 
 /**
- * Answers the runtime's transcript page and holds its stream open after
- * sending `events`; anything else, an unrewritten `/threads/{id}/transcript`
- * included, is a 404.
+ * The thread's `transcript` stream: each connection first gets `events`, then
+ * whatever a test `send`s to the latest connection.
+ */
+function transcriptStream(
+  events: ReadonlyArray<{ event: string; data: object }> = []
+) {
+  const encoder = new TextEncoder()
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  return {
+    response: () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            controller = c
+            events.forEach(({ event, data }, index) =>
+              c.enqueue(
+                encoder.encode(
+                  `id: e${index}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+                )
+              )
+            )
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } }
+      ),
+    send(event: string, data: object) {
+      controller.enqueue(
+        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+      )
+    },
+  }
+}
+
+/**
+ * Answers the runtime's transcript page and `run.start`, and holds its stream
+ * open (on `stream`, when given); anything else, an unrewritten
+ * `/threads/{id}/transcript` included, is a 404.
  */
 function stubRuntime(
-  page: object | null,
-  events: ReadonlyArray<{ event: string; data: object }> = []
+  page: object | null | (() => object),
+  stream?: ReturnType<typeof transcriptStream>
 ) {
   const runtime = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
     const url = new URL(
       input instanceof Request ? input.url : String(input),
       window.location.origin
     )
-    if (url.pathname.endsWith(`/threads/${THREAD_ID}/stream`)) {
-      if (!events.length) return new Promise<Response>(() => {})
-      const sse = events
-        .map(
-          ({ event, data }, index) =>
-            `id: e${index}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
-        )
-        .join("")
-      const body = new ReadableStream<Uint8Array>({
-        start: (controller) =>
-          controller.enqueue(new TextEncoder().encode(sse)),
-      })
+    if (url.pathname.endsWith(`/threads/${THREAD_ID}/stream`))
+      return stream
+        ? Promise.resolve(stream.response())
+        : new Promise<Response>(() => {})
+    if (url.pathname.endsWith(`/threads/${THREAD_ID}/commands`))
       return Promise.resolve(
-        new Response(body, { headers: { "content-type": "text/event-stream" } })
+        new Response(
+          JSON.stringify({ type: "success", id: 1, result: { run_id: "r" } }),
+          { headers: { "content-type": "application/json" } }
+        )
       )
-    }
     if (
       page !== null &&
       url.pathname.endsWith(`/threads/${THREAD_ID}/runtime/transcript`)
     )
       return Promise.resolve(
-        new Response(JSON.stringify(page), {
-          headers: { "content-type": "application/json" },
-        })
+        new Response(
+          JSON.stringify(typeof page === "function" ? page() : page),
+          {
+            headers: { "content-type": "application/json" },
+          }
+        )
       )
     return Promise.resolve(new Response("Not found", { status: 404 }))
   })
@@ -229,10 +275,15 @@ function mount() {
     github_login: "richardscarrott",
     user_id: ME,
   })
-  return renderHook(() => useRuntimeTranscriptSource(THREAD_ID), {
-    wrapper: ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children),
-  })
+  return renderHook(
+    ({ threadId }: { threadId: string }) =>
+      useRuntimeTranscriptSource(threadId),
+    {
+      initialProps: { threadId: THREAD_ID },
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children),
+    }
+  )
 }
 
 /** A row as a reader sees it: who wrote it, and its text and tool cards in order. */
@@ -252,6 +303,8 @@ function read(message: Message) {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  resetThreadLoadTracking()
+  clearPerfSpans()
 })
 
 it("shows a thread's runtime transcript as the conversation, oldest first", async () => {
@@ -327,6 +380,36 @@ it("lists the follow-ups queued behind a running turn, and gives only the viewer
       senderLogin: null,
     },
   ])
+})
+
+it("times the thread's first read and the rows built from it on its load span", async () => {
+  stubRuntime(settledPage)
+  ensureThreadLoad(THREAD_ID)
+
+  const { result } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+  threadTranscriptPainted(THREAD_ID, {
+    messages: result.current.messages.length,
+    chunks: 0,
+    hasOlder: false,
+    threadSource: "use_transcript",
+    fromSource: true,
+    hydration: result.current.hydration,
+  })
+  await result.current.hydration
+
+  const load = getPerfSpans().find((span) => span.name === "thread_load")
+  expect(load).toMatchObject({
+    status: "ended",
+    attributes: {
+      thread_source: "use_transcript",
+      state_status: 200,
+      state_ttfb_ms: expect.any(Number),
+      build_ms: expect.any(Number),
+      // The rows came from the read, not a cache.
+      thread_cache_hit: false,
+    },
+  })
 })
 
 it("shows how its run ended on a follow-up the agent never read", async () => {
@@ -495,10 +578,205 @@ it("fails the load, rather than waiting, when the runtime doesn't have the threa
   await expect(result.current.hydration).rejects.toMatchObject({ status: 404 })
 })
 
+it("times a sent message's run, from send to its turn's end, as an agent_run span", async () => {
+  const stream = transcriptStream()
+  stubRuntime(settledPage, stream)
+  const { result } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+
+  const SENT = "8e1c7c55-0d0e-4d4e-9a39-6f1b3e0c2a11"
+  const RUN = "01a218dc-0000-7000-8000-0000000000aa"
+  const turn = (status: string) => ({
+    turn: {
+      id: RUN,
+      status,
+      run_ids: [RUN],
+      inputs: [{ id: SENT, ...envelope(`user:${ME}`, "say hi") }],
+    },
+  })
+  const message = (status: string, text: string) => ({
+    turn_id: RUN,
+    item: { ...assistant("msg-hi", text), status },
+  })
+  await result.current.startRun({
+    message: { id: SENT, text: "say hi" },
+    configurable: {},
+  })
+  stream.send("turn", turn("running"))
+  stream.send("item", message("in_progress", ""))
+  stream.send("delta", {
+    turn_id: RUN,
+    item_id: "msg-hi",
+    part: "text",
+    index: 0,
+    offset: 0,
+    text: "Hi",
+  })
+  stream.send("delta", {
+    turn_id: RUN,
+    item_id: "msg-hi",
+    part: "text",
+    index: 0,
+    offset: 2,
+    text: " there",
+  })
+  stream.send("item", message("completed", "Hi there"))
+  stream.send("turn", turn("completed"))
+
+  await waitFor(() =>
+    expect(
+      getPerfSpans().find((span) => span.name === "agent_run")?.status
+    ).toBe("ended")
+  )
+  const run = getPerfSpans().find((span) => span.name === "agent_run")
+  expect(run?.steps.map((step) => step.name)).toEqual([
+    "accepted",
+    "first_event",
+    "generation_start",
+    "first_text",
+  ])
+  expect(run?.attributes).toMatchObject({
+    joined: false,
+    thread_source: "use_transcript",
+    command_ttfb_ms: expect.any(Number),
+    reason: "success",
+    events: 6,
+    text_deltas: 2,
+    resets: 0,
+  })
+})
+
+it("ends a run's span when the run ends during a reset, as the reread shows it", async () => {
+  const stream = transcriptStream()
+  const SENT = "2b6f0a8e-6c55-4a43-b4a8-0d7f8f6a9c01"
+  const RUN = "01a218dc-0000-7000-8000-0000000000bb"
+  const sentTurn = (status: string) => ({
+    id: RUN,
+    status,
+    run_ids: [RUN],
+    inputs: [{ id: SENT, ...envelope(`user:${ME}`, "say hi") }],
+  })
+  let page: object = settledPage
+  stubRuntime(() => page, stream)
+  const { result } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+
+  await result.current.startRun({
+    message: { id: SENT, text: "say hi" },
+    configurable: {},
+  })
+  stream.send("turn", { turn: sentTurn("running") })
+  await waitFor(() => expect(result.current.isRunning).toBe(true))
+  // The run ends while the stream can't follow it: only the reread says so.
+  page = {
+    ...settledPage,
+    position: "p2",
+    turns: [
+      { ...sentTurn("completed"), items: [assistant("msg-hi", "Hi")] },
+      ...settledPage.turns,
+    ],
+  }
+  stream.send("reset", { reason: "backlog" })
+
+  await waitFor(() =>
+    expect(
+      getPerfSpans().find((span) => span.name === "agent_run")?.status
+    ).toBe("ended")
+  )
+  expect(
+    getPerfSpans().find((span) => span.name === "agent_run")?.attributes
+  ).toMatchObject({ joined: false, reason: "success", resets: 1 })
+})
+
+/** A run's turn on the stream, as `/offload` or a sent message starts one. */
+function streamedTurn(id: string, status: string) {
+  return {
+    turn: {
+      id,
+      status,
+      run_ids: [id],
+      inputs: [{ id: `${id}:input`, ...envelope(`user:${ME}`, "/offload") }],
+    },
+  }
+}
+
+it("shows /offload as offloading from its start until it says it ended", async () => {
+  const stream = transcriptStream()
+  stubRuntime(settledPage, stream)
+  const { result } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+  const RUN = "01a218dc-0000-7000-8000-0000000000cc"
+  const offload = (status: string) => ({
+    turn_id: RUN,
+    data: { type: "conversation_offloading", status, trigger: "manual" },
+  })
+
+  stream.send("turn", streamedTurn(RUN, "running"))
+  await waitFor(() => expect(result.current.isRunning).toBe(true))
+  expect(result.current.isOffloading).toBe(false)
+
+  stream.send("custom", offload("started"))
+  await waitFor(() => expect(result.current.isOffloading).toBe(true))
+
+  stream.send("custom", offload("completed"))
+  await waitFor(() => expect(result.current.isOffloading).toBe(false))
+  expect(result.current.isRunning).toBe(true)
+})
+
+it("stops showing an offload when its run is stopped, and doesn't bring it back on the next run", async () => {
+  const stream = transcriptStream()
+  stubRuntime(settledPage, stream)
+  const { result } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+  const OFFLOAD = "01a218dc-0000-7000-8000-0000000000dd"
+  const NEXT = "01a218dc-0000-7000-8000-0000000000de"
+
+  stream.send("turn", streamedTurn(OFFLOAD, "running"))
+  stream.send("custom", {
+    turn_id: OFFLOAD,
+    data: { type: "conversation_offloading", status: "started" },
+  })
+  await waitFor(() => expect(result.current.isOffloading).toBe(true))
+
+  // Stopping the run cancels the offload before it can say it ended.
+  stream.send("turn", streamedTurn(OFFLOAD, "cancelled"))
+  await waitFor(() => expect(result.current.isRunning).toBe(false))
+  expect(result.current.isOffloading).toBe(false)
+
+  stream.send("turn", streamedTurn(NEXT, "running"))
+  await waitFor(() => expect(result.current.isRunning).toBe(true))
+  expect(result.current.isOffloading).toBe(false)
+})
+
+it("names the model Auto routed to, for this thread only", async () => {
+  const stream = transcriptStream()
+  stubRuntime(settledPage, stream)
+  const { result, rerender } = mount()
+  await waitFor(() => expect(result.current.isHydrating).toBe(false))
+  expect(result.current.routed).toBeNull()
+  const RUN = "01a218dc-0000-7000-8000-0000000000ee"
+
+  stream.send("turn", streamedTurn(RUN, "running"))
+  stream.send("custom", { turn_id: RUN, data: { type: "something_else" } })
+  stream.send("custom", {
+    turn_id: RUN,
+    data: { type: "model_routed", route: "fast", model_id: "claude-haiku" },
+  })
+  await waitFor(() =>
+    expect(result.current.routed).toEqual({
+      route: "fast",
+      modelId: "claude-haiku",
+    })
+  )
+
+  rerender({ threadId: "6b0e3a54-8f1e-4c1a-9d1e-2f0c5a7b9e10" })
+  expect(result.current.routed).toBeNull()
+})
+
 it("shows an input's attachments, and keeps a queued follow-up's for the composer", async () => {
   const withImage = (input: { content: Array<object> }) => ({
     ...input,
-    content: [...input.content, PNG, PDF],
+    content: [...input.content, PNG, PDF, OFFLOADED],
   })
   // The viewer's follow-up and the running turn, without the other two.
   stubRuntime({
@@ -516,6 +794,7 @@ it("shows an input's attachments, and keeps a queued follow-up's for the compose
     parts: [
       "image",
       "image",
+      "image",
       "run sleep 20 && echo hi in your sandbox, then reply with the output",
     ],
   })
@@ -531,6 +810,12 @@ it("shows an input's attachments, and keeps a queued follow-up's for the compose
         base64: PDF.base64,
         mimeType: PDF.mime_type,
         fileName: PDF.filename,
+      },
+      {
+        kind: "image",
+        url: dashboardApiUrl(`/threads/${THREAD_ID}/blobs/${DIGEST}`),
+        credentials: "session",
+        mimeType: OFFLOADED.mime_type,
       },
     ],
   ])
@@ -559,21 +844,24 @@ it("gives the viewer their own image-only follow-up", async () => {
 })
 
 it("shows an image a streamed message brings", async () => {
-  stubRuntime(runningPage, [
-    {
-      event: "item",
-      data: {
-        turn_id: FIRST_RUN,
-        item: {
-          type: "message",
-          id: "steer-1",
-          role: "user",
-          status: "completed",
-          content: [{ type: "text", text: "like this" }, PNG],
+  stubRuntime(
+    runningPage,
+    transcriptStream([
+      {
+        event: "item",
+        data: {
+          turn_id: FIRST_RUN,
+          item: {
+            type: "message",
+            id: "steer-1",
+            role: "user",
+            status: "completed",
+            content: [{ type: "text", text: "like this" }, PNG],
+          },
         },
       },
-    },
-  ])
+    ])
+  )
 
   const { result } = mount()
 

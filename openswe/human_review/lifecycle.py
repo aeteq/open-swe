@@ -360,11 +360,27 @@ class ReviewCard:
             )
             return {}
 
+    async def _in_merge_queue(self) -> bool:
+        request = self.request
+        if not request.slack_message_ts:
+            return False
+        pr = request.pull_request
+        try:
+            async with PullRequestClient.as_app(pr.owner, pr.repo, pr.number) as pull:
+                return await pull.in_merge_queue() is True
+        except GitHubAppUnavailable, httpx2.HTTPError, ValueError:
+            logger.warning("Could not read merge queue membership", exc_info=True)
+            return False
+
     async def _render_standard(self, outcome: str | None) -> tuple[str, list[Block]]:
         request = self.request
         pr = request.pull_request
         if outcome is None:
-            author, states = await asyncio.gather(request.author_mention(), self._review_states())
+            author, states, queued = await asyncio.gather(
+                request.author_mention(), self._review_states(), self._in_merge_queue()
+            )
+            if queued:
+                outcome = "queued"
         else:
             author = await request.author_mention()
             states = await self._review_states() if outcome == "merged" else {}
@@ -726,11 +742,22 @@ class ReviewCard:
         request.slack_copy_ts = ""
 
     async def notify_agent(
-        self, prompt: str, *, title: str, unlisted: bool = False, origin: str | None = None
+        self,
+        prompt: str,
+        *,
+        title: str,
+        unlisted: bool = False,
+        origin: str | None = None,
+        reviewer_pick_wake_id: str | None = None,
     ) -> bool:
         """Wake the agent thread that asked for the review, or start one for whoever asked; whether it was queued."""
         request = self.request
         pr = request.pull_request
+        run_configurable = (
+            {"reviewer_pick_wake_id": reviewer_pick_wake_id}
+            if reviewer_pick_wake_id is not None
+            else {}
+        )
         if not request.thread_id:
             login = request.requester_login
             if not login:
@@ -756,10 +783,11 @@ class ReviewCard:
                 before_dispatch=record_thread,
                 system=_AGENT_WAKER,
                 unlisted=unlisted,
+                run_configurable=run_configurable,
                 origin=origin or str(request.run_config.get("origin") or "automation"),
             )
             return True
-        configurable = dict(request.run_config)
+        configurable = {**request.run_config, **run_configurable}
         configurable.update(
             {
                 "source": configurable.get("source") or "slack",

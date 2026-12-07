@@ -44,6 +44,15 @@ class RecoveryMember(BaseModel):
         )
 
 
+class ValidationCancellation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    batch_id: UUID
+    attempt_id: UUID
+    run_id: int = Field(strict=True, gt=0)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 class RecoveryProposal(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -76,11 +85,37 @@ class RecoveryProposal(BaseModel):
         ) != len(members):
             raise ValueError("Deferral members must be distinct")
         if (self.action == "except_tests") != bool(self.tests):
-            raise ValueError("Only test exceptions require affected tests")
+            raise ValueError("Only workflow exceptions require affected tests, jobs, or steps")
         return self
 
     async def targets(self) -> tuple[RecoveryMember, ...]:
         return (self.member, *self.additional_members) if self.member else ()
+
+
+class QuarantineTestIdentity(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    service: str = Field(min_length=1, max_length=200)
+    module_path: str = Field(min_length=1, max_length=2000)
+    test_qualname: str = Field(min_length=1, max_length=2000)
+    env_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class RecoveryQuarantine(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    batch_id: UUID
+    attempt_id: UUID
+    candidate_sha: SHA
+    reason: str = Field(min_length=1, max_length=2000)
+    test_identity_id: UUID | None = None
+    test: QuarantineTestIdentity | None = None
+
+    @model_validator(mode="after")
+    def single_identity(self) -> Self:
+        if (self.test_identity_id is None) == (self.test is None):
+            raise ValueError("Provide exactly one Homebase test identity")
+        return self
 
 
 class RecoveryDecision(BaseModel):

@@ -149,6 +149,7 @@ from openswe.sandboxes.providers.langsmith import TimeoutLangSmithSandbox, servi
 from openswe.sandboxes.retry import SANDBOX_ATTACH_MAX_ELAPSED, retry_transient_sandbox_errors
 from openswe.sandboxes.state import get_or_create_sandbox_backend_proxy, get_sandbox_metadata
 from openswe.sandboxes.this_mac import MOVED_OFF_MAC_KEY
+from openswe.sandboxes.thread_sandbox import SANDBOX_REPLACED_KEY
 from openswe.sandboxes.tool_runtime import (
     FILESYSTEM_TOOL_NAMES,
     ModelChoice,
@@ -220,6 +221,7 @@ from openswe.tools import (
     read_usage,
     read_user_settings,
     recheck_pr_approval,
+    record_proactive_offer,
     reorder_sidebar_threads,
     reorder_thread_pins,
     report_platform_issue,
@@ -275,8 +277,10 @@ from openswe.tools.manage_review_repos import manage_review_repos
 from openswe.tools.manage_review_shadow import manage_review_shadow
 from openswe.tools.manage_sandbox_github_budget import manage_sandbox_github_budget
 from openswe.tools.merge_queue import (
+    merge_queue_cancel_validation,
     merge_queue_follow_up,
     merge_queue_notify,
+    merge_queue_quarantine_test,
     merge_queue_recover,
     merge_queue_recovery_status,
     merge_queue_resume,
@@ -476,6 +480,7 @@ async def _thread_participant(
             if user
             else identity,
             person_id=person_id or "",
+            progress_updates=user.typed_preferences.progress_updates if user else "quiet",
             instructions=instructions or "",
             email=user.email if user else "",
             timezone=timezone,
@@ -499,6 +504,7 @@ async def _thread_participant(
         person_id=person_id or (f"user:{user.id}" if user else f"github:{login}"),
         workspace_admin=workspace_admin,
         draft_prs=profile_draft_prs(profile),
+        progress_updates=user.typed_preferences.progress_updates if user else "quiet",
         instructions=instructions or "",
         email=(user.email if user else "") or "",
         timezone=timezone,
@@ -660,6 +666,7 @@ def _is_subagent_excluded_tool(name: str) -> bool:
         "discover_managed_tools",
         "save_user_settings",
         "accept_proactive_offer",
+        "record_proactive_offer",
         "list_projects",
         "create_project",
         "update_project",
@@ -706,7 +713,9 @@ ADMIN_TOOLS = (
 
 
 MERGE_QUEUE_RECOVERY_TOOLS: Final = (
+    merge_queue_cancel_validation,
     merge_queue_recovery_status,
+    merge_queue_quarantine_test,
     merge_queue_recover,
     merge_queue_resume,
     merge_queue_follow_up,
@@ -729,6 +738,7 @@ AGENT_TOOLS: Final = (
     save_user_instructions,
     save_user_settings,
     accept_proactive_offer,
+    record_proactive_offer,
     list_projects,
     create_project,
     update_project,
@@ -985,6 +995,16 @@ _QUICK_CALLS = frozenset(
 def call_seconds(name: str) -> float | None:
     """How long a call of a tool may take, when shorter than a tool call's allowance."""
     return QUICK_CALL_SECONDS if name in _QUICK_CALLS else None
+
+
+# Tools whose call waits for the other calls of its turn, such as the findings a review
+# publishes.
+_RUNS_LAST = frozenset({"publish_review"})
+
+
+def runs_last(name: str) -> bool:
+    """Whether a call of a tool waits for the other calls of its turn to finish first."""
+    return name in _RUNS_LAST
 
 
 def code_only(name: str) -> bool:
@@ -1557,6 +1577,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
             is True,
             local_access=bool(cfg.local_access_bridge_id),
             moved_off_mac=bound.get(MOVED_OFF_MAC_KEY) is True,
+            sandbox_replaced=isinstance(bound.get(SANDBOX_REPLACED_KEY), str),
             external_sandbox=external_sandbox,
             tool_catalog_note=self._tool_catalog_note,
             recent_threads=await recent_threads,
@@ -2060,8 +2081,18 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     recovery_thread = (
         indexed_thread is not None and indexed_thread.metadata.get("merge_queue_recovery") is True
     )
+    watchdog_thread = (
+        indexed_thread is not None and indexed_thread.metadata.get("merge_queue_watchdog") is True
+    )
     withheld = [
-        *(() if recovery_thread else MERGE_QUEUE_RECOVERY_TOOLS),
+        *(
+            ()
+            if recovery_thread
+            else MERGE_QUEUE_RECOVERY_TOOLS[2:]
+            if watchdog_thread
+            else MERGE_QUEUE_RECOVERY_TOOLS
+        ),
+        *(() if cfg.proactive_check_in else (record_proactive_offer,)),
         *((start_thread,) if task_coordination.is_worker else ()),
         *(
             ()

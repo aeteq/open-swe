@@ -4,8 +4,9 @@ happens when the provider fails it.
 A thread's history is replayed to the provider on every call, and to whichever
 provider routing or the fallback picks, so a block one provider wrote can break
 every later call on another. A provider stall that never raises would park the
-run with nothing for the retry or the fallback to react to. Anthropic's prompt
-cache is marked here too, where the call's real model is known.
+run with nothing for the retry or the fallback to react to; langchain-openai and
+langchain-anthropic's ``stream_chunk_timeout`` ends a stream that sends nothing back.
+Anthropic's prompt cache is marked here too, where the call's real model is known.
 
 A call the provider fails transiently goes again, alternating between the call's
 model and its fallback with a growing wait between attempts. Both providers can be
@@ -31,7 +32,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 import anthropic
 import httpx2
@@ -61,7 +61,8 @@ from rt.backend import harness_message
 from rt.gateway import RUN_GATEWAY
 from rt.input_messages import Fields
 from rt.message_times import MessageTimesMiddleware
-from rt.model_retries import ModelOutput, ModelRetriesMiddleware
+from rt.model_retries import ModelCallTimeoutError, ModelOutput, ModelRetriesMiddleware
+from rt.models import calls_openai
 from rt.prompts import prompt
 from rt.tracing import MIDDLEWARE_TRACE_POLICY, TurnTrace
 
@@ -69,6 +70,11 @@ logger = logging.getLogger(__name__)
 
 # One attempt on one model, its own retries and reasoning included.
 MODEL_CALL_TIMEOUT_SECONDS: Final = 900.0
+# Each main-agent attempt on OpenAI within that. Its replies finish well inside it; one
+# still streaming past it has run away (another model answers the same turn in seconds),
+# and the gateway would end it at ten minutes. Other providers' long replies are real,
+# so their attempts have no deadline of their own.
+OPENAI_ATTEMPT_TIMEOUT_SECONDS: Final = 300.0
 # As the in-process graphs': a tool call can outlast the 5m default between model calls.
 PROMPT_CACHE_TTL: Final = "1h"
 # Bindings nest a few deep at most; the bound stops a self-referencing chain.
@@ -189,13 +195,6 @@ class GatewayPolicyBlock(BaseModel):
         )
 
 
-class ModelCallTimeoutError(TimeoutError):
-    """A model call exceeded its wall-clock deadline.
-
-    The backend's run-complete webhook reads this class name as a provider timeout.
-    """
-
-
 def _chat_model(model: object) -> object:
     """The chat model under any bindings around it."""
     for _ in range(_MAX_BINDINGS):
@@ -206,14 +205,17 @@ def _chat_model(model: object) -> object:
     return model
 
 
-def _replayable(block: object, model: object, *, drop_reasoning: bool = False) -> bool:
+def _replayable(
+    block: object, model: object, *, drop_reasoning: bool = False, drop_thinking: bool = False
+) -> bool:
     if not isinstance(block, dict):
         return True
     if drop_reasoning and block.get("type") == "reasoning":
         return False
-    if isinstance(model, ChatAnthropic):
-        # Anthropic rejects an empty thinking block.
-        return not (block.get("type") == "thinking" and not block.get("thinking"))
+    if isinstance(model, ChatAnthropic) and block.get("type") == "thinking":
+        # Anthropic rejects an empty thinking block, one without a signature, and
+        # another provider's, such as Gemini's thoughts.
+        return not drop_thinking and bool(block.get("thinking") and block.get("signature"))
     return True
 
 
@@ -233,10 +235,12 @@ def _for_provider(message: AnyMessage, model: object) -> AnyMessage:
                 ).rstrip("/").endswith("/xai/v1")
                 # OpenAI and xAI both use ChatOpenAI Responses API, but each rejects the other's encrypted reasoning.
                 drop_reasoning = source_model.startswith("grok-") != target_is_xai
+        source_provider = message.response_metadata.get("model_provider")
+        drop_thinking = source_provider not in (None, "anthropic")
         content = [
             block
             for block in message.content
-            if _replayable(block, model, drop_reasoning=drop_reasoning)
+            if _replayable(block, model, drop_reasoning=drop_reasoning, drop_thinking=drop_thinking)
         ]
         if len(content) != len(message.content):
             update["content"] = content
@@ -791,22 +795,36 @@ class LooseOpenAIToolsMiddleware(_ModelCallGuard):
     """
 
     @staticmethod
-    def _to_openai(model: object) -> bool:
-        if not isinstance(model, ChatOpenAI):
-            return False
-        base = urlsplit(model.openai_api_base or "https://api.openai.com/v1")
-        return base.hostname == "api.openai.com" or base.path.rstrip("/").endswith("/openai/v1")
+    def to_openai(model: object) -> bool:
+        """Whether ``model`` calls OpenAI itself, directly or through the gateway."""
+        return calls_openai(model)
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        if not request.tools or not self._to_openai(_chat_model(request.model)):
+        if not request.tools or not self.to_openai(_chat_model(request.model)):
             return await handler(request)
         return await handler(
             request.override(model_settings={**request.model_settings, "strict": False})
         )
+
+
+class OpenAIAttemptTimeoutMiddleware(ModelCallTimeoutMiddleware):
+    """Fail an attempt on OpenAI past its deadline, so the retry around it tries OpenAI again."""
+
+    def __init__(self, timeout_seconds: float = OPENAI_ATTEMPT_TIMEOUT_SECONDS) -> None:
+        super().__init__(timeout_seconds)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        if not LooseOpenAIToolsMiddleware.to_openai(_chat_model(request.model)):
+            return await handler(request)
+        return await super().awrap_model_call(request, handler)
 
 
 class _RunPromptCaching(AnthropicPromptCachingMiddleware):
@@ -864,6 +882,7 @@ def model_call_guards(
         LooseOpenAIToolsMiddleware(),
         ModelCallTimeoutMiddleware(timeout_seconds),
         ModelRetriesMiddleware(),
+        *([] if subagent else [OpenAIAttemptTimeoutMiddleware()]),
         (AnthropicPromptCachingMiddleware if subagent else _RunPromptCaching)(
             ttl=PROMPT_CACHE_TTL, unsupported_model_behavior="ignore"
         ),

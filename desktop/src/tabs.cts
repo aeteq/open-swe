@@ -22,14 +22,14 @@ const ACTION_URL = "robin-tabs://";
 
 interface Options {
   createTab: () => Tab;
-  createStrip: () => Tab;
+  createStrip?: () => Tab;
   onActivate: (tab: Tab | null) => void;
   /** After a tab moves or is raised, for views laid over the front page. */
   onLaidOut: () => void;
-  onNewTab: () => void;
+  onNewTab?: () => void;
   onTabsChanged: () => void;
-  showMenu: (items: MenuItem[]) => void;
-  dark: () => boolean;
+  showMenu?: (items: MenuItem[]) => void;
+  dark?: () => boolean;
 }
 
 /**
@@ -43,6 +43,7 @@ class AppTabs {
   private opening: Tab | null = null;
   private strip: Tab | null = null;
   private stripReady = false;
+  private showTabNumbers = false;
   /** Where the pages start now; it trails `top` while the strip draws first. */
   private placedTop = 0;
   private readonly themes = new WeakMap<Tab, Record<string, string>>();
@@ -58,6 +59,8 @@ class AppTabs {
     window.on("resize", () => this.layout());
     window.on("enter-full-screen", () => this.layout());
     window.on("leave-full-screen", () => this.layout());
+    if (this.platform === "darwin")
+      window.on("blur", () => this.setTabNumbers(false));
     window.on("closed", () => {
       for (const tab of this.tabs.splice(0))
         if (!tab.webContents.isDestroyed()) tab.webContents.close();
@@ -77,8 +80,11 @@ class AppTabs {
     if (background) tab.setBackgroundColor(background);
     // Beneath every other tab, so it loads and draws out of sight.
     this.window.contentView.addChildView(tab, this.strip ? 1 : 0);
-    if (!this.strip) this.createStrip();
-    tab.webContents.on("page-title-updated", () => this.render());
+    if (this.options.createStrip) {
+      if (!this.strip) this.createStrip(this.options.createStrip());
+      this.watchCommandKey(tab);
+      tab.webContents.on("page-title-updated", () => this.render());
+    }
     tab.webContents.on("did-finish-load", () => this.sendTabbed(tab, true));
     this.layout();
     this.options.onTabsChanged();
@@ -224,18 +230,46 @@ class AppTabs {
     if (tab) void this.activate(tab);
   }
 
+  private async rename(tab: Tab, url: string): Promise<void> {
+    if (!this.tabs.includes(tab)) return;
+    await this.activate(tab);
+    const contents = tab.webContents;
+    if (
+      this.active === tab &&
+      !contents.isDestroyed() &&
+      contents.getURL() === url
+    )
+      contents.send("desktop:command", "rename-thread");
+  }
+
   /** A right-click outside any tab acts on the front tab. */
   private menu(tab: Tab | undefined): MenuItem[] {
     const keep = tab ?? this.active;
     if (!keep) return [];
-    return [
-      ...(tab ? [{ label: "Close Tab", click: () => this.close(tab) }] : []),
-      {
-        label: "Close Other Tabs",
-        enabled: this.tabs.length > 1,
-        click: () => this.closeOthers(keep),
-      },
-    ];
+    const items: MenuItem[] = [];
+    if (tab) {
+      const url = tab.webContents.getURL();
+      const route = URL.parse(url);
+      if (
+        route &&
+        !route.searchParams.has("subagent") &&
+        /^\/agents\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i.test(
+          route.pathname,
+        )
+      ) {
+        items.push({
+          label: "Rename Tab",
+          click: () => void this.rename(tab, url),
+        });
+      }
+      items.push({ label: "Close Tab", click: () => this.close(tab) });
+    }
+    items.push({
+      label: "Close Other Tabs",
+      enabled: this.tabs.length > 1,
+      click: () => this.closeOthers(keep),
+    });
+    return items;
   }
 
   tabFor(contents: unknown): Tab | undefined {
@@ -311,14 +345,14 @@ class AppTabs {
       tab.webContents.send("desktop:tabbed", tabbed);
   }
 
-  private createStrip(): void {
-    const strip = this.options.createStrip();
+  private createStrip(strip: Tab): void {
     this.strip = strip;
     // A view shown for the first time paints this before its page draws.
     strip.setBackgroundColor(
       this.color("--strip-background") ??
-        (this.options.dark() ? "#15171c" : "#f4f5f7"),
+        (this.options.dark?.() ? "#15171c" : "#f4f5f7"),
     );
+    this.watchCommandKey(strip);
     strip.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     strip.webContents.on("will-navigate", (event, url) => {
       event.preventDefault();
@@ -326,6 +360,7 @@ class AppTabs {
     });
     strip.webContents.on("did-finish-load", () => {
       this.stripReady = true;
+      this.updateTabNumbers();
       this.render();
     });
     this.window.contentView.addChildView(strip, 0);
@@ -334,23 +369,47 @@ class AppTabs {
     );
   }
 
+  private watchCommandKey(view: Tab): void {
+    if (this.platform !== "darwin") return;
+    view.webContents.on("before-input-event", (_event, input) => {
+      if (input.key === "Meta") this.setTabNumbers(input.type === "keyDown");
+    });
+  }
+
+  private setTabNumbers(visible: boolean): void {
+    if (this.showTabNumbers === visible) return;
+    this.showTabNumbers = visible;
+    this.updateTabNumbers();
+  }
+
+  private updateTabNumbers(): void {
+    const strip = this.strip;
+    if (!strip || !this.stripReady || strip.webContents.isDestroyed()) return;
+    void strip.webContents
+      .executeJavaScript(
+        `document.body.toggleAttribute("data-show-tab-numbers", ${this.showTabNumbers})`,
+      )
+      .catch(() => {});
+  }
+
   private act(url: string): void {
     if (!url.startsWith(ACTION_URL)) return;
     const action = new URL(url);
-    if (action.hostname === "new") return this.options.onNewTab();
+    if (action.hostname === "new") return this.options.onNewTab?.();
     const tab = this.tabs.find(
       (candidate) =>
         String(candidate.webContents.id) === action.searchParams.get("id"),
     );
     if (action.hostname === "menu" && !action.searchParams.has("id")) {
       const items = this.menu(undefined);
-      if (items.length) this.options.showMenu(items);
+      if (items.length) this.options.showMenu?.(items);
       return;
     }
     if (!tab) return;
     if (action.hostname === "activate") void this.activate(tab);
     else if (action.hostname === "close") this.close(tab);
-    else if (action.hostname === "menu") this.options.showMenu(this.menu(tab));
+    else if (action.hostname === "menu")
+      this.options.showMenu?.(this.menu(tab));
     else if (action.hostname === "move")
       this.move(tab, Number(action.searchParams.get("index")));
   }

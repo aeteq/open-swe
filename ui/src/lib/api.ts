@@ -245,7 +245,8 @@ const pendingPrDetails: Array<() => void> = []
 
 async function loadPrDetails(
   repo: string,
-  number: number
+  number: number,
+  refresh = false
 ): Promise<OpenPullRequest | null> {
   await new Promise<void>((resolve) => {
     const start = () => {
@@ -257,7 +258,7 @@ async function loadPrDetails(
   })
   try {
     return await request<OpenPullRequest | null>(
-      `/repos/${repo.split("/").map(encodeURIComponent).join("/")}/pulls/${number}`
+      `/repos/${repo.split("/").map(encodeURIComponent).join("/")}/pulls/${number}${refresh ? "?refresh=true" : ""}`
     )
   } finally {
     activePrDetails--
@@ -386,6 +387,7 @@ export interface Profile {
   review_draft_prs?: boolean | null
   slack_onboarding_dismissed?: boolean
   thread_title_instructions?: string
+  progress_updates?: ProgressUpdates
   updated_at?: string
 }
 
@@ -403,7 +405,17 @@ export interface ProfileUpdate {
   review_draft_prs?: boolean | null
   slack_onboarding_dismissed?: boolean
   thread_title_instructions?: string
+  progress_updates?: ProgressUpdates
 }
+
+/** How much Robin writes in the dashboard while it works, before its answer. */
+export type ProgressUpdates = "quiet" | "balanced" | "detailed"
+
+/** Preferences saved on their own, without resending the rest of the profile. */
+export type AgentPreferencesPatch = Pick<
+  ProfileUpdate,
+  "thread_title_instructions" | "progress_updates"
+>
 
 export interface SlackBotOption {
   team_id: string
@@ -1342,6 +1354,7 @@ export interface PullRequestPreview {
   author_avatar_url: string | null
   state: string
   draft: boolean
+  in_merge_queue?: boolean | null
   head_ref: string
   base_ref: string
   commits: number
@@ -1392,6 +1405,7 @@ async function pullRequestAction(
     throw new Error(
       "GitHub did not confirm the change. Refresh to check the PR."
     )
+  productAnalytics.pullRequestActionTaken(body.action)
   return result
 }
 
@@ -1419,6 +1433,11 @@ export const api = {
     request<Profile>("/profile/slack-onboarding-dismissal", { method: "POST" }),
   saveProfile: (body: ProfileUpdate) =>
     request<Profile>("/profile", { method: "PUT", body: JSON.stringify(body) }),
+  saveAgentPreferences: (body: AgentPreferencesPatch) =>
+    request<AgentPreferencesPatch>("/profile/agent-preferences", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   triggerProactivity: () =>
     request<{ ok: boolean }>("/proactivity/trigger", { method: "POST" }),
   repos: (options?: { refresh?: boolean }) =>
@@ -1743,8 +1762,8 @@ export const api = {
     request<OpenPullRequestsPayload>(
       `${scope === "review-assigned" ? "/review-assignments" : "/pull-requests"}?repo=${encodeURIComponent(repo)}&lightweight=true&sort=${sort === "createdAt" ? "created" : "updated"}&direction=${direction}&page=${page}&scope=${scope}`
     ),
-  pullRequestStatus: (repo: string, number: number) =>
-    loadPrDetails(repo, number),
+  pullRequestStatus: (repo: string, number: number, refresh = false) =>
+    loadPrDetails(repo, number, refresh),
   fixUpPullRequest: (pr: OpenPullRequest) =>
     pullRequestThread(pr.repo, pr.number, { intent: "fix-up", context: pr }),
   resolveReviewThreads: (

@@ -182,7 +182,9 @@ export function describeWorkEntry(
         ? diff.isNewFile
           ? "Created"
           : "Edited"
-        : "Editing"
+        : chunk.status === "stopped"
+          ? "Edit"
+          : "Editing"
     const pathDisplay = formatPathDisplayParts(heading, diff.filePath)
     return {
       icon: "square-pen",

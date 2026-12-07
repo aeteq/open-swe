@@ -75,7 +75,13 @@ export type AcpToolKind =
   | "code"
   | "other"
 
-export type AcpToolStatus = "pending" | "in_progress" | "completed" | "error"
+/** `stopped`: no result, and no run can still give one. */
+export type AcpToolStatus =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "error"
+  | "stopped"
 
 export interface AcpToolLocation {
   path: string
@@ -550,6 +556,7 @@ export interface AgentPullRequestHealth {
   statusAvailable: boolean
   state: "open" | "merged" | "closed" | null
   isDraft: boolean | null
+  inMergeQueue?: boolean | null
   mergeConflictState: "mergeable" | "conflicting" | "unknown" | null
   checksAvailable: boolean
   failingChecks: Array<{
@@ -692,6 +699,8 @@ export interface AgentThread {
   costUsd?: number | null
   /** LangSmith cost of each finished run, in USD, by invocation id. */
   runCosts?: Record<string, number>
+  /** Each run's cost so far, estimated from its replies until LangSmith prices it, by invocation id. */
+  runCostEstimates?: Record<string, number>
   sourceUrl?: string | null
   sourceAppUrl?: string | null
   sandboxId?: string | null

@@ -19,6 +19,7 @@ vi.mock("@/lib/errorReporting", () => ({ reportError: vi.fn() }))
 import {
   api,
   type OpenPullRequest,
+  type OpenPullRequestsPayload,
   type PullRequestActionResult,
   type PullRequestThreadResult,
 } from "@/lib/api"
@@ -27,6 +28,7 @@ import { makeQueryClient } from "@/lib/query"
 import { OpenPullRequests } from "./OpenPullRequests"
 import { MergePullRequest } from "./components/MergePullRequest"
 import { pullRequestStatusQuery } from "./lib/cache"
+import { PullRequestListActive } from "./lib/listActive"
 import type { ReviewsSearch } from "./search"
 
 vi.mock("@/lib/api", () => ({
@@ -223,6 +225,16 @@ beforeEach(() => {
   vi.mocked(api.pullRequestThreadStatus).mockResolvedValue({ running: false })
   vi.mocked(api.reviewSummaries).mockResolvedValue({})
   vi.mocked(api.openPullRequests).mockResolvedValue(payload)
+  vi.mocked(api.pullRequestStatus).mockImplementation(async (repo, number) => {
+    const listing: OpenPullRequestsPayload | undefined = await vi
+      .mocked(api.openPullRequests)
+      .mock.results.at(-1)?.value
+    return (
+      listing?.pullRequests.find(
+        (pr) => pr.repo === repo && pr.number === number
+      ) ?? pull(number, { repo })
+    )
+  })
   vi.mocked(api.searchPullRequests).mockResolvedValue({
     pull_requests: [],
     has_more: false,
@@ -520,7 +532,8 @@ describe("My PRs", () => {
         action: "merge",
         done: true,
       })
-      mount()
+      const client = makeQueryClient()
+      mount(client)
       const card = (await screen.findByText("Change 1")).closest("li")!
       await chooseMergeMethod(1, "Squash merge")
       fireEvent.click(
@@ -532,6 +545,20 @@ describe("My PRs", () => {
       expect(
         within(dialog).getByText(/2 unresolved conversations/)
       ).toBeTruthy()
+      await act(async () => {
+        client.setQueryData(
+          pullRequestStatusQuery("octocat", pull(1)).queryKey,
+          pull(1, {
+            unresolvedThreads: 3,
+            conversationResolutionRequired: true,
+            ci: autoMerge ? "pending" : "passing",
+          })
+        )
+      })
+      await within(dialog).findByText(/3 unresolved conversations/)
+      expect(
+        within(dialog).queryByText(/2 unresolved conversations/)
+      ).toBeNull()
       expect(api.mergePullRequest).not.toHaveBeenCalled()
       fireEvent.click(
         within(dialog).getByRole("button", {
@@ -549,6 +576,113 @@ describe("My PRs", () => {
           false
         )
       )
+    }
+  )
+
+  it.each([0, 2])(
+    "rechecks conversations before enabling auto-merge (previously %s unresolved)",
+    async (unresolvedThreads) => {
+      const initial = pull(1, {
+        ci: "pending",
+        unresolvedThreads,
+        conversationResolutionRequired: true,
+      })
+      vi.mocked(api.openPullRequests).mockResolvedValue({
+        ...payload,
+        pullRequests: [initial],
+      })
+      let finish!: (status: OpenPullRequest) => void
+      vi.mocked(api.pullRequestStatus).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      vi.mocked(api.mergePullRequest).mockResolvedValue({
+        action: "enable-auto-merge",
+        done: true,
+        auto_merge: true,
+      })
+      const client = makeQueryClient()
+      client.setQueryData(pullRequestStatusQuery("octocat", initial).queryKey, {
+        ...initial,
+        repo: "Acme/App",
+      })
+      mount(client)
+      await screen.findByText("Change 1")
+      await chooseMergeMethod(1, "Squash merge")
+      const button = screen.getByRole("button", { name: "Enable auto-merge" })
+      fireEvent.click(button)
+      fireEvent.click(button)
+      await screen.findByRole("button", { name: "Checking requirements…" })
+      expect(api.mergePullRequest).not.toHaveBeenCalled()
+      const latest = {
+        ...initial,
+        repo: "Acme/App",
+        unresolvedThreads: unresolvedThreads ? 0 : 3,
+      }
+      await act(async () => finish(latest))
+      expect(api.pullRequestStatus).toHaveBeenCalledExactlyOnceWith(
+        "Acme/App",
+        1,
+        true
+      )
+      if (latest.unresolvedThreads) {
+        const dialog = await screen.findByRole("dialog")
+        within(dialog).getByText(/3 unresolved conversations/)
+        fireEvent.click(
+          within(dialog).getByRole("button", {
+            name: "Enable auto-merge without resolving",
+          })
+        )
+      } else {
+        await screen.findByRole("button", { name: "Disable auto-merge" })
+      }
+      await waitFor(() =>
+        expect(api.mergePullRequest).toHaveBeenCalledWith(
+          expect.objectContaining({ number: 1 }),
+          "squash",
+          false,
+          latest.unresolvedThreads ? "only" : true,
+          false
+        )
+      )
+    }
+  )
+
+  it.each(["failed", "unknown"] as const)(
+    "does not enable auto-merge when conversation refresh is %s",
+    async (result) => {
+      vi.mocked(api.openPullRequests).mockResolvedValue({
+        ...payload,
+        pullRequests: [pull(1, { ci: "pending" })],
+      })
+      if (result === "failed")
+        vi.mocked(api.pullRequestStatus).mockRejectedValue(
+          new Error("Unavailable")
+        )
+      else
+        vi.mocked(api.pullRequestStatus).mockResolvedValue(
+          pull(1, { ci: "pending", unresolvedThreads: null })
+        )
+      mount()
+      await screen.findByText("Change 1")
+      await chooseMergeMethod(1, "Squash merge")
+      fireEvent.click(screen.getByRole("button", { name: "Enable auto-merge" }))
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "Could not check review conversations. Try again before merging."
+        )
+      )
+      expect(api.mergePullRequest).not.toHaveBeenCalled()
+      expect(screen.queryByRole("dialog")).toBeNull()
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Enable auto-merge",
+          }) as HTMLButtonElement
+        ).disabled
+      ).toBe(false)
     }
   )
 
@@ -940,7 +1074,11 @@ describe("My PRs", () => {
   })
 
   it("shares queue entry across controls, remounts and status refreshes", async () => {
-    const initial = pull(1, { ci: "pending", requiredChecksPassing: false })
+    const initial = pull(1, {
+      ci: "pending",
+      requiredChecksPassing: false,
+      mergeQueueEnabled: true,
+    })
     const client = makeQueryClient()
     const query = pullRequestStatusQuery("octocat", initial)
     client.setQueryData(query.queryKey, initial)
@@ -1017,11 +1155,13 @@ describe("My PRs", () => {
       await chooseMergeMethod(1, "Squash merge")
       fireEvent.click(
         screen.getByRole("button", {
-          name: queueEnabled ? "Merge" : "Squash and merge",
+          name: queueEnabled ? "Add to merge queue" : "Squash and merge",
         })
       )
       await waitFor(() => expect(api.mergePullRequest).toHaveBeenCalled())
-      await screen.findByText(queueEnabled ? "Merging…" : /^Merged ·/)
+      await screen.findByText(
+        queueEnabled ? "Adding to merge queue…" : /^Merged ·/
+      )
       expect(screen.queryAllByText(/^Merged ·/)).toHaveLength(
         queueEnabled ? 0 : 1
       )
@@ -1277,6 +1417,43 @@ describe("My PRs", () => {
         screen.getByLabelText("10 lines added, 3 lines deleted")
       ).toBeTruthy()
     )
+  })
+
+  it("renders the list's rows but reads no per-PR details until active", async () => {
+    vi.mocked(api.openPullRequests).mockResolvedValue({
+      ...payload,
+      pullRequests: payload.pullRequests.map((pr) => ({
+        ...pr,
+        detailsLoading: true,
+      })),
+    })
+    const client = makeQueryClient()
+    client.setDefaultOptions({ queries: { retry: false } })
+    const list = (active: boolean) => (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <PullRequestListActive value={active}>
+            <OpenPullRequests
+              login="octocat"
+              scope="mine"
+              filters={{}}
+              onSelect={() => {}}
+              onFiltersChange={() => {}}
+            />
+          </PullRequestListActive>
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const { rerender } = render(list(false))
+    await screen.findByText("Change 1")
+    expect(api.openPullRequests).toHaveBeenCalled()
+    expect(api.pullRequestStatus).not.toHaveBeenCalled()
+    expect(api.reviewSummaries).not.toHaveBeenCalled()
+    expect(api.pullRequestThreadStatus).not.toHaveBeenCalled()
+
+    rerender(list(true))
+    await waitFor(() => expect(api.pullRequestStatus).toHaveBeenCalledTimes(2))
+    expect(api.reviewSummaries).toHaveBeenCalled()
   })
 
   it("loads the next GitHub page as soon as the loaded rows run out", async () => {
@@ -1802,7 +1979,7 @@ describe("My PRs", () => {
     const link = await screen.findByRole("link", {
       name: "Open review: 2 bugs, 3 flags",
     })
-    expect(link.getAttribute("href")).toBe("/agents/reviews/acme/app/1")
+    expect(link.getAttribute("href")).toBe("/reviews/acme/app/pull/1")
     expect(within(link).getByText("Reviewing…")).toBeTruthy()
     expect(screen.getByText("Not reviewed")).toBeTruthy()
   })

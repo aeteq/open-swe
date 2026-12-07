@@ -126,6 +126,7 @@ def _review(action: str = "submitted", body: str = "") -> dict:
                 "track_pull_request_usage",
                 "evaluate_approval_policy",
                 "settle_human_reviews",
+                "update_baby_sit_watch",
             ),
             id="pr-pushed",
         ),
@@ -142,6 +143,7 @@ def _review(action: str = "submitted", body: str = "") -> dict:
                 "stop_preview_runs_on_close",
                 "delete_app_documents_on_close",
                 "delete_review_sandboxes_on_close",
+                "update_baby_sit_watch",
                 "update_reviewer_watch",
             ),
             id="pr-closed",
@@ -274,6 +276,16 @@ def _review(action: str = "submitted", body: str = "") -> dict:
             ("wake_merge_queue",),
             id="pr-labeled-wakes-the-queue",
         ),
+        *[
+            pytest.param(
+                "pull_request",
+                {"action": action},
+                _FACTS,
+                ("wake_merge_queue", "settle_human_reviews"),
+                id=f"pr-{action}-refreshes-review-card",
+            )
+            for action in ("enqueued", "dequeued")
+        ],
         pytest.param(
             "pull_request_review_comment",
             {

@@ -25,12 +25,19 @@ from langgraph.pregel._messages import StreamMessagesHandler  # noqa: PLC2701
 from langgraph.pregel.protocol import StreamChunk
 from runtime_api.gateway_auth import GatewayFailure
 
-from rt.models import middleware_retries
+from rt.models import is_first_chunk_deadline, middleware_retries
 from rt.tracing import MIDDLEWARE_TRACE_POLICY
 
 logger = logging.getLogger(__name__)
 MAX_RETRIES: Final = 5
 MAX_RETRY_SLEEP_SECONDS: Final = 60.0
+
+
+class ModelCallTimeoutError(TimeoutError):
+    """A model call exceeded its wall-clock deadline.
+
+    The backend's run-complete webhook reads this class name as a provider timeout.
+    """
 
 
 class ModelOutput(AsyncCallbackHandler):
@@ -118,9 +125,11 @@ def _transient(error: Exception) -> bool:
         return False
     if (status := _status(error)) is not None:
         return status in (408, 409, 429) or 500 <= status < 600
-    return isinstance(error, TimeoutError | httpx.TransportError | httpx2.TransportError) or (
-        type(error).__module__.split(".")[0] in {"openai", "anthropic", "fireworks"}
-        and type(error).__name__ in {"APIConnectionError", "APITimeoutError"}
+    # The integrations re-raise the SDK's error as a subclass of their own module.
+    return isinstance(error, TimeoutError | httpx.TransportError | httpx2.TransportError) or any(
+        cls.__module__.split(".")[0] in {"openai", "anthropic", "fireworks"}
+        and cls.__name__ in {"APIConnectionError", "APITimeoutError"}
+        for cls in type(error).__mro__
     )
 
 
@@ -158,6 +167,7 @@ class ModelRetriesMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         retries = MAX_RETRIES if middleware_retries(request.model) else 0
         spent = 0.0
+        timed_out = False
         for attempt in range(retries + 1):
             output = ModelOutput()
             try:
@@ -166,8 +176,15 @@ class ModelRetriesMiddleware(AgentMiddleware):
             except GraphBubbleUp:
                 raise
             except Exception as exc:
-                if attempt == retries or not _transient(exc):
+                # A second attempt that also outlives its deadline, or again hears nothing
+                # back, goes to the fallback. A stream that stalls after its first chunk
+                # retries as before.
+                deadline = isinstance(exc, ModelCallTimeoutError) or is_first_chunk_deadline(
+                    request.model, exc
+                )
+                if attempt == retries or not _transient(exc) or (timed_out and deadline):
                     raise
+                timed_out = timed_out or deadline
                 delay = _retry_after(exc)
                 if delay is None:
                     delay = min(16.0, 2.0**attempt) * random.uniform(0.75, 1.0)

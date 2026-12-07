@@ -18,6 +18,9 @@ import {
   useState,
 } from "react"
 import { Banner } from "@langchain/macaw-components/Banner"
+import { Link } from "@langchain/macaw-components/Link"
+import { SlackLogoIcon } from "@phosphor-icons/react/dist/ssr/SlackLogo"
+import { SlackLinks } from "@/lib/slack-links"
 import { ConversationLoading } from "@/features/agents/components/ConversationLoading"
 import { LoadError, useLoadTimedOut } from "@/components/LoadError"
 
@@ -42,13 +45,20 @@ import { SIBLING_COLUMN_MIN_WIDTH } from "@/features/agents/components/panel/Rig
 import { AgentPromptBar } from "@/features/agents/components/AgentPromptBar"
 import { AgentComposerDock } from "@/features/agents/components/composer/AgentComposerDock"
 import { PullRequestPreviewProvider } from "@/features/agents/components/PullRequestPreview"
-import { ThreadPullRequests } from "@/features/agents/components/ThreadPullRequests"
+import {
+  ThreadPullRequests,
+  taskPullRequests,
+} from "@/features/agents/components/ThreadPullRequests"
 import {
   readStoredPanelCollapsed,
   writeStoredPanelCollapsed,
 } from "@/features/agents/lib/gitPanelPreferences"
 import { Messages } from "@/features/agents/components/messages"
-import { resolveContextModel } from "@/features/agents/lib/contextUsage"
+import {
+  resolveContextModel,
+  runCosts,
+  totalCost,
+} from "@/features/agents/lib/contextUsage"
 import type {
   LoadEarlier,
   MessagesScrollControl,
@@ -67,6 +77,7 @@ import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import {
   materializeImages,
+  ownPromptHistory,
   pendingSenderName,
   visiblePendingMessages,
 } from "@/features/agents/lib/queuedMessages"
@@ -158,10 +169,15 @@ export function AgentThreadView({
     (thread.threadCategory !== "automation" ||
       thread.automationCanPost === true) &&
     (!thread.adminThread || session.data?.is_admin === true)
+  const slackThreadUrl =
+    !canPost && thread.sourceUrl
+      ? SlackLinks.normalize(thread.sourceAppUrl ?? thread.sourceUrl)
+      : undefined
   // The review page shows its PR's status itself; don't poll it a second time here.
+  const pullRequests = taskPullRequests(thread)
   const pullRequestStatus = useAgentThreadPullRequestStatus(
     thread.id,
-    !embedded && (thread.pullRequests?.length ?? 0) > 0
+    !embedded && pullRequests.length > 0
   )
   const pullRequestHealth = pullRequestStatus.isError
     ? undefined
@@ -669,6 +685,7 @@ export function AgentThreadView({
     [submitMessage, thread.id]
   )
   const contextUsage = source.contextUsage
+  const costs = runCosts(thread.runCosts, thread.runCostEstimates)
   const usageModel = resolveContextModel(
     models,
     contextUsage?.model,
@@ -937,7 +954,7 @@ export function AgentThreadView({
               value={canPost ? submitText : undefined}
             >
               <PullRequestPreviewProvider
-                pullRequests={thread.pullRequests ?? []}
+                pullRequests={pullRequests}
                 health={pullRequestHealth}
                 healthUnavailable={pullRequestStatus.isError}
               >
@@ -966,7 +983,7 @@ export function AgentThreadView({
                           }
                         : undefined
                     }
-                    runCosts={thread.runCosts}
+                    runCosts={costs}
                     emptyState={
                       <div className="flex min-h-60 items-center justify-center">
                         {hydrationFailed ? (
@@ -1035,7 +1052,7 @@ export function AgentThreadView({
             <AgentComposerDock>
               {!embedded && (
                 <ThreadPullRequests
-                  pullRequests={thread.pullRequests ?? []}
+                  pullRequests={pullRequests}
                   health={pullRequestHealth}
                   healthUnavailable={pullRequestStatus.isError}
                   onFix={fixPullRequest}
@@ -1049,9 +1066,9 @@ export function AgentThreadView({
                 </Banner>
               )}
               <AgentPromptBar
-                key={`${session.data?.user_id}:${thread.id}`}
+                key={`${session.data?.user_id}:${thread.id}:${canPost}`}
                 draftKey={
-                  session.data?.user_id
+                  canPost && session.data?.user_id
                     ? `${session.data.user_id}:thread:${thread.id}`
                     : undefined
                 }
@@ -1069,6 +1086,21 @@ export function AgentThreadView({
                         : thread.adminThread
                           ? "Only Robin admins can send messages in this thread"
                           : "You can't send messages in this thread"
+                }
+                placeholderAction={
+                  slackThreadUrl && (
+                    <Link
+                      href={slackThreadUrl}
+                      variant="sm"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      leftDecorator={SlackLogoIcon}
+                      iconWeight="fill"
+                      className="gap-space-1"
+                    >
+                      Open Slack thread
+                    </Link>
+                  )
                 }
                 autoFocus={canPost && !embedded}
                 canOffload={!isStreaming}
@@ -1094,12 +1126,16 @@ export function AgentThreadView({
                 selection={activeSelection}
                 onSelectionChange={handleSelectionChange}
                 mentionPaths={mentionPaths}
+                promptHistory={ownPromptHistory(
+                  visibleMessages,
+                  session.data ?? undefined
+                )}
                 skills={skills.data}
                 contextUsage={{
                   usedTokens: contextUsage?.tokens,
                   contextWindow: usageModel?.context_window,
                   model: usageModel?.label ?? contextUsage?.model,
-                  costUsd: thread.costUsd,
+                  cost: totalCost(costs),
                 }}
               />
             </AgentComposerDock>

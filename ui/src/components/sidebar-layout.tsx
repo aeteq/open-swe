@@ -14,7 +14,15 @@ import { ArrowRightIcon } from "@phosphor-icons/react/dist/ssr/ArrowRight"
 import { IconButton } from "@langchain/macaw-components/IconButton"
 import { SidebarSimpleIcon } from "@phosphor-icons/react/dist/ssr/SidebarSimple"
 
-import { shortcutPlatform, useShortcutLabel } from "@/lib/hotkeys"
+import {
+  DesktopShortcutKey,
+  isHotkeySuppressed,
+  isTypingContext,
+  isTypingSafeShortcut,
+  shortcutPlatform,
+  useShortcutLabel,
+} from "@/lib/hotkeys"
+import { useDesktopShortcutOverride } from "@/lib/desktopShortcuts"
 import { cn } from "@/lib/utils"
 
 const STORAGE_WIDTH = "open-swe.sidebar.width"
@@ -426,7 +434,7 @@ export function SidebarFrame({
         variant="plain"
         size="sm"
         onClick={toggle}
-        className="fixed top-2 left-2 z-sidebar size-7"
+        className="fixed top-2 left-[calc(env(safe-area-inset-left)+0.5rem)] z-sidebar size-7"
       />,
       document.body
     )
@@ -450,7 +458,7 @@ export function SidebarFrame({
       onBlur={overlaid ? () => peek.focusPanel(false) : undefined}
       className={cn(
         // Navigation chrome: rows and labels are clicked, never selected.
-        "flex h-svh flex-col select-none",
+        "flex h-app flex-col pb-safe select-none",
         overlaid
           ? [
               "fixed top-0 left-0 z-pane shadow-lg",
@@ -511,8 +519,10 @@ function WindowControls({
     () => window.navigation?.canGoForward ?? true,
     () => false
   )
-  const backShortcut = useShortcutLabel("mod+[")
-  const forwardShortcut = useShortcutLabel("mod+]")
+  const backOverride = useDesktopShortcutOverride("history-back")
+  const forwardOverride = useDesktopShortcutOverride("history-forward")
+  const backShortcut = useShortcutLabel(backOverride ?? "mod+[")
+  const forwardShortcut = useShortcutLabel(forwardOverride ?? "mod+]")
 
   useEffect(() => {
     const keyboard = (
@@ -529,18 +539,40 @@ function WindowControls({
     void readLayout()
     const onKeyDown = (event: KeyboardEvent) => {
       void readLayout()
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        isHotkeySuppressed(event.target)
+      )
+        return
+      const allows = (shortcut: string | undefined) =>
+        shortcut &&
+        (!isTypingContext(event.target) || isTypingSafeShortcut(shortcut)) &&
+        DesktopShortcutKey.matches(event, shortcut)
+      if (allows(backOverride)) {
+        event.preventDefault()
+        window.history.back()
+        return
+      }
+      if (allows(forwardOverride)) {
+        event.preventDefault()
+        window.history.forward()
+        return
+      }
       const mod = shortcutPlatform() === "mac" ? event.metaKey : event.ctrlKey
       if (!mod || event.altKey || event.shiftKey) return
       const byCode = physical ?? /[^\x20-\x7e]/.test(event.key)
       const key = byCode ? event.code : event.key
-      if (key === "[" || key === "BracketLeft") window.history.back()
-      else if (key === "]" || key === "BracketRight") window.history.forward()
+      if (!backOverride && (key === "[" || key === "BracketLeft"))
+        window.history.back()
+      else if (!forwardOverride && (key === "]" || key === "BracketRight"))
+        window.history.forward()
       else return
       event.preventDefault()
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [])
+  }, [backOverride, forwardOverride])
 
   if (!toggle && !historyControls) return null
 

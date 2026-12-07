@@ -317,8 +317,32 @@ async def test_run_metadata_uses_users_id_across_slack_and_github(
         client=client,
     )
     completion = client.runs.created[-1]
+    assert completion["metadata"]["billing_bucket"] == "system"
+    assert "billed_robin_user_id" not in completion["metadata"]
     assert "user_id" not in completion["metadata"]
     assert "user_id" not in completion["config"]["configurable"]
+
+    monkeypatch.setattr(User, "get", AsyncMock(return_value=user))
+    await dispatch.create_durable_run(
+        "thread-1",
+        "agent",
+        input={"messages": []},
+        source="slack",
+        thread_title=None,
+        config={
+            "configurable": {
+                "background_task_completion": True,
+                "background_billed_user_id": str(user_id),
+            }
+        },
+        client=client,
+    )
+    attributed = client.runs.created[-1]
+    assert attributed["metadata"]["billing_bucket"] == "user"
+    assert attributed["metadata"]["billed_robin_user_id"] == str(user_id)
+    assert "user_id" not in attributed["metadata"]
+    assert ACTING_USER_KEY not in attributed["metadata"]
+    assert SENDER_USER_KEY not in attributed["metadata"]
 
 
 @pytest.mark.parametrize("channel", [None, "slack"])
@@ -721,3 +745,43 @@ async def test_dispatch_reads_task_state_if_run_finishes_before_status_sync(
     )
     client.threads.get.assert_awaited_once_with("thread-1")
     set_status.assert_awaited_once_with("C1", "1.0", "Waiting for background tasks…")
+
+
+@pytest.mark.parametrize("system_billing", [True, False])
+async def test_system_billing_is_server_owned(monkeypatch, system_billing):
+    from openswe.dashboard import langsmith_oauth
+
+    operator = User(id=uuid7())
+    monkeypatch.setattr(User, "for_login", AsyncMock(return_value=operator))
+    monkeypatch.setattr(langsmith_oauth, "langsmith_oauth_configured", lambda: True)
+    revoked = AsyncMock(return_value=None)
+    monkeypatch.setattr(langsmith_oauth, "langsmith_access_token", revoked)
+    context = AsyncMock(return_value={"graph": "agent"})
+    monkeypatch.setattr(runtimes, "remote_run_context", context)
+    client = _FakeClient()
+    await dispatch.dispatch_agent_run(
+        "thread-1",
+        None,
+        {"user_id": str(operator.id), "github_login": "queue-operator"},
+        input={"messages": []},
+        client=client,
+        thread_title=None,
+        source="dashboard",
+        origin="automation",
+        system_billing=system_billing,
+        metadata={"billing_bucket": "system", MODEL_KEY_FIELD: ROBIN_MODEL_KEY},
+    )
+    await runtimes.MdaRuntime("http://mda.test").run_payload(
+        "thread-1", client.runs.created[0], thread_metadata={}
+    )
+    token_metadata = context.call_args.kwargs["metadata"]
+    assert token_metadata["billing_bucket"] == ("system" if system_billing else "user")
+    assert context.call_args.args[0]["user_id"] == str(operator.id)
+    access = langsmith_oauth.LangSmithModelAccess.for_run({"metadata": token_metadata})
+    if system_billing:
+        assert "billed_robin_user_id" not in token_metadata
+        assert (await access.credential()).kind == "deployment"
+        revoked.assert_not_awaited()
+    else:
+        assert MODEL_KEY_FIELD not in token_metadata
+        assert access.user_id == operator.id

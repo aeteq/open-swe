@@ -3,12 +3,12 @@
 import asyncio
 import hmac
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid7
 
 import httpx2
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from openswe.merge_queue.git import SHA
 from openswe.merge_queue.recovery import RecoveryMember
@@ -38,9 +38,23 @@ class ConflictRemoval(RecoveryMember):
     enqueued_at: AwareDatetime
     expires_at: AwareDatetime
     receipt_only: bool = False
-    reason: Literal["conflict", "review_required", "changes_requested", "unresolved_threads"] = (
-        Field(default="conflict", exclude_if=lambda value: value == "conflict")
-    )
+    reason: Literal[
+        "conflict",
+        "unmergeable",
+        "stale_head",
+        "unproven_squash",
+        "review_required",
+        "changes_requested",
+        "unresolved_threads",
+    ] = Field(default="conflict", exclude_if=lambda value: value == "conflict")
+    candidate_sha: SHA | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def bound_candidate(self) -> Self:
+        """An unproven squash names the queue commit Robin disproved; nothing else does."""
+        if (self.reason == "unproven_squash") != (self.candidate_sha is not None):
+            raise ValueError("Only an unproven squash removal names its queue commit")
+        return self
 
 
 class ConflictRemovalResult(BaseModel):
@@ -155,6 +169,7 @@ class DispatchGateway:
         *,
         additional_members: tuple[RecoveryMember, ...] = (),
         expires_at: datetime,
+        acceptance: CandidateAcceptance | None = None,
     ) -> None:
         request = DeferralRequest(
             dispatch_body=envelope.model_dump_json(exclude_none=True),
@@ -164,6 +179,7 @@ class DispatchGateway:
             number=member.number,
             head_sha=member.head_sha,
             additional_members=additional_members,
+            acceptance=acceptance,
         )
         body = request.model_dump_json().encode()
         async with httpx2.AsyncClient(transport=pooled_transport(), timeout=30) as client:
@@ -193,7 +209,7 @@ class DispatchGateway:
         self,
         contract: ValidationRequest,
         expires_at: datetime,
-        state: Literal["in_progress", "recovering", "cancelled", "success"],
+        state: Literal["in_progress", "recovering", "cancelled", "success", "cancel_validation"],
         *,
         run_id: int | None = None,
         workflow_policy_revision: int | None = None,
@@ -240,7 +256,9 @@ class DispatchGateway:
         workflow_policy_revision: int | None = None,
         workflow_digest: str | None = None,
         members: tuple[RecoveryMember, ...] = (),
+        rerun: bool = False,
     ) -> None:
+        """Dispatch a new run, or rerun the failed suite of this attempt's run."""
         body = (
             DispatchEnvelope(
                 contract=contract,
@@ -252,14 +270,14 @@ class DispatchGateway:
             .model_dump_json(exclude_none=True)
             .encode()
         )
-        signature = hmac.digest(self.secret.get_secret_value().encode(), body, "sha256").hex()
+        signature = self._signature(body, b"rerun:" if rerun else b"")
         retry_signature = hmac.digest(
             self.secret.get_secret_value().encode(), b"retry:" + body, "sha256"
         ).hex()
         async with httpx2.AsyncClient(transport=pooled_transport(), timeout=30) as client:
             for delivery in range(3):
                 response = await client.post(
-                    self.url,
+                    self._sibling_url("reruns") if rerun else self.url,
                     content=body,
                     headers={
                         "Content-Type": "application/json",
@@ -287,7 +305,7 @@ class DispatchGateway:
 class CheckReport(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     dispatch_body: str
-    state: Literal["in_progress", "recovering", "cancelled", "success"]
+    state: Literal["in_progress", "recovering", "cancelled", "success", "cancel_validation"]
     run_id: int | None = None
     acceptance: CandidateAcceptance | None = None
     test_exception: str | None = None
@@ -300,3 +318,6 @@ class DeferralRequest(RecoveryMember):
     dispatch_body: str
     expires_at: AwareDatetime
     request_key: UUID
+    acceptance: CandidateAcceptance | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

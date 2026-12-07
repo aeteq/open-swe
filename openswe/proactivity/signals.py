@@ -67,6 +67,26 @@ class CheckInSignals:
             or any(pull.updates for pull in self.pull_requests)
         )
 
+    def headline(self) -> str:
+        """What changed, counted for a notification, or empty when nothing did."""
+        # A mention row is kept per Slack thread, so mentions count threads, not messages.
+        parts = [
+            f"{count} {one if count == 1 else many}"
+            for count, one, many in (
+                (
+                    sum(len(pull.updates) for pull in self.pull_requests),
+                    "pull request update",
+                    "pull request updates",
+                ),
+                (len(self.review_requests), "review request", "review requests"),
+                (len(self.mentions), "Slack thread mentioning you", "Slack threads mentioning you"),
+            )
+            if count
+        ]
+        if len(parts) < 2:
+            return "".join(parts)
+        return f"{', '.join(parts[:-1])} and {parts[-1]}"
+
     def counts(self) -> dict[str, int]:
         return {
             "pull_requests": len(self.pull_requests),

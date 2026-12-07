@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import re
 import threading
 import weakref
 from collections import OrderedDict
@@ -15,6 +16,7 @@ import httpx
 import httpx2
 import pytest
 from deepagents.backends import StateBackend
+from deepagents.backends.local_shell import LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
 from deepagents.middleware.summarization import DEEPAGENTS_DEFAULT_SUMMARY_PROMPT
 from langchain.agents.middleware import AgentMiddleware
@@ -169,6 +171,15 @@ def _catalog(
     )
 
 
+# A tool the catalog leaves out whose one argument is required.
+_STRICT_LOOKUP: Final = ToolSpec(
+    name="strict_lookup",
+    description="Look up one record by its id.",
+    parameters={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+    grant="found-grant",
+)
+
+
 def _calling(*calls: ToolCall) -> GenericFakeChatModel:
     """A model that makes each call in turn, each followed by an answer."""
 
@@ -205,12 +216,33 @@ def operation_contents() -> dict[str, str]:
 
 
 @pytest.fixture
+def kept_tools() -> KeptTools:
+    """The set the backend answers a run's ``tool_set`` with, under the digest its catalog names."""
+    return KeptTools(
+        digest="",
+        tools=[
+            ToolSpec(name="lookup", description="An operation.", parameters={}),
+            ToolSpec(
+                name="withheld_lookup",
+                description="Look up what the catalog leaves out.",
+                parameters={},
+                code_name="withheldLookup",
+            ),
+            ToolSpec(name="load_integration_tools", description="Load.", parameters={}),
+            _STRICT_LOOKUP,
+        ],
+        excluded=["load_integration_tools"],
+    )
+
+
+@pytest.fixture
 def backend_calls(
     monkeypatch: pytest.MonkeyPatch,
     prepared: Prepared,
     bound: Bound,
     browsers: Browsers,
     operation_contents: dict[str, str],
+    kept_tools: KeptTools,
 ) -> BackendCalls:
     """Every call the runs make on the backend: its endpoint, its bearer and, for an
     operation, the name and grant it was called with."""
@@ -262,6 +294,8 @@ def backend_calls(
                     grant="found-grant",
                 )
                 if json["name"] in {"withheldLookup", "withheld_lookup"}
+                else _STRICT_LOOKUP
+                if json["name"] == "strict_lookup"
                 # An operation the catalog offers resolves too, as the backend's does.
                 else ToolSpec(
                     name="lookup", description="An operation.", parameters={}, grant="grant"
@@ -272,20 +306,7 @@ def backend_calls(
             return httpx2.Response(200, request=request, json=resolved.model_dump(mode="json"))
         if hook == "tool_set":
             digest = _CATALOGS[headers["Authorization"].removeprefix("Bearer ")].tool_set
-            kept = KeptTools(
-                digest=str(digest),
-                tools=[
-                    ToolSpec(name="lookup", description="An operation.", parameters={}),
-                    ToolSpec(
-                        name="withheld_lookup",
-                        description="Look up what the catalog leaves out.",
-                        parameters={},
-                        code_name="withheldLookup",
-                    ),
-                    ToolSpec(name="load_integration_tools", description="Load.", parameters={}),
-                ],
-                excluded=["load_integration_tools"],
-            )
+            kept = kept_tools.model_copy(update={"digest": str(digest)})
             return httpx2.Response(200, request=request, json=kept.model_dump(mode="json"))
         if hook == "reports":
             taken = {"replies": [{} for _ in Reports.model_validate(json).items]}
@@ -493,6 +514,8 @@ async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
     assert unbound.sandbox is not None
     # Keys a record saved before the allow-list may hold never reach MDA.
     unbound.sandbox.create.extra_fields = {"existing_sandbox": "another-box", "region": "us"}
+    # A sandbox the backend accepted losing reaches MDA, which may create it again.
+    unbound.sandbox.recreate_if_missing = True
     first = await _run(store, "thread-1", _context("agent", "token-1", unbound))
     catalog = _catalog("web_search", "g2", snapshot="b")
     assert catalog.sandbox is not None
@@ -515,6 +538,9 @@ async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
     options = resolved["thread-2"].options
     assert options["existing_sandbox"] == "recorded-box"
     assert "existing_sandbox" not in resolved["thread-1"].options
+    assert resolved["thread-1"].options["recreate_if_missing"] is True
+    assert "recreate_if_missing" not in options
+    assert "recreate_if_missing" not in mda_runtime._sandbox_create_kwargs(resolved["thread-1"])
     assert options["default_timeout"] == EXECUTE_TIMEOUT_SECONDS
     create = mda_runtime._sandbox_create_kwargs(resolved["thread-2"])
     assert not [key for key in create if key.startswith("_openswe_") or key == "existing_sandbox"]
@@ -1376,6 +1402,112 @@ async def test_runs_search_and_resolve_the_set_their_catalog_names_read_once(
     ]
 
 
+async def test_a_name_that_is_no_tool_throws_with_the_nearest_code_names_the_run_may_call(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, kept_tools: KeptTools
+) -> None:
+    """The nearest code names come from the run's set, read here: never one of a tool the
+    graph excludes, the run's catalog disables or code cannot call, and none for a name
+    near no tool's."""
+
+    def spec(name: str, code_name: str | None) -> ToolSpec:
+        return ToolSpec(name=name, description=f"{name}.", parameters={}, code_name=code_name)
+
+    # As the backend names an MCP connection's tools: `mcp_<connection>_<tool>`, where a
+    # managed (`lmt`) tool is `<server>_<tool>`.
+    kept_tools.tools = [
+        spec("mcp_lmt_notion_notion-fetch", "mcpLmtNotionNotionFetch"),
+        spec("mcp_lmt_notion_notion-search", "mcpLmtNotionNotionSearch"),
+        spec("mcp_lmt_linear_list_issues", "mcpLmtLinearListIssues"),
+        spec("mcp_lmt_linear_get_issue", "mcpLmtLinearGetIssue"),
+        spec("mcp_lmt_linear_save_issue", None),
+        spec("mcp_lmt_linear_create_issue", "mcpLmtLinearCreateIssue"),
+        spec("mcp_lmt_github_create_issue", "mcpLmtGithubCreateIssue"),
+        spec("mcp_lmt_slack_slack_send_message", "mcpLmtSlackSlackSendMessage"),
+        # A built-in managed service's tool: `mcp_lmt_langsmith_<key>_<tool>`.
+        spec("mcp_lmt_langsmith_gmail_send_email", "mcpLmtLangsmithGmailSendEmail"),
+        # A built-in key of two words, which the backend puts before the tool's own name.
+        spec(
+            "mcp_lmt_langsmith_google_calendar_google_calendar_get_event",
+            "mcpLmtLangsmithGoogleCalendarGoogleCalendarGetEvent",
+        ),
+        spec("mcp_datadog_search_logs", "mcpDatadogSearchLogs"),
+    ]
+    kept_tools.excluded = ["mcp_lmt_linear_get_issue"]
+    seen: list[ToolMessage] = []
+    generate = GenericFakeChatModel._agenerate
+
+    async def answering(
+        model: GenericFakeChatModel,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: object,
+    ) -> ChatResult:
+        seen.extend(m for m in messages if isinstance(m, ToolMessage) and m not in seen)
+        return await generate(model, messages, stop, run_manager)
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", answering)
+    # Each name the model guesses, with the code names its error gives, nearest first.
+    hints = {
+        # The same but for `_` against `-`, or with the server's name once, not twice.
+        "mcp_lmt_notion_notion_fetch": ["mcpLmtNotionNotionFetch"],
+        "mcp_lmt_notion_fetch": ["mcpLmtNotionNotionFetch"],
+        # Without the connection's prefix, whichever connection it is.
+        "notionFetch": ["mcpLmtNotionNotionFetch"],
+        "notion_fetch": ["mcpLmtNotionNotionFetch"],
+        "datadog_search_logs": ["mcpDatadogSearchLogs"],
+        # Alike enough.
+        "mcp_lmt_notion_search_pages": ["mcpLmtNotionNotionSearch"],
+        "notionSearchPages": ["mcpLmtNotionNotionSearch"],
+        "mcp_lmt_notion_serch": ["mcpLmtNotionNotionSearch", "mcpLmtNotionNotionFetch"],
+        # A built-in service named by its key, and a service spelled in two words.
+        "mcp_lmt_gmail_send_email": ["mcpLmtLangsmithGmailSendEmail"],
+        "mcpLmtGitHubCreateIssu": ["mcpLmtGithubCreateIssue"],
+        "mcp_lmt_google_calendar_get_event": [
+            "mcpLmtLangsmithGoogleCalendarGoogleCalendarGetEvent"
+        ],
+        "googleCalendarGetEvent": ["mcpLmtLangsmithGoogleCalendarGoogleCalendarGetEvent"],
+        # A service with no tools in the set: never another service's alike tool.
+        "mcp_lmt_jira_search_issues": [],
+        "jiraSearchIssues": [],
+        "mcp_lmt_jira_create_issue": [],
+        "jira_create_issue": [],
+        "mcp_lmt_teams_send_message": [],
+        # Near only tools the run may not call.
+        "mcp_lmt_linear_list_issue": [],
+        "linearListIssue": [],
+    }
+    replies = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(name="eval", args={"code": f"await tools.{guess}({{}})"}, id=guess)
+            ],
+        )
+        for guess in hints
+    ]
+    replies.append(AIMessage(content="done"))
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter(replies)))
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={
+            "search_tools": True,
+            "tool_set": "near-names",
+            "disabled": ["mcp_lmt_linear_list_issues"],
+        }
+    )
+
+    await _run(InMemoryStore(), "near-names", _context("agent", "token", catalog))
+
+    thrown = {m.tool_call_id: m.text for m in seen}
+    for guess, code_names in hints.items():
+        error = thrown[guess]
+        assert f"{guess} is not one of this run's tools" in error
+        assert "find the tool you want with search_tools" in error
+        assert re.findall(r"\btools\.(\w+)", error) == code_names
+    # The run's set says it has none of them, so the backend hears of no name.
+    assert "resolve_tool" not in [hook for hook, _, _ in backend_calls]
+
+
 async def test_concurrent_runs_offer_and_call_only_their_own_operations(
     monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
 ) -> None:
@@ -1586,7 +1718,13 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
                     ChatGeneration(
                         message=AIMessage(
                             content="",
-                            tool_calls=[ToolCall(name="withheld_lookup", args={}, id="found")],
+                            tool_calls=[
+                                ToolCall(
+                                    name="call_tool",
+                                    args={"name": "withheld_lookup", "arguments": {}},
+                                    id="found",
+                                )
+                            ],
                         )
                     )
                 ]
@@ -1624,17 +1762,26 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
             "search_tools": True,
         }
     )
-    await _run(InMemoryStore(), "forced", _context("agent", "forced", catalog))
+    created: list[dict[str, object]] = []
+    monkeypatch.setattr(Client, "create_run", lambda self, **run: created.append(run))
+    monkeypatch.setattr(Client, "update_run", lambda self, *args, **kwargs: None)
+    with tracing_context(enabled=True):
+        await _run(InMemoryStore(), "forced", _context("agent", "forced", catalog))
+    # A file tool called from code is traced once, as the tool code called.
+    traced_tools = [run["name"] for run in created if run["run_type"] == "tool"]
+    assert traced_tools.count("ls") == (mode == "code" and not wrong_mode)
     assert offered
-    # A search that also finds an operation the run already offers lists it once.
+    # No tool is listed twice.
     assert all(len(names) == len(set(names)) for names in listed)
     if mode == "code":
         assert all(not names & {"lookup", "search_tools", "ls"} for names in offered)
     else:
-        assert all({"lookup", "search_tools", "ls"} <= names for names in offered)
-        assert "withheld_lookup" not in offered[0]
-        assert ("withheld_lookup" in offered[-1]) == (not wrong_mode)
+        assert all({"lookup", "search_tools", "ls", "call_tool"} <= names for names in offered)
+        # A search never changes the tool list: found tools run through `call_tool`.
+        assert len({tuple(names) for names in listed}) == 1
+        assert all("withheld_lookup" not in names for names in offered)
     assert all(("eval" in names) == (mode == "code") for names in offered)
+    assert all(("call_tool" in names) == (mode == "traditional") for names in offered)
     if wrong_mode:
         assert any("Error:" in output for output in outputs)
     elif mode == "traditional":
@@ -1646,6 +1793,77 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
     assert outputs and not any(
         "TypeError" in output or "ReferenceError" in output for output in outputs
     )
+
+
+async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+) -> None:
+    listed: list[list[str]] = []
+    outputs: dict[str, str] = {}
+    answered_as: dict[str, str | None] = {}
+
+    def bind(
+        model: GenericFakeChatModel, tools: list[BaseTool], **kwargs: object
+    ) -> GenericFakeChatModel:
+        listed.append([tool.name for tool in tools])
+        return model
+
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        answers = [m for m in messages if isinstance(m, ToolMessage)]
+        outputs.update({str(m.tool_call_id): m.text for m in answers})
+        answered_as.update({str(m.tool_call_id): m.name for m in answers})
+        return await original(model, messages)
+
+    def call(call_id: str, name: object, arguments: object = None) -> AIMessage:
+        args = {"name": name, **({} if arguments is None else {"arguments": arguments})}
+        return AIMessage(content="", tool_calls=[ToolCall(name="call_tool", args=args, id=call_id)])
+
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", bind)
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        GenericFakeChatModel(
+            messages=iter(
+                [
+                    call("offered", "lookup", {}),
+                    call("file", "read_file", {"file_path": "/x"}),
+                    call("unknown", "not_a_tool", {}),
+                    call("strict", "strict_lookup", {}),
+                    call("not-object", "withheld_lookup", "[1]"),
+                    call("empty-list", "withheld_lookup", []),
+                    # Some models send the arguments object as a JSON string.
+                    call("found", "withheld_lookup", "{}"),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+    )
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={
+            "tool_mode": "traditional",
+            "tool_set": "tool-mode-traditional",
+            "search_tools": True,
+        }
+    )
+    await _run(InMemoryStore(), "dispatch", _context("agent", "dispatch", catalog))
+
+    assert "call it directly" in outputs["offered"]
+    assert "call it directly" in outputs["file"]
+    assert "no tool named `not_a_tool`" in outputs["unknown"]
+    assert f"needs id. Its parameters: {json.dumps(_STRICT_LOOKUP.parameters)}" in outputs["strict"]
+    assert "must be an object" in outputs["not-object"]
+    assert "must be an object" in outputs["empty-list"]
+    assert outputs["found"] == "found"
+    operations = [op for hook, _, op in backend_calls if hook == "operation"]
+    assert operations == ["withheld_lookup:found-grant"]
+    assert len({tuple(names) for names in listed}) == 1
+    # Every answer to the model's `call_tool` calls carries the name it called.
+    assert set(answered_as.values()) == {"call_tool"}
 
 
 async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(
@@ -2072,6 +2290,82 @@ async def test_recovered_model_failure_preserves_interpreter_state(
             _catalog("lookup", "grant").model_copy(update={"code_only": ["lookup"]}),
         ),
     )
+
+
+async def test_an_eval_block_stays_inline_and_a_moved_output_reads_back_whole(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, tmp_path: Path
+) -> None:
+    cap = run_tools.EVAL_MAX_RESULT_CHARS
+    outputs: dict[str, str] = {}
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        outputs.update(
+            {str(m.tool_call_id): m.text for m in messages if isinstance(m, ToolMessage)}
+        )
+        return await original(model, messages)
+
+    class Sandbox(LocalShellBackend):
+        """Files on disk under ``tmp_path``; every command succeeds without running."""
+
+        async def aexecute(self, command: str, **kwargs: object) -> ExecuteResponse:
+            return ExecuteResponse(output="ok", exit_code=0)
+
+    def resolve(
+        sandbox: SandboxDefinition, config: ManagedRunConfig | None, *args: object
+    ) -> SandboxBackendProtocol:
+        return Sandbox(root_dir=tmp_path, virtual_mode=True)
+
+    monkeypatch.setattr(mda_runtime, "_resolve_managed_sandbox", resolve)
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    moved_path = "/large_tool_results/moved"
+    calls = [
+        # One block at the cap, with escaping, stays inline.
+        ToolCall(
+            name="eval", args={"code": f"'<'.repeat(4000) + '^'.repeat({cap - 4000})"}, id="lone"
+        ),
+        # Console output and result together past the limit move to a file.
+        ToolCall(
+            name="eval",
+            args={"code": f"console.log('~'.repeat({cap})); '^'.repeat({cap})"},
+            id="moved",
+        ),
+        # Read back as the preview says: the console output's line, then the result's.
+        ToolCall(
+            name="read_file", args={"file_path": moved_path, "offset": 1, "limit": 1}, id="stdout"
+        ),
+        ToolCall(
+            name="read_file", args={"file_path": moved_path, "offset": 3, "limit": 1}, id="result"
+        ),
+        ToolCall(name="eval", args={"code": f"'^'.repeat({cap + 1})"}, id="over-cap"),
+    ]
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        GenericFakeChatModel(
+            messages=iter(
+                [AIMessage(content="", tool_calls=[call]) for call in calls]
+                + [AIMessage(content="done")]
+            )
+        ),
+    )
+    catalog = _catalog("lookup", "grant").model_copy(update={"code_only": ["lookup"]})
+
+    await _run(InMemoryStore(), "eval-output", _context("agent", "eval-output", catalog))
+
+    moved_files = {path.name for path in (tmp_path / "large_tool_results").iterdir()}
+    assert moved_files == {"moved"}
+    assert "&lt;" * 4000 + "^" * (cap - 4000) in outputs["lone"]
+    assert "[truncated" not in outputs["lone"]
+    assert moved_path in outputs["moved"] and len(outputs["moved"]) < 10_000
+    assert "~" * cap in outputs["stdout"]
+    assert "^" * cap + "</result>" in outputs["result"]
+    assert "truncated" not in outputs["stdout"] + outputs["result"]
+    # A single block past the cap is cut, and stays inline.
+    assert "^" * cap not in outputs["over-cap"] and "^" * (cap - 100) in outputs["over-cap"]
+    assert "[truncated" in outputs["over-cap"]
 
 
 async def test_a_tool_result_the_interpreter_cannot_take_fails_the_eval_not_the_run() -> None:

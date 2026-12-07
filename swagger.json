@@ -110,6 +110,35 @@
         "title": "AgentInstructionsUpdate",
         "type": "object"
       },
+      "AgentPreferencesPatch": {
+        "description": "How Robin works for this person, saved from the profile form or a preferences patch.",
+        "properties": {
+          "progress_updates": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProgressUpdates"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread_title_instructions": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Title Instructions"
+          }
+        },
+        "title": "AgentPreferencesPatch",
+        "type": "object"
+      },
       "AllowSlackBot": {
         "additionalProperties": false,
         "properties": {
@@ -2402,6 +2431,33 @@
           "verifier"
         ],
         "title": "DesktopHandoffExchange",
+        "type": "object"
+      },
+      "DesktopLangSmithAccess": {
+        "properties": {
+          "api_url": {
+            "title": "Api Url",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          }
+        },
+        "required": [
+          "api_url",
+          "expires_at",
+          "headers"
+        ],
+        "title": "DesktopLangSmithAccess",
         "type": "object"
       },
       "DisableAutoMergeAction": {
@@ -5204,24 +5260,6 @@
         "title": "PluginSummary",
         "type": "object"
       },
-      "PostHogProject": {
-        "properties": {
-          "host": {
-            "title": "Host",
-            "type": "string"
-          },
-          "key": {
-            "title": "Key",
-            "type": "string"
-          }
-        },
-        "required": [
-          "key",
-          "host"
-        ],
-        "title": "PostHogProject",
-        "type": "object"
-      },
       "PostedReviewComment": {
         "properties": {
           "html_url": {
@@ -5563,6 +5601,16 @@
             ],
             "title": "Experimental Proactivity"
           },
+          "progress_updates": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProgressUpdates"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "review_draft_prs": {
             "anyOf": [
               {
@@ -5599,6 +5647,14 @@
         },
         "title": "ProfileUpdate",
         "type": "object"
+      },
+      "ProgressUpdates": {
+        "enum": [
+          "quiet",
+          "balanced",
+          "detailed"
+        ],
+        "type": "string"
       },
       "Project": {
         "description": "A project as one of its members sees it.",
@@ -6331,6 +6387,17 @@
           "human_input": {
             "title": "Human Input",
             "type": "string"
+          },
+          "in_merge_queue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "In Merge Queue"
           },
           "state": {
             "title": "State",
@@ -9226,7 +9293,7 @@
           },
           "instructions": {
             "default": "",
-            "maxLength": 20000,
+            "maxLength": 100000,
             "title": "Instructions",
             "type": "string"
           },
@@ -9254,7 +9321,7 @@
           },
           "instructions": {
             "default": "",
-            "maxLength": 20000,
+            "maxLength": 100000,
             "title": "Instructions",
             "type": "string"
           }
@@ -9684,16 +9751,6 @@
             "title": "Environment",
             "type": "string"
           },
-          "posthog": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PostHogProject"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "segment_write_key": {
             "anyOf": [
               {
@@ -9708,7 +9765,6 @@
         },
         "required": [
           "environment",
-          "posthog",
           "segment_write_key",
           "datadog_rum"
         ],
@@ -12139,6 +12195,29 @@
           }
         },
         "summary": "Auth Desktop Exchange",
+        "tags": [
+          "dashboard",
+          "auth"
+        ]
+      }
+    },
+    "/dashboard/api/auth/desktop/langsmith-access": {
+      "post": {
+        "description": "Return the signed-in person's credential and request context for LangSmith.",
+        "operationId": "auth_desktop_langsmith_access_dashboard_api_auth_desktop_langsmith_access_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopLangSmithAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Auth Desktop Langsmith Access",
         "tags": [
           "dashboard",
           "auth"
@@ -18675,6 +18754,56 @@
         ]
       }
     },
+    "/dashboard/api/profile/agent-preferences": {
+      "patch": {
+        "description": "Save only the preferences sent, so a stale profile on another page can't revert others.",
+        "operationId": "patch_my_agent_preferences_dashboard_api_profile_agent_preferences_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentPreferencesPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch My Agent Preferences Dashboard Api Profile Agent Preferences Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "DashboardSession": []
+          }
+        ],
+        "summary": "Patch My Agent Preferences",
+        "tags": [
+          "dashboard",
+          "profiles"
+        ]
+      }
+    },
     "/dashboard/api/profile/slack-onboarding-dismissal": {
       "post": {
         "operationId": "dismiss_slack_onboarding_dashboard_api_profile_slack_onboarding_dismissal_post",
@@ -19427,6 +19556,16 @@
             "schema": {
               "title": "Number",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
             }
           }
         ],
@@ -25335,6 +25474,58 @@
         ]
       }
     },
+    "/dashboard/api/threads/{thread_id}/blobs/{digest}": {
+      "get": {
+        "description": "An image MDA offloaded from the thread's state, which names it by its digest.",
+        "operationId": "api_get_thread_blob_dashboard_api_threads__thread_id__blobs__digest__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Digest",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Api Get Thread Blob",
+        "tags": [
+          "dashboard",
+          "threads"
+        ]
+      }
+    },
     "/dashboard/api/threads/{thread_id}/branch-diff": {
       "get": {
         "operationId": "api_get_thread_branch_diff_dashboard_api_threads__thread_id__branch_diff_get",
@@ -27017,47 +27208,6 @@
           }
         },
         "summary": "Api Watch Thread",
-        "tags": [
-          "dashboard",
-          "threads"
-        ]
-      }
-    },
-    "/dashboard/api/threads/{thread_id}/stream/events": {
-      "post": {
-        "operationId": "api_thread_stream_events_dashboard_api_threads__thread_id__stream_events_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "thread_id",
-            "required": true,
-            "schema": {
-              "title": "Thread Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Api Thread Stream Events",
         "tags": [
           "dashboard",
           "threads"

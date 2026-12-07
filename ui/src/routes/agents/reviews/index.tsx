@@ -4,13 +4,14 @@ import { Text } from "@langchain/macaw-components/Text"
 import { createFileRoute, redirect } from "@tanstack/react-router"
 import { useEffect } from "react"
 
-import { SidebarUpdateControl } from "@/components/SidebarUpdateControl"
 import { useContextReturn } from "@/lib/contextNavigation"
 import { pageTitle } from "@/lib/pageTitle"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 import { OpenPullRequests } from "@/features/reviews/OpenPullRequests"
 import { ReviewedPullRequests } from "@/features/reviews/ReviewedPullRequests"
+import { reviewFilterMemory } from "@/features/reviews/reviewFilters"
+import { isLegacyReviewHref } from "@/features/reviews/reviewLocation"
 import { OpenPullRequestInput } from "@/features/reviews/OpenPullRequestInput"
 import { PullRequestWorkspace } from "@/features/reviews/PullRequestWorkspace"
 import { ReviewBookmarklet } from "@/features/reviews/ReviewBookmarklet"
@@ -25,18 +26,10 @@ export const Route = createFileRoute("/agents/reviews/")({
   validateSearch: validateReviewsSearch,
   ssr: false,
   beforeLoad: ({ search, location }) => {
-    const stored = readStoredRepos()
-    const storedTab = validateReviewsSearch({
-      tab: window.localStorage.getItem(TAB_STORAGE_KEY),
-    }).tab
-    const changes: Partial<ReviewsSearch> = {
-      ...(!search.repo && stored ? { repo: stored } : {}),
-      ...(!search.tab ? { tab: storedTab ?? "mine" } : {}),
-    }
-    if (Object.keys(changes).length)
+    if (isLegacyReviewHref(location.publicHref, import.meta.env.BASE_URL))
       throw redirect({
         to: "/agents/reviews",
-        search: { ...search, ...changes },
+        search,
         hash: location.hash,
         replace: true,
       })
@@ -45,37 +38,17 @@ export const Route = createFileRoute("/agents/reviews/")({
   component: ReviewsPage,
 })
 
-const REPO_STORAGE_KEY = "open-swe.reviews.repo"
-const TAB_STORAGE_KEY = "open-swe.reviews.tab"
-
-function readStoredRepos(): string[] | undefined {
-  try {
-    return validateReviewsSearch({
-      repo: JSON.parse(window.localStorage.getItem(REPO_STORAGE_KEY) ?? "[]"),
-    }).repo
-  } catch (error) {
-    console.warn("Discarding invalid stored repository filter", error)
-    window.localStorage.removeItem(REPO_STORAGE_KEY)
-    return undefined
-  }
-}
-
-function storeRepos(repos: string[] | undefined) {
-  if (repos?.length)
-    window.localStorage.setItem(REPO_STORAGE_KEY, JSON.stringify(repos))
-  else window.localStorage.removeItem(REPO_STORAGE_KEY)
-}
-
 function ReviewsPage() {
   const session = useSession()
   const returnNavigation = useContextReturn("review-exit")
-  const filters = Route.useSearch()
+  const search = Route.useSearch()
+  const filters = reviewFilterMemory.resolve(search)
   const navigate = Route.useNavigate()
   const tab = filters.tab ?? "mine"
   const isDesktop =
     typeof window !== "undefined" && Boolean(window.openSweDesktop)
   const changeFilters = (changes: Partial<ReviewsSearch>, replace = false) => {
-    if ("repo" in changes) storeRepos(changes.repo)
+    if ("repo" in changes) reviewFilterMemory.rememberRepos(changes.repo)
     void navigate({
       replace,
       search: (previous) => ({
@@ -91,8 +64,8 @@ function ReviewsPage() {
     })
   }
   useEffect(() => {
-    if (filters.tab) window.localStorage.setItem(TAB_STORAGE_KEY, filters.tab)
-  }, [filters.tab])
+    reviewFilterMemory.rememberTab(search.tab)
+  }, [search.tab])
   const selection = parsePullRequestSelection(filters.pr)
 
   const back = (
@@ -129,7 +102,6 @@ function ReviewsPage() {
       <div className="flex-1" />
       <ReviewTabs />
       <div className="flex-1" />
-      <SidebarUpdateControl compact />
       <OpenPullRequestInput className="min-w-24 shrink" />
     </div>
   ) : (
@@ -141,7 +113,6 @@ function ReviewsPage() {
           {heading}
         </div>
         <div className="flex items-center gap-space-2">
-          <SidebarUpdateControl />
           <OpenPullRequestInput />
           <ReviewBookmarklet />
         </div>

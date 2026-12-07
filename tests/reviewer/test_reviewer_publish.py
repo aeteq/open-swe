@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
 
+import httpx2
 import pytest
 
 from openswe.dashboard.settings import Settings
@@ -47,7 +48,6 @@ async def test_stale_assessment_does_not_publish_or_advance_reviewed_commit() ->
             pr_number=7,
             head_sha="a" * 40,
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
             assessment=_assessment(),
             state={"review_approval_policy": "Docs only"},
@@ -82,7 +82,6 @@ async def test_invalid_open_swe_config_requests_changes_instead_of_assessing() -
             pr_number=7,
             head_sha="a" * 40,
             token="t",
-            severity_threshold="medium",
             is_re_review=True,
             assessment=_assessment(),
             state={
@@ -154,8 +153,8 @@ def _isolate_publish_review_pr_state() -> Iterator[AsyncMock]:
         patch("openswe.tools.publish_review.open_swe_review_exists", AsyncMock(return_value=False)),
         patch("openswe.tools.publish_review.clear_review_started_comment", AsyncMock()),
         patch.object(ApprovalWithdrawal, "attempt", autospec=True, return_value="a" * 40),
-        patch.object(ApprovalWithdrawal, "queue", AsyncMock()),
-        patch("openswe.tools.publish_review.queue.cancel", AsyncMock()),
+        patch.object(ApprovalWithdrawal, "queue", autospec=True),
+        patch("openswe.review.approval_withdrawal.queue.cancel", AsyncMock()),
         patch("openswe.tools.publish_review._withdraw_open_swe_change_requests", AsyncMock()),
         patch(
             "openswe.tools.publish_review.resolve_review_head_sha",
@@ -223,7 +222,7 @@ async def test_a_run_for_a_deployed_preview_ranks_only_the_findings_it_added() -
     from openswe.tools.publish_review import publish_review
 
     head = "b" * 40
-    # The code review recorded one at this head and left it unpublished, below its threshold.
+    # The code review recorded one at this head and left it unpublished.
     findings = [
         _f(id="f_review", sha=head, file="a.py", start_line=1, end_line=1),
         _f(id="f_visual", sha=head, file="b.py", start_line=2, end_line=2),
@@ -326,7 +325,6 @@ async def test_a_run_for_a_deployed_preview_comments_its_findings_and_changes_no
             pr_number=7,
             head_sha=head,
             token="t",
-            severity_threshold="medium",
             is_re_review=True,
             assessment=_assessment(head),
             apps_only=True,
@@ -373,7 +371,6 @@ async def test_a_run_for_a_deployed_preview_comments_its_findings_and_changes_no
                 pr_number=7,
                 head_sha=head,
                 token="t",
-                severity_threshold="medium",
                 is_re_review=True,
                 apps_only=True,
                 app_results=(saved,),
@@ -420,25 +417,6 @@ async def test_app_result_loading_failure_does_not_block_code_review(failure: st
 
     assert result["success"] is True
     assert published.await_args.kwargs["app_results"] == ()
-
-
-async def test_publish_review_refuses_when_called_alongside_other_tools() -> None:
-    from langchain_core.messages import AIMessage
-
-    from openswe.tools.publish_review import publish_review
-
-    turn = AIMessage(
-        "",
-        tool_calls=[
-            {"name": "add_finding", "args": {}, "id": "call_add"},
-            {"name": "publish_review", "args": {"ranking": []}, "id": "call_publish"},
-        ],
-    )
-    with patch("openswe.tools.publish_review._record_ranking", AsyncMock()) as record_ranking:
-        result = await publish_review(ranking=[], state={"messages": [turn]})
-
-    assert result["success"] is False
-    record_ranking.assert_not_awaited()
 
 
 async def test_eval_run_publishes_the_findings_it_recorded_without_postgres() -> None:
@@ -562,7 +540,6 @@ async def test_publish_review_skips_findings_already_published(
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
             app_results=(saved,) if app_history_unavailable else (),
             summary="Adds upload retries",
@@ -590,11 +567,15 @@ async def test_published_review_registry_failure_does_not_complete_or_invite_dup
 
     with (
         patch(
+            "openswe.github.pull_request_status.PullRequestClient.files",
+            AsyncMock(return_value=[{"filename": "docs/guide.md"}]),
+        ),
+        patch(
             "openswe.tools.publish_review.approval_mode_for",
             AsyncMock(return_value=assessment_mode),
         ),
         patch(
-            "openswe.tools.publish_review.approval_allowed_for_head", AsyncMock(return_value=True)
+            "openswe.tools.publish_review.approval_allowed_for_diff", AsyncMock(return_value=True)
         ),
         patch("openswe.tools.publish_review.get_thread_id_from_runtime", return_value="tid"),
         patch("openswe.tools.publish_review.list_findings_async", AsyncMock(return_value=[])),
@@ -629,7 +610,6 @@ async def test_published_review_registry_failure_does_not_complete_or_invite_dup
                 pr_number=7,
                 head_sha="a" * 40,
                 token="t",
-                severity_threshold="medium",
                 is_re_review=False,
                 assessment=_assessment("a" * 40) if assessment_mode else None,
                 state={"review_approval_policy": "Docs only"},
@@ -672,11 +652,15 @@ async def test_published_review_registry_failure_does_not_complete_or_invite_dup
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("storage_fails", [False, True])
+@pytest.mark.parametrize(
+    ("storage_fails", "skills_unavailable"), [(False, False), (True, False), (False, True)]
+)
 async def test_publish_review_skips_post_on_re_review_with_no_new_findings(
-    storage_fails: bool, _isolate_publish_review_pr_state: AsyncMock
+    storage_fails: bool,
+    skills_unavailable: bool,
+    _isolate_publish_review_pr_state: AsyncMock,
 ) -> None:
-    """Re-review with nothing new to surface must not spam another comment."""
+    """An empty re-review only posts if there is a skill-loading warning."""
     from openswe.tools.publish_review import _publish_review_async
 
     # All findings already carry a review comment id from the prior publish
@@ -700,7 +684,7 @@ async def test_publish_review_skips_post_on_re_review_with_no_new_findings(
         },
     ]
     list_async = AsyncMock(return_value=findings)
-    post_review = AsyncMock()
+    post_review = AsyncMock(return_value={"id": 101})
     set_metadata = AsyncMock()
     resolve_threads = AsyncMock(return_value=1)
     completion = AsyncMock(
@@ -710,6 +694,8 @@ async def test_publish_review_skips_post_on_re_review_with_no_new_findings(
 
     with (
         patch("openswe.tools.publish_review.PullRequest.link_review", completion),
+        patch("openswe.tools.publish_review.PullRequestApproval.record_auto_approval", AsyncMock()),
+        patch("openswe.tools.publish_review._record_reviewer_usage", AsyncMock()),
         patch("openswe.tools.publish_review.settle_review_check_run", settle_check),
         patch("openswe.tools.publish_review.get_thread_id_from_runtime", return_value="tid"),
         patch("openswe.tools.publish_review.list_findings_async", list_async),
@@ -732,8 +718,8 @@ async def test_publish_review_skips_post_on_re_review_with_no_new_findings(
                 pr_number=7,
                 head_sha="newsha",
                 token="t",
-                severity_threshold="medium",
                 is_re_review=True,
+                state={"review_skills_unavailable": skills_unavailable},
             )
 
         if storage_fails:
@@ -746,19 +732,27 @@ async def test_publish_review_skips_post_on_re_review_with_no_new_findings(
         result = await publish()
 
     completion.assert_awaited_once_with(
-        reviewer_thread_id="tid", head_sha="newsha", finding_count=0
+        reviewer_thread_id="tid",
+        head_sha="newsha",
+        finding_count=0,
+        **({"github_review_id": 101} if skills_unavailable else {}),
     )
     settle_check.assert_awaited_once()
     assert settle_check.await_args is not None
     assert settle_check.await_args.kwargs["conclusion"] == "success"
-    post_review.assert_not_called()
+    if skills_unavailable:
+        post_review.assert_awaited_once()
+        assert post_review.await_args is not None
+        assert "> [!WARNING]" in post_review.await_args.kwargs["body"]
+    else:
+        post_review.assert_not_called()
     resolve_threads.assert_awaited_once()
     set_metadata.assert_awaited_once()
     assert result["success"] is True
-    assert result["review_id"] is None
+    assert result["review_id"] == (101 if skills_unavailable else None)
     assert result["surfaced_count"] == 0
     assert result["resolved_thread_count"] == 1
-    assert result["skipped_empty_re_review"] is True
+    assert result.get("skipped_empty_re_review", False) is not skills_unavailable
     _isolate_publish_review_pr_state.assert_awaited_once()
 
 
@@ -805,7 +799,6 @@ async def test_publish_review_does_not_surface_out_of_diff_finding() -> None:
             pr_number=7,
             head_sha="newsha",
             token="t",
-            severity_threshold="medium",
             is_re_review=True,
         )
 
@@ -849,7 +842,6 @@ async def test_publish_review_dedup_keys_off_durable_last_reviewed_sha() -> None
             pr_number=7,
             head_sha="newsha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -927,7 +919,6 @@ async def test_re_review_backfills_and_resolves_duplicate_existing_threads() -> 
             pr_number=7,
             head_sha="newsha",
             token="t",
-            severity_threshold="medium",
             is_re_review=True,
         )
 
@@ -1000,7 +991,6 @@ async def test_publish_review_backfills_from_threads_when_review_comments_are_em
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -1049,7 +1039,6 @@ async def test_re_review_only_posts_current_head_unpublished_findings() -> None:
             pr_number=7,
             head_sha="newsha",
             token="t",
-            severity_threshold="medium",
             is_re_review=True,
         )
 
@@ -1104,7 +1093,6 @@ async def test_publish_review_matches_comment_ids_by_marker_not_path_line_body()
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -1181,7 +1169,6 @@ async def test_publish_review_drops_unresolvable_findings_and_retries_once(
             pr_number=7,
             head_sha="a" * 40,
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
             assessment=_assessment(),
             state={"review_approval_policy": "Docs only"},
@@ -1252,7 +1239,6 @@ async def test_publish_review_reports_unresolvable_when_retry_still_fails() -> N
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -1310,7 +1296,6 @@ async def test_publish_review_does_not_retry_when_no_findings_can_be_dropped() -
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -1356,16 +1341,48 @@ async def test_publish_review_tool_returns_structured_error_when_thread_missing(
 
 
 @pytest.mark.parametrize(
-    "prepared_policy,mode,current_head,expected_event,has_assessment,conditional_enabled,live_head",
+    "prepared_policy,mode,current_head,expected_event,has_assessment,conditional_enabled,live_head,files",
     [
-        (None, "approve", True, "COMMENT", False, None, "a" * 40),
-        ("Docs only", "off", True, "COMMENT", False, None, "a" * 40),
-        ("Docs only", "dry_run", True, "COMMENT", True, None, "a" * 40),
-        ("Docs only", "approve", False, "COMMENT", True, None, "a" * 40),
-        ("Docs only", "approve", True, "APPROVE", True, None, "a" * 40),
-        ("Docs only", "approve", True, "APPROVE", True, None, "b" * 40),
-        ("Docs only", "approve", True, "APPROVE", True, None, None),
-        ("Docs only", "approve", True, "COMMENT", True, True, "a" * 40),
+        (None, "approve", True, "COMMENT", False, None, "a" * 40, []),
+        ("Docs only", "off", True, "COMMENT", False, None, "a" * 40, []),
+        ("Docs only", "dry_run", True, "COMMENT", True, None, "a" * 40, []),
+        ("Docs only", "approve", False, "COMMENT", True, None, "a" * 40, []),
+        ("Docs only", "approve", True, "APPROVE", True, None, "a" * 40, []),
+        ("Docs only", "approve", True, "APPROVE", True, None, "b" * 40, []),
+        ("Docs only", "approve", True, "APPROVE", True, None, None, []),
+        ("Docs only", "approve", True, "COMMENT", True, True, "a" * 40, []),
+        (
+            "Docs only",
+            "approve",
+            True,
+            "COMMENT",
+            True,
+            None,
+            "a" * 40,
+            [
+                {
+                    "filename": "open-swe/openswe/resources/prompts/system/shared-base.md",
+                    "status": "modified",
+                    "additions": 2,
+                }
+            ],
+        ),
+        (
+            "Docs only",
+            "approve",
+            True,
+            "COMMENT",
+            True,
+            True,
+            "a" * 40,
+            [
+                {
+                    "filename": "docs/old-routing.md",
+                    "previous_filename": "open-swe/mda/prompts/phase-routing.md.jinja",
+                    "status": "renamed",
+                }
+            ],
+        ),
     ],
     ids=[
         "no-policy",
@@ -1376,6 +1393,8 @@ async def test_publish_review_tool_returns_structured_error_when_thread_missing(
         "head-moved-while-approving",
         "withdrawal-unconfirmed",
         "conditional",
+        "two-line-prompt-edit",
+        "conditional-prompt-rename",
     ],
 )
 async def test_publication_respects_the_base_policy_and_current_mode(
@@ -1386,6 +1405,7 @@ async def test_publication_respects_the_base_policy_and_current_mode(
     has_assessment: bool,
     conditional_enabled: bool | None,
     live_head: str | None,
+    files: list[dict[str, str | int]],
     registry_db: None,
 ) -> None:
     from openswe.tools.publish_review import _publish_review_async
@@ -1398,13 +1418,17 @@ async def test_publication_respects_the_base_policy_and_current_mode(
 
     with (
         patch(
+            "openswe.github.pull_request_status.PullRequestClient.files",
+            AsyncMock(return_value=files or [{"filename": "open-swe/docs/DEVELOPMENT.md"}]),
+        ),
+        patch(
             "openswe.github.pull_request_status.PullRequestClient.pull",
             AsyncMock(return_value={"user": {"login": "pr-author"}}),
         ),
         patch("openswe.tools.publish_review.get_thread_id_from_runtime", return_value="tid"),
         patch("openswe.tools.publish_review.approval_mode_for", AsyncMock(return_value=mode)),
         patch(
-            "openswe.tools.publish_review.approval_allowed_for_head",
+            "openswe.tools.publish_review.approval_allowed_for_diff",
             AsyncMock(return_value=current_head),
         ),
         patch("openswe.tools.publish_review.list_findings_async", AsyncMock(return_value=[])),
@@ -1433,7 +1457,6 @@ async def test_publication_respects_the_base_policy_and_current_mode(
             pr_number=7,
             head_sha="a" * 40,
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
             assessment=(
                 _assessment()
@@ -1471,28 +1494,43 @@ async def test_publication_respects_the_base_policy_and_current_mode(
         assert saved.dry_run is (mode == "dry_run")
         assert saved.approved is approval_stands
 
-        if conditional_enabled is not None:
+        if files:
+            assert saved.decision == "needs_human_review"
+            assert saved.approval_condition is None
+        elif conditional_enabled is not None:
             assert saved.decision == "would_approve_conditionally"
             assert saved.approval_condition
 
 
 @pytest.mark.parametrize(
-    "pr",
+    ("base_sha", "head_sha", "state", "draft", "expected"),
     [
-        {"state": "open", "draft": False, "head": {"sha": "b" * 40}},
-        {"state": "open", "draft": True, "head": {"sha": "a" * 40}},
-        {"state": "closed", "draft": False, "head": {"sha": "a" * 40}},
-        {},
+        ("base", "head", "open", False, True),
+        ("different-base", "head", "open", False, False),
+        (None, "head", "open", False, False),
+        ("base", "different-head", "open", False, False),
+        ("base", "head", "open", True, False),
+        ("base", "head", "closed", False, False),
     ],
 )
-async def test_approval_rechecks_github_head_and_pr_state(pr: dict[str, object]) -> None:
-    from openswe.review.publish import approval_allowed_for_head
+async def test_approval_requires_the_reviewed_diff_and_a_ready_pr(
+    base_sha: str | None, head_sha: str, state: str, draft: bool, expected: bool
+) -> None:
+    from openswe.review.publish import approval_allowed_for_diff
 
     response = MagicMock()
-    response.json.return_value = pr
+    response.json.return_value = {
+        "state": state,
+        "draft": draft,
+        "base": {"sha": base_sha},
+        "head": {"sha": head_sha},
+    }
     with patch("openswe.review.publish.github_request", AsyncMock(return_value=response)):
-        assert not await approval_allowed_for_head(
-            owner="o", repo="r", pr_number=7, head_sha="a" * 40, token="t"
+        assert (
+            await approval_allowed_for_diff(
+                owner="o", repo="r", pr_number=7, base_sha="base", head_sha="head", token="t"
+            )
+            is expected
         )
 
 
@@ -1547,11 +1585,17 @@ async def test_approval_publication_handles_github_rejections(
                 request=request,
             )
         )
+    schedule = ApprovalWithdrawal.queue
     with (
+        patch("openswe.review.approval_withdrawal.queue.cancel", AsyncMock()) as cancel,
+        patch(
+            "openswe.github.pull_request_status.PullRequestClient.files",
+            AsyncMock(return_value=[{"filename": "docs/guide.md"}]),
+        ),
         patch("openswe.tools.publish_review.get_thread_id_from_runtime", return_value="tid"),
         patch("openswe.tools.publish_review.approval_mode_for", AsyncMock(return_value="approve")),
         patch(
-            "openswe.tools.publish_review.approval_allowed_for_head", AsyncMock(return_value=True)
+            "openswe.tools.publish_review.approval_allowed_for_diff", AsyncMock(return_value=True)
         ),
         patch("openswe.tools.publish_review.list_findings_async", AsyncMock(return_value=[])),
         patch("openswe.review.publish.github_request", AsyncMock(side_effect=responses)) as post,
@@ -1572,7 +1616,6 @@ async def test_approval_publication_handles_github_rejections(
             pr_number=7,
             head_sha="a" * 40,
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
             assessment=_assessment(),
             state={"review_approval_policy": "Docs only"},
@@ -1582,7 +1625,14 @@ async def test_approval_publication_handles_github_rejections(
     assert [payload["event"] for payload in payloads] == (
         ["APPROVE", "COMMENT"] if retry else ["APPROVE"]
     )
+    publication = schedule.await_args.args[0]
+    assert payloads[0]["body"].endswith(publication.publication_marker)
+    if status == 422:
+        cancel.assert_awaited_once_with(schedule.return_value.id)
+    else:
+        cancel.assert_not_awaited()
     if retry:
+        assert publication.publication_marker not in payloads[1]["body"]
         assert payloads[1]["commit_id"] == "a" * 40
         assert "Would approve" in payloads[1]["body"]
         assert "Approved" not in payloads[1]["body"]
@@ -1670,7 +1720,6 @@ async def test_publish_review_fetches_pr_diff_when_diff_line_set_missing() -> No
             pr_number=7,
             head_sha="sha",
             token="t",
-            severity_threshold="medium",
             is_re_review=False,
         )
 
@@ -1679,3 +1728,155 @@ async def test_publish_review_fetches_pr_diff_when_diff_line_set_missing() -> No
     assert {c["path"] for c in retry_inline} == {"in_diff.py"}
     assert result["success"] is True
     assert result["unresolvable_findings"] == ["f_bad"]
+
+
+class _GitHubWithPendingReview:
+    """GitHub's review endpoints for o/r#7, where Robin's token holds pending review 55."""
+
+    def __init__(self, *, list_status: int, delete_status: int, retry_status: int) -> None:
+        self.list_status = list_status
+        self.delete_status = delete_status
+        self.retry_status = retry_status
+        self.posts: list[dict[str, object]] = []
+        self.deletes: list[str] = []
+
+    async def __call__(
+        self, client: object, method: str, url: str, **kwargs: Any
+    ) -> httpx2.Response:
+        reviews = "https://api.github.com/repos/o/r/pulls/7/reviews"
+        request = httpx2.Request(method, url)
+        pending = {"errors": ["User can only have one pending review per pull request"]}
+        if method == "POST" and url == reviews:
+            self.posts.append(kwargs["json"])
+            if len(self.posts) == 1:
+                return httpx2.Response(422, json=pending, request=request)
+            ok = self.retry_status == 200
+            return httpx2.Response(
+                self.retry_status,
+                json={"id": 77} if ok else pending if self.retry_status == 422 else {},
+                request=request,
+            )
+        if method == "GET" and url == reviews:
+            if self.list_status != 200:
+                return httpx2.Response(self.list_status, json={}, request=request)
+            if kwargs["params"]["page"] == "1":
+                submitted = {"id": 1, "node_id": "R1", "state": "COMMENTED", "user": {"login": "a"}}
+                return httpx2.Response(
+                    200,
+                    json=[submitted] * 100,
+                    headers={"Link": f'<{reviews}?page=2>; rel="next"'},
+                    request=request,
+                )
+            mine = {"id": 55, "node_id": "R55", "state": "PENDING", "user": {"login": "robin"}}
+            return httpx2.Response(200, json=[mine], request=request)
+        if method == "DELETE" and url.startswith(f"{reviews}/"):
+            self.deletes.append(url.removeprefix(f"{reviews}/"))
+            return httpx2.Response(self.delete_status, json={}, request=request)
+        raise AssertionError(f"unexpected GitHub call {method} {url}")
+
+
+@pytest.mark.parametrize(
+    ("list_status", "delete_status", "retry_status", "deleted", "pending_review_id"),
+    [
+        (200, 200, 200, ["55"], None),
+        (200, 403, 200, ["55"], 55),
+        (200, 200, 422, ["55"], None),
+        (200, 200, 500, ["55"], None),
+        (500, 200, 200, [], None),
+    ],
+    ids=["recovered", "delete-fails", "pending-on-retry", "server-error-on-retry", "listing-fails"],
+)
+async def test_a_pending_review_of_robins_own_is_cleared_once_before_one_retry(
+    list_status: int,
+    delete_status: int,
+    retry_status: int,
+    deleted: list[str],
+    pending_review_id: int | None,
+    registry_db: None,
+) -> None:
+    from openswe.tools.publish_review import _publish_review_async
+
+    github = _GitHubWithPendingReview(
+        list_status=list_status, delete_status=delete_status, retry_status=retry_status
+    )
+    with (
+        patch("openswe.tools.publish_review.get_thread_id_from_runtime", return_value="tid"),
+        patch("openswe.tools.publish_review.list_findings_async", AsyncMock(return_value=[])),
+        patch("openswe.review.publish.github_request", github),
+        patch("openswe.github.http.github_request", github),
+        patch(
+            "openswe.tools.publish_review._resolve_review_trace_url", AsyncMock(return_value=None)
+        ),
+        patch(
+            "openswe.tools.publish_review._resolve_threads_for_resolved_findings",
+            AsyncMock(return_value=0),
+        ),
+        patch("openswe.tools.publish_review.set_reviewer_thread_metadata", AsyncMock()),
+        patch("openswe.tools.publish_review._record_reviewer_usage", AsyncMock()),
+        patch("openswe.tools.publish_review.settle_review_check_run", AsyncMock()),
+        patch("openswe.tools.publish_review.replace_status_comment", AsyncMock()) as notice,
+    ):
+        result = await _publish_review_async(
+            owner="o",
+            repo="r",
+            pr_number=7,
+            head_sha="a" * 40,
+            token="t",
+            is_re_review=False,
+        )
+
+    assert github.deletes == deleted
+    recovered = retry_status == 200 and delete_status == 200 and list_status == 200
+    assert len(github.posts) == (2 if deleted and delete_status == 200 else 1)
+    assert all(payload == github.posts[0] for payload in github.posts)
+    if recovered:
+        assert result["success"] is True
+        assert result["review_id"] == 77
+        notice.assert_not_awaited()
+    else:
+        assert result["success"] is False
+        assert result["published"] is False
+        assert result["pending_review_id"] == pending_review_id
+        assert "do not call publish_review again" in result["hint"].lower()
+        body = notice.await_args.kwargs["body"]
+        assert "couldn't publish" in body
+        if retry_status != 200:
+            assert result["error_kind"] == "publish_retry_failed"
+            assert f"HTTP {retry_status}" in result["error"]
+            assert "must submit or delete" not in result["hint"]
+            assert "retry failed after Robin deleted its draft review" in body
+            assert "pending review 55" not in body
+        else:
+            assert result["error_kind"] == "pending_review"
+            assert "must submit or delete" in result["hint"]
+
+
+async def test_a_refused_review_fails_the_publish_review_call() -> None:
+    import json
+
+    from openswe.tools.publish_review import ReviewNotPublished, publish_review
+
+    refused = {"success": False, "published": False, "error": "Failed to POST PR review: 422"}
+    with (
+        patch(
+            "openswe.tools.publish_review.get_config",
+            return_value={
+                "configurable": {
+                    "thread_id": "tid",
+                    "repo": {"owner": "o", "name": "r"},
+                    "pr_number": 7,
+                    "head_sha": "sha",
+                },
+                "metadata": {},
+            },
+        ),
+        patch("openswe.tools.publish_review.resolve_thread_github_token", return_value="token"),
+        patch(
+            "openswe.tools.publish_review._publish_review_async", AsyncMock(return_value=refused)
+        ),
+        patch("openswe.tools.publish_review._record_ranking", AsyncMock(return_value=None)),
+        pytest.raises(ReviewNotPublished) as raised,
+    ):
+        await publish_review(ranking=[])
+
+    assert json.loads(str(raised.value)) == refused

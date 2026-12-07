@@ -287,6 +287,7 @@ _STANDING_APPROVALS_QUERY = """
 query PullRequestStandingApprovals($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
+      baseRefOid
       headRefOid
       reviews(states: APPROVED, first: 100) {
         pageInfo { hasNextPage }
@@ -316,6 +317,7 @@ class _GithubReviewUser(BaseModel):
 class _GithubReview(BaseModel):
     id: int
     state: ReviewerState | Literal["pending"]
+    body: str | None = None
     user: _GithubReviewUser | None = None
     commit_id: str | None = None
 
@@ -566,6 +568,7 @@ def _unavailable_pull_request(record: object) -> dict[str, Any]:
         "statusAvailable": False,
         "state": None,
         "isDraft": None,
+        "inMergeQueue": None,
         "mergeConflictState": None,
         "checksAvailable": False,
         "failingChecks": [],
@@ -720,6 +723,7 @@ class StandingApprovals:
 
     head: str
     open_swe_commits: tuple[str | None, ...]
+    base: str | None
 
     def any_besides(self, commit: str | None) -> bool:
         """Whether Robin approves anything but ``commit``; ``None`` spares nothing."""
@@ -1371,7 +1375,10 @@ class PullRequestClient:
         page_info = reviews.get("pageInfo")
         if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not False:
             commits.append(None)
-        return StandingApprovals(head=head, open_swe_commits=tuple(commits))
+        base = pull.get("baseRefOid") if pull is not None else None
+        return StandingApprovals(
+            head=head, open_swe_commits=tuple(commits), base=base if isinstance(base, str) else None
+        )
 
     async def withdraw_open_swe_approvals(
         self,
@@ -1379,12 +1386,13 @@ class PullRequestClient:
         reason: str,
         keep_commit: str | None = None,
         scope_to_review_id: int | None = None,
+        publication: tuple[str, str] | None = None,
         state: Literal["approved", "changes_requested"] = "approved",
     ) -> list[int]:
         """Dismiss Robin's standing reviews in ``state`` except those of ``keep_commit``; the ids GitHub refused.
 
         ``scope_to_review_id`` limits this to that review's login and the reviews up to it.
-        An unknown review dismisses nothing.
+        A publication matches only its commit and body suffix.
         """
         reviews = _GITHUB_REVIEWS.validate_python(await self.reviews())
         only_login: str | None = None
@@ -1402,6 +1410,13 @@ class PullRequestClient:
                 or (only_login is not None and review.user.login.lower() != only_login)
                 or (scope_to_review_id is not None and review.id > scope_to_review_id)
                 or (keep_commit is not None and review.commit_id == keep_commit)
+                or (
+                    publication is not None
+                    and (
+                        review.commit_id != publication[0]
+                        or not (review.body or "").rstrip().endswith(publication[1])
+                    )
+                )
             ):
                 continue
             try:
@@ -1529,6 +1544,21 @@ class PullRequestClient:
             or updated["autoMergeRequest"] is not None
         ):
             raise ValueError("GitHub did not confirm auto-merge was disabled.")
+
+    async def in_merge_queue(self) -> bool | None:
+        data = await self.repo.graphql(
+            """
+            query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) { isInMergeQueue }
+              }
+            }
+            """,
+            {"number": self.number},
+        )
+        pull = _graphql_pull(data)
+        queued = pull.get("isInMergeQueue") if pull is not None else None
+        return queued if isinstance(queued, bool) else None
 
     async def queue_state(self) -> QueuePull:
         """Fail closed on unreadable or changing PR/review snapshots."""
@@ -1799,11 +1829,13 @@ class PullRequestClient:
             await known.remember(read.head_sha)
         state = read.state
         draft = read.pull.get("isDraft")
+        queued = read.pull.get("isInMergeQueue") if read.readable("isInMergeQueue") else None
         result.update(
             {
                 "statusAvailable": state is not None and isinstance(draft, bool),
                 "state": state,
                 "isDraft": draft if isinstance(draft, bool) else None,
+                "inMergeQueue": queued if isinstance(queued, bool) else None,
                 "mergeConflictState": Mergeability.of(read.pull).conflict_state,
             }
         )

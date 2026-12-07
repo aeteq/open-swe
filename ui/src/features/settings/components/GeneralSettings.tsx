@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query"
+import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 import { Button } from "@langchain/macaw-components/Button"
 import { Select } from "@langchain/macaw-components/Select"
@@ -12,6 +13,9 @@ import { Switch } from "@langchain/macaw-components/Switch"
 import type { Theme } from "@/lib/theme"
 import { SettingsRow, SettingsSection } from "@/components/AppShell"
 import { ThreadTitleSettings } from "./ThreadTitleSettings"
+import { useProfileSettings } from "./ProfileSwitchRow"
+import { useDesktopShortcutOverride } from "@/lib/desktopShortcuts"
+import { useShortcutLabel } from "@/lib/hotkeys"
 import {
   notificationsEnabled,
   notificationsSupported,
@@ -22,10 +26,12 @@ import { agentsApi } from "@/features/agents/lib/api"
 import { api } from "@/lib/api"
 import type {
   FollowUpBehavior,
+  ProgressUpdates,
   ThreadVisibility,
   UserPreferences,
 } from "@/lib/api"
-import { sessionQueryOptions } from "@/lib/session"
+import { hasLinkedGitHub } from "@/lib/linkedGitHub"
+import { sessionQueryOptions, useSession } from "@/lib/session"
 import { useTheme } from "@/lib/theme"
 import { ConfirmDialog } from "@/components/ConfirmDialog"
 
@@ -45,11 +51,24 @@ const FOLLOW_UP_BEHAVIORS: Array<{ value: FollowUpBehavior; label: string }> = [
   { value: "steer", label: "Steer" },
 ]
 
+const PROGRESS_UPDATES: Array<{ value: ProgressUpdates; label: string }> = [
+  { value: "quiet", label: "Quiet" },
+  { value: "balanced", label: "Balanced" },
+  { value: "detailed", label: "Detailed" },
+]
+
 const PREFERENCES_KEY = ["myPreferences"]
 const SAVE_PREFERENCES_KEY = ["saveMyPreferences"]
 
 export function GeneralSettings() {
   const { theme, setTheme } = useTheme()
+  const profileSettings = useProfileSettings()
+  const alternateSendOverride = useDesktopShortcutOverride(
+    "composer-alternate-send"
+  )
+  const alternateSendLabel = useShortcutLabel(
+    alternateSendOverride ?? "mod+enter"
+  ).replace("Enter", "↵")
   const qc = useQueryClient()
   const pendingPreferences = useMutationState({
     filters: {
@@ -94,6 +113,14 @@ export function GeneralSettings() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["agent-threads"] }),
     onSettled: () => setConfirmingArchive(false),
   })
+  const session = useSession()
+  // The import reads this machine through the desktop's local access and
+  // uploads sessions as the person's GitHub login.
+  const canImportSetup =
+    typeof window !== "undefined" &&
+    !!window.openSweDesktop?.ensureLocalAccessBridge &&
+    !!session.data &&
+    hasLinkedGitHub(session.data)
   const supported = notificationsSupported()
   const [enabled, setEnabled] = useState(() => notificationsEnabled())
   const [denied, setDenied] = useState(
@@ -155,7 +182,7 @@ export function GeneralSettings() {
         />
         <SettingsRow
           label="Follow-up behavior"
-          description="Queue follow-ups until the run ends, or steer the current run with them. ⌘↵ does the opposite for one message."
+          description={`Queue follow-ups until the run ends, or steer the current run with them. ${alternateSendOverride ? alternateSendLabel : "⌘↵"} does the opposite for one message.`}
           control={
             <Select
               aria-label="Follow-up behavior"
@@ -165,6 +192,23 @@ export function GeneralSettings() {
                 v && savePreferences.mutate({ follow_up_behavior: v })
               }
               disabled={preferences.isLoading}
+              triggerClassName="w-40"
+            />
+          }
+        />
+        <SettingsRow
+          label="Progress updates"
+          description="How much Robin writes while it works. Quiet says what it's starting, then answers. Balanced adds a line at each finding or change of plan. Detailed narrates every step."
+          control={
+            <Select
+              aria-label="Progress updates"
+              options={PROGRESS_UPDATES}
+              value={profileSettings.profile?.progress_updates ?? "quiet"}
+              onChange={(v) =>
+                v &&
+                profileSettings.saveAgentPreferences({ progress_updates: v })
+              }
+              disabled={!profileSettings.ready}
               triggerClassName="w-40"
             />
           }
@@ -207,6 +251,7 @@ export function GeneralSettings() {
       </SettingsSection>
 
       <SettingsSection title="Data">
+        {canImportSetup && <ImportSetupRow />}
         <SettingsRow
           label="Archive all threads"
           description={
@@ -238,5 +283,27 @@ export function GeneralSettings() {
         onConfirm={() => archiveThreads.mutate()}
       />
     </>
+  )
+}
+
+function ImportSetupRow() {
+  const navigate = useNavigate()
+  return (
+    <SettingsRow
+      label="Import from Claude Code or Codex"
+      description="Bring over your sessions, skills, instructions and MCP servers from this computer."
+      control={
+        <Button
+          size="xs"
+          color="secondary"
+          variant="outlined"
+          onClick={() =>
+            void navigate({ to: "/agents", search: { importSetup: true } })
+          }
+        >
+          Import
+        </Button>
+      }
+    />
   )
 }

@@ -61,7 +61,7 @@ describe("ConversationFind", () => {
       </TooltipProvider>
     )
     fireEvent.click(
-      screen.getByRole("button", { name: "Find in conversation (⌘F / Ctrl+F)" })
+      screen.getByRole("button", { name: "Find in conversation (Ctrl F)" })
     )
     const input = screen.getByRole("textbox", { name: "Find in conversation" })
     for (const value of ["ob", "clipped"]) {
@@ -84,7 +84,7 @@ describe("ConversationFind", () => {
   it("finds rendered phrases across formatting, skips hidden details, wraps and updates without jumping on streamed text", async () => {
     const root = document.createElement("div")
     root.innerHTML =
-      '<p>Version <strong>one</strong>, version one.</p><div style="display: none;">version one</div><button>version one</button><span role="status" class="sr-only">version one</span><span role="timer">version one</span><div hidden>version one</div><div inert>version one</div>'
+      '<p>Version <strong>one</strong>, version one.</p><div style="display: none;">version one</div><button>version one</button><span role="status" class="sr-only">version one</span><span role="timer">version one</span><div hidden>version one</div><div inert>version one</div><span data-find-ignore>version one</span>'
     document.body.append(root)
     const previous = document.createElement("textarea")
     document.body.append(previous)
@@ -134,7 +134,7 @@ describe("ConversationFind", () => {
     expect(highlights.size).toBe(0)
     await waitFor(() => expect(document.activeElement).toBe(previous))
     const button = screen.getByRole("button", {
-      name: "Find in conversation (⌘F / Ctrl+F)",
+      name: "Find in conversation (Ctrl F)",
     })
     button.focus()
     fireEvent.click(button)
@@ -142,7 +142,7 @@ describe("ConversationFind", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(
         screen.getByRole("button", {
-          name: "Find in conversation (⌘F / Ctrl+F)",
+          name: "Find in conversation (Ctrl F)",
         })
       )
     )

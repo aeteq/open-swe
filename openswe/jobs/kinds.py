@@ -19,7 +19,7 @@ from openswe.agent_api.report_receipts import purge_report_receipts
 from openswe.agent_api.tool_sets import PURGE_JOB as TOOL_SETS_PURGE
 from openswe.agent_api.tool_sets import PURGE_SCHEDULE as TOOL_SETS_SCHEDULE
 from openswe.agent_api.tool_sets import purge_tool_sets
-from openswe.agent_cost import run_agent_cost_refresh
+from openswe.agent_cost import LIVE_RUN_COST_JOB, LiveRunCost, run_agent_cost_refresh
 from openswe.analytics.segment import SEGMENT_JOB, SegmentDelivery
 from openswe.analytics.shared_spend import SAMPLE_JOB as GATEWAY_SPEND_SAMPLE
 from openswe.analytics.shared_spend import SAMPLE_SCHEDULE as GATEWAY_SPEND_SCHEDULE
@@ -105,6 +105,7 @@ from openswe.threads.index_import import import_agent_server_threads
 from openswe.threads.stalls import fail_stalled_runs
 from openswe.threads.status import RECONCILE_JOB as THREAD_STATUS_RECONCILE
 from openswe.threads.status import RECONCILE_SCHEDULE, reconcile_busy_threads
+from openswe.threads.workflow_approval import WORKER_RETRY_JOB, deliver_worker_retry
 from openswe.tools.schedule_thread_wakeup import WAKE_THREAD_JOB, run_thread_wakeup
 from openswe.webhooks.event_subscriptions import EventSubscription
 
@@ -129,6 +130,7 @@ WORKER.register(ThreadSandbox.DELETE_JOB)(ThreadSandbox.delete_job)
 WORKER.register(ReviewSandboxes.JOB)(ReviewSandboxes.run)
 WORKER.register(ReviewScoutTarget.RETRY_JOB)(ReviewScoutTarget.retry)
 WORKER.register(BlockedReview.JOB)(BlockedReview.retry)
+WORKER.register(WORKER_RETRY_JOB)(deliver_worker_retry)
 WORKER.register(TASK_MESSAGE_DELIVERY)(TaskMessage.retry)
 WORKER.register(ProactiveHeartbeat.JOB)(ProactiveHeartbeat.run)
 WORKER.register(ProactiveHeartbeat.MANUAL_JOB)(ProactiveHeartbeat.run_for)
@@ -226,6 +228,11 @@ async def _agent_cost(job: Job) -> object:
     return await run_agent_cost_refresh(job.payload)
 
 
+@_sandbox_work(LIVE_RUN_COST_JOB)
+async def _agent_cost_live(job: Job) -> object:
+    return await LiveRunCost.poll(job.payload)
+
+
 @_sandbox_work(ANNOUNCEMENT_TASK)
 async def _announcement(job: Job) -> object:
     announcement_id = _text(job, "announcement_id")
@@ -237,7 +244,7 @@ async def _human_review_deadline(job: Job) -> object:
     request_id, step = _text(job, "request_id"), _text(job, "step")
     if request_id is None or step is None:
         return None
-    return await run_deadline(request_id, step)
+    return await run_deadline(request_id, step, due_at=job.due_at)
 
 
 @WORKER.register(APPROVAL_EVALUATE)

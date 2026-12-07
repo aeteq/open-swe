@@ -7,20 +7,14 @@ import {
   parseStructuredInput,
 } from "./structuredInputMessages"
 import { humanizeToolName } from "./toolNames"
-import type { BaseMessage, ContentBlock } from "@langchain/core/messages"
+import type { BaseMessage } from "@langchain/core/messages"
 import type { AssembledToolCall } from "@langchain/react"
 
 import { dashboardApiUrl } from "@/lib/dashboard-fetch"
 
 import type { StructuredEntity } from "./structuredInputMessages"
 import type { PassageReply } from "@/features/agents/utils/passageReply"
-import type {
-  AnyImageChunk,
-  Chunk,
-  ImageChunk,
-  Message,
-  ToolExecutionChunk,
-} from "./types"
+import type { AnyImageChunk, Chunk, Message, ToolExecutionChunk } from "./types"
 
 function senderNote(entity: StructuredEntity | undefined): string | undefined {
   if (entity?.senderType === "bot") return undefined
@@ -154,10 +148,11 @@ function messageTimestamp(
  * `@langchain/core` v1 normalizes provider-specific reasoning (Anthropic
  * `thinking`, OpenAI reasoning, …) into `{ type: "reasoning", reasoning }`
  * blocks via the `contentBlocks` getter, so we don't have to parse each
- * provider's raw shape ourselves.
+ * provider's raw shape ourselves. Gemini's thoughts stay raw `thinking`
+ * blocks: Python labels its messages `google_genai`, which has no translator.
  */
 function reasoningText(raw: BaseMessage): string {
-  let blocks: Array<ContentBlock.Standard>
+  let blocks: ReadonlyArray<{ type: string; [key: string]: unknown }>
   try {
     blocks = raw.contentBlocks
   } catch {
@@ -165,12 +160,16 @@ function reasoningText(raw: BaseMessage): string {
   }
   let text = ""
   for (const block of blocks) {
-    if (block.type !== "reasoning") continue
     // Reasoning blocks can arrive without a summary (e.g. OpenAI reasoning
     // models emit `{ type: "reasoning", extras: { content: [] } }` with no
     // `reasoning` field) — skip those so we don't render a "Thought" block
     // whose body is the literal string "undefined".
-    const reasoning: unknown = block.reasoning
+    const reasoning: unknown =
+      block.type === "reasoning"
+        ? block.reasoning
+        : block.type === "thinking"
+          ? block.thinking
+          : undefined
     if (typeof reasoning === "string") text += reasoning
   }
   return text.trim()
@@ -219,16 +218,63 @@ function storedImagePath(url: string): string | undefined {
   return STORED_IMAGE_PATH.exec(url)?.[1]
 }
 
+/** The SHA-256 digest MDA names an image by after it moves the bytes out of thread state. */
+const BLOB_DIGEST = /^[0-9a-f]{64}$/
+
+/**
+ * The digest of a block MDA offloaded, which carries no bytes or URL of its
+ * own. Thread state keeps it on the block; the transcript, under `extras`.
+ */
+function blobDigest(block: Record<string, unknown>): string | undefined {
+  const { extras } = block
+  const digest =
+    block.deepagents_blob ??
+    (extras && typeof extras === "object" && !Array.isArray(extras)
+      ? (extras as Record<string, unknown>).deepagents_blob
+      : undefined)
+  return typeof digest === "string" && BLOB_DIGEST.test(digest)
+    ? digest
+    : undefined
+}
+
+/** The digest of an image MDA offloaded. */
+function offloadedDigest(block: Record<string, unknown>): string | undefined {
+  return block.type === "image" ? blobDigest(block) : undefined
+}
+
+/** Where the dashboard serves a blob MDA offloaded from the thread's state. */
+function blobUrl(threadId: string, digest: string): string {
+  return dashboardApiUrl(
+    `/threads/${encodeURIComponent(threadId)}/blobs/${digest}`
+  )
+}
+
 /**
  * What a content block shows: its inline bytes, or the stored copy it links to,
  * which loads with the session when shown. A stored file (a `file` block, which
- * the server adds for what the run read from its sandbox) shows by its name.
+ * the server adds for what the run read from its sandbox) shows by its name. An
+ * image MDA offloaded carries only its digest (`deepagents_blob`), which the
+ * dashboard serves for the thread.
  */
-function imageChunk(block: Record<string, unknown>): AnyImageChunk | null {
+function imageChunk(
+  block: Record<string, unknown>,
+  threadId: string | undefined
+): AnyImageChunk | null {
   const fileName = block.fileName ?? block.file_name
   const named = typeof fileName === "string" && fileName ? { fileName } : {}
   const { base64, mimeType } = inlineImage(block)
   if (base64 && mimeType) return { kind: "image", base64, mimeType, ...named }
+  const digest = offloadedDigest(block)
+  if (digest && threadId) {
+    const blobType = block.mime_type ?? block.mimeType
+    return {
+      kind: "image",
+      url: blobUrl(threadId, digest),
+      credentials: "session",
+      ...(typeof blobType === "string" ? { mimeType: blobType } : {}),
+      ...named,
+    }
+  }
   const path =
     (block.type === "image" || block.type === "file") &&
     typeof block.url === "string"
@@ -246,39 +292,56 @@ function imageChunk(block: Record<string, unknown>): AnyImageChunk | null {
 }
 
 /**
- * A file a person attached, shown as a named chip as the composer showed it.
+ * A file a person attached, shown as a named chip as the composer showed it:
+ * its inline bytes, or the digest MDA stored them under once it offloaded them.
  * A tool result names its files in its output text instead.
  */
-function fileChunk(block: Record<string, unknown>): ImageChunk | null {
+function fileChunk(
+  block: Record<string, unknown>,
+  threadId: string | undefined
+): AnyImageChunk | null {
   if (block.type !== "file") return null
   const { base64, mime_type: mimeType } = block
+  if (typeof mimeType !== "string") return null
   const fileName = block.filename ?? block.file_name
-  if (typeof base64 !== "string" || typeof mimeType !== "string") return null
-  return {
-    kind: "image",
-    base64,
-    mimeType,
-    ...(typeof fileName === "string" && fileName ? { fileName } : {}),
-  }
+  const named = typeof fileName === "string" && fileName ? { fileName } : {}
+  if (typeof base64 === "string")
+    return { kind: "image", base64, mimeType, ...named }
+  const digest = blobDigest(block)
+  if (threadId && digest)
+    return {
+      kind: "image",
+      url: blobUrl(threadId, digest),
+      credentials: "session",
+      mimeType,
+      ...named,
+    }
+  return null
 }
 
-function attachmentChunks(content: unknown): Array<AnyImageChunk> {
+function attachmentChunks(
+  content: unknown,
+  threadId: string | undefined
+): Array<AnyImageChunk> {
   if (!Array.isArray(content)) return []
   return content.flatMap((item: unknown) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return []
     const block = item as Record<string, unknown>
-    const chunk = imageChunk(block) ?? fileChunk(block)
+    const chunk = imageChunk(block, threadId) ?? fileChunk(block, threadId)
     return chunk ? [chunk] : []
   })
 }
 
-function imageChunks(content: unknown): Array<AnyImageChunk> {
+function imageChunks(
+  content: unknown,
+  threadId: string | undefined
+): Array<AnyImageChunk> {
   if (!Array.isArray(content)) return []
 
   const chunks: Array<AnyImageChunk> = []
   for (const item of content) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue
-    const chunk = imageChunk(item as Record<string, unknown>)
+    const chunk = imageChunk(item as Record<string, unknown>, threadId)
     if (chunk) chunks.push(chunk)
   }
   return chunks
@@ -297,6 +360,7 @@ function toolStatus(
   if (assembled) {
     if (assembled.status === "finished") return "completed"
     if (assembled.status === "error") return "error"
+    if (assembled.status === "incomplete") return "stopped"
     return "in_progress"
   }
   if (toolMessage) return toolMessage.status === "error" ? "error" : "completed"
@@ -318,7 +382,7 @@ function toolOutputText(
         const block = item as Record<string, unknown>
         if (typeof block.text === "string") return [block.text]
         // imageChunks shows these.
-        if (imageChunk(block)) return []
+        if (imageChunk(block, undefined) || offloadedDigest(block)) return []
         const mimeType = block.mime_type ?? block.mimeType
         const imageUrl = block.image_url
         const link =
@@ -369,7 +433,9 @@ function toolOutputText(
 export function streamMessagesToUi(
   messages: Array<BaseMessage>,
   toolCalls: ReadonlyArray<AssembledToolCall> = [],
-  timeOf?: MessageTimeOf
+  timeOf?: MessageTimeOf,
+  /** The thread the messages are on, which serves the images MDA offloaded from them. */
+  threadId?: string
 ): Array<Message> {
   const toolCallsById = new Map<string, AssembledToolCall>()
   for (const toolCall of toolCalls) {
@@ -435,7 +501,7 @@ export function streamMessagesToUi(
     if (HumanMessage.isInstance(raw)) {
       if (raw.additional_kwargs.lc_source === "summarization") return
       const content = (raw as unknown as { content?: unknown }).content
-      const chunks: Array<Chunk> = attachmentChunks(content)
+      const chunks: Array<Chunk> = attachmentChunks(content, threadId)
       const parsed = parseStructuredInput(raw.text, structuredEntities)
       if (parsed.type === "entity") return
       if (parsed.type === "message" && isSilentSender(parsed.sender)) return
@@ -537,7 +603,7 @@ export function streamMessagesToUi(
         if (output) chunk.output = output
         const display = outputIframeDisplay(toolMessage?.artifact)
         if (display) chunk.display = display
-        const images = imageChunks(toolMessage?.content)
+        const images = imageChunks(toolMessage?.content, threadId)
         if (images.length) chunk.images = images
         const diffData = maybeDiffFromArgs(args)
         if (diffData) chunk.diffData = diffData

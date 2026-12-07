@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { PaperclipIcon } from "@phosphor-icons/react/dist/ssr/Paperclip"
+import { IconButton } from "@langchain/macaw-components/IconButton"
 import { Text } from "@langchain/macaw-components/Text"
 import {
   ChatComposer as MacawChatComposer,
   ChatComposerAttachment,
-  ChatComposerAttachmentMenu,
   ChatComposerAttachments,
   ChatComposerToolbar,
 } from "@langchain/macaw-components/ChatComposer"
@@ -13,6 +14,7 @@ import {
 import { ComposerCommandMenu } from "./ComposerCommandMenu"
 import { FuzzySearch } from "@/lib/fuzzySearch"
 import { ComposerReplyCards } from "./ComposerReplyCards"
+import type { ReactNode } from "react"
 import type { PendingReply } from "./ComposerReplyCards"
 import { ComposerPrimaryAction, useComposerRun } from "./ComposerPrimaryActions"
 import {
@@ -60,7 +62,12 @@ import {
   useSlackChannelDirectory,
 } from "@/lib/slack-channels"
 import { cn } from "@/lib/utils"
-import { useSubmitShortcutLabel } from "@/components/SubmitShortcut"
+import {
+  useCommandShortcutLabel,
+  useDesktopShortcutOverride,
+  useDesktopShortcuts,
+} from "@/lib/desktopShortcuts"
+import { DesktopShortcutKey } from "@/lib/hotkeys"
 
 export type { ActiveRun }
 
@@ -133,16 +140,31 @@ interface Suggestion {
   images: ReadonlyArray<ImageChunk>
 }
 
+interface Draft {
+  text: string
+  images: Array<ImageChunk>
+  replies: Array<PendingReply>
+}
+
+/** What a tab keeps of a draft across page loads: its text, and the suggestion it still matches. */
+interface StoredDraft {
+  text: string
+  suggestion?: string
+}
+
+const DRAFTS_STORAGE_KEY = "robin.composer-drafts"
+
 class ComposerDrafts {
-  private drafts = new Map<
-    string,
-    {
-      text: string
-      images: Array<ImageChunk>
-      replies: Array<PendingReply>
-    }
-  >()
+  private drafts = new Map<string, Draft>()
   private suggestions = new Map<string, Suggestion>()
+
+  constructor() {
+    for (const [key, { text, suggestion }] of ComposerDrafts.stored()) {
+      this.drafts.set(key, { text, images: [], replies: [] })
+      if (suggestion !== undefined)
+        this.suggestions.set(key, { text: suggestion, images: [] })
+    }
+  }
 
   read(key?: string) {
     return key ? this.drafts.get(key) : undefined
@@ -156,11 +178,9 @@ class ComposerDrafts {
   ) {
     if (!key) return
     this.drafts.delete(key)
-    if (!text && !images.length && !replies.length) {
-      this.suggestions.delete(key)
-      return
-    }
-    this.drafts.set(key, { text, images, replies })
+    if (text || images.length || replies.length)
+      this.drafts.set(key, { text, images, replies })
+    else this.suggestions.delete(key)
     if (this.drafts.size > 50) {
       const oldest = this.drafts.keys().next().value
       if (oldest) {
@@ -168,6 +188,7 @@ class ComposerDrafts {
         this.suggestions.delete(oldest)
       }
     }
+    this.persist()
   }
 
   suggestion(key?: string) {
@@ -175,7 +196,62 @@ class ComposerDrafts {
   }
 
   suggest(key: string | undefined, suggestion: Suggestion) {
-    if (key) this.suggestions.set(key, suggestion)
+    if (!key) return
+    this.suggestions.set(key, suggestion)
+    this.persist()
+  }
+
+  /** Draft text survives a full-page navigation and Back, which drop this module's memory; attachments do not. */
+  private static stored(): Array<[string, StoredDraft]> {
+    if (typeof window === "undefined") return []
+    try {
+      const stored: unknown = JSON.parse(
+        window.sessionStorage.getItem(DRAFTS_STORAGE_KEY) ?? "{}"
+      )
+      if (typeof stored !== "object" || stored === null) return []
+      return Object.entries(stored).flatMap(
+        ([key, draft]: [string, unknown]): Array<[string, StoredDraft]> =>
+          typeof draft === "object" &&
+          draft !== null &&
+          "text" in draft &&
+          typeof draft.text === "string"
+            ? [
+                [
+                  key,
+                  {
+                    text: draft.text,
+                    suggestion:
+                      "suggestion" in draft &&
+                      typeof draft.suggestion === "string"
+                        ? draft.suggestion
+                        : undefined,
+                  },
+                ],
+              ]
+            : []
+      )
+    } catch (error) {
+      console.warn("Could not restore composer drafts", error)
+      return []
+    }
+  }
+
+  private persist() {
+    if (typeof window === "undefined") return
+    const stored = [...this.drafts].flatMap(
+      ([key, { text }]): Array<[string, StoredDraft]> =>
+        text
+          ? [[key, { text, suggestion: this.suggestions.get(key)?.text }]]
+          : []
+    )
+    try {
+      window.sessionStorage.setItem(
+        DRAFTS_STORAGE_KEY,
+        JSON.stringify(Object.fromEntries(stored))
+      )
+    } catch (error) {
+      console.warn("Could not save composer drafts", error)
+    }
   }
 }
 
@@ -184,6 +260,8 @@ const composerDrafts = new ComposerDrafts()
 export interface ChatComposerProps {
   draftKey?: string
   placeholder?: string
+  /** Interactive content shown after the placeholder, such as a link out. */
+  placeholderAction?: ReactNode
   autoFocus?: boolean
   compact?: boolean
   disabled?: boolean
@@ -225,6 +303,8 @@ export interface ChatComposerProps {
   onCreateProject?: (name: string) => void
   /** Paths offered by `@` autocomplete — in a thread, the files the agent has touched. */
   mentionPaths?: Array<string>
+  /** Prompts the person sent earlier, oldest first; ↑ in an empty composer recalls them. */
+  promptHistory?: ReadonlyArray<string>
   skills?: Array<Skill>
   contextUsage?: ContextWindowMeterProps
   /** Route/model the Auto router picked for the current run. */
@@ -341,18 +421,15 @@ export function buildCommandItems(
       label: path.slice(path.lastIndexOf("/") + 1),
       description: path,
     }))
-  const people: Array<ComposerCommandItem> = slackUsers
-    .map((user) => ({
-      user,
-      score: Math.max(
+  const people: Array<ComposerCommandItem> = FuzzySearch.rankBy(
+    slackUsers,
+    (user) =>
+      Math.max(
         ...[user.name, user.display_name, user.real_name].map((name) =>
           search.score(name)
         )
-      ),
-    }))
-    .filter(({ score }) => score > 0)
-    .sort((left, right) => right.score - left.score)
-    .map(({ user }) => user)
+      )
+  )
     .slice(
       0,
       paths.length > 0 ? MAX_MENTION_SUGGESTIONS / 2 : MAX_MENTION_SUGGESTIONS
@@ -374,6 +451,7 @@ export function buildCommandItems(
 export const ChatComposer = memo(function ChatComposer({
   draftKey,
   placeholder = "Ask Robin to build, fix bugs, explore",
+  placeholderAction,
   autoFocus = false,
   compact = false,
   disabled = false,
@@ -401,6 +479,7 @@ export const ChatComposer = memo(function ChatComposer({
   onProjectChange,
   onCreateProject,
   mentionPaths = [],
+  promptHistory = [],
   skills = [],
   contextUsage,
   routed,
@@ -430,6 +509,7 @@ export const ChatComposer = memo(function ChatComposer({
   }
   const [draggingPath, setDraggingPath] = useState(false)
   const composerRef = useRef<HTMLDivElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const [focused, setFocused] = useState(false)
   const writing = focused && value.length > 0
   useEffect(() => {
@@ -445,6 +525,8 @@ export const ChatComposer = memo(function ChatComposer({
   )
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [composerError, setComposerError] = useState<string | null>(null)
+  const hasDesktopShortcutSettings =
+    useDesktopShortcuts().status !== "unavailable"
   const composerShortcuts = useMemo(
     () => [
       {
@@ -461,6 +543,31 @@ export const ChatComposer = memo(function ChatComposer({
         group: "Composer",
         showInPalette: false,
       },
+      {
+        id: "composer-previous-prompt",
+        label: "Recall previous message",
+        shortcuts: ["arrowup"],
+        group: "Composer",
+        showInPalette: false,
+      },
+      {
+        id: "composer-next-prompt",
+        label: "Recall next message",
+        shortcuts: ["arrowdown"],
+        group: "Composer",
+        showInPalette: false,
+      },
+      ...(hasDesktopShortcutSettings
+        ? [
+            {
+              id: "composer-alternate-send",
+              label: "Switch follow-up behavior for one message",
+              shortcuts: ["mod+enter"],
+              group: "Composer",
+              showInPalette: false,
+            },
+          ]
+        : []),
       ...(modelSelectionEnabled && models.length > 0
         ? [
             {
@@ -485,7 +592,12 @@ export const ChatComposer = memo(function ChatComposer({
           ]
         : []),
     ],
-    [activeRun?.running, modelSelectionEnabled, models.length]
+    [
+      activeRun?.running,
+      hasDesktopShortcutSettings,
+      modelSelectionEnabled,
+      models.length,
+    ]
   )
   useRegisterAppCommands(composerShortcuts)
 
@@ -599,7 +711,19 @@ export const ChatComposer = memo(function ChatComposer({
     selectedModelSupportsImages &&
     !filesWhileBusy &&
     !composerEmpty
-  const alternateShortcut = useSubmitShortcutLabel()
+  const sendOverride = useDesktopShortcutOverride("composer-send")
+  const alternateOverride = useDesktopShortcutOverride(
+    "composer-alternate-send"
+  )
+  const newLineOverride = useDesktopShortcutOverride("composer-new-line")
+  const previousPromptOverride = useDesktopShortcutOverride(
+    "composer-previous-prompt"
+  )
+  const nextPromptOverride = useDesktopShortcutOverride("composer-next-prompt")
+  const alternateShortcut = useCommandShortcutLabel(
+    "composer-alternate-send",
+    "mod+enter"
+  ).replace("Enter", "↵")
   const run = useComposerRun({
     activeRun,
     canSubmit: readyToSubmit,
@@ -618,6 +742,37 @@ export const ChatComposer = memo(function ChatComposer({
     setDismissedTriggerKey(null)
     setActiveItemId(null)
   }, [])
+
+  // The history entry on screen; editing it leaves the history.
+  const [recalled, setRecalled] = useState<{
+    index: number
+    text: string
+  } | null>(null)
+  const recallPrompt = useCallback(
+    (direction: "previous" | "next"): boolean => {
+      const browsing = recalled !== null && value === recalled.text
+      if (!browsing && !(direction === "previous" && composerEmpty))
+        return false
+      const index =
+        (browsing ? recalled.index : promptHistory.length) +
+        (direction === "previous" ? -1 : 1)
+      const text = promptHistory[index]
+      if (text !== undefined) {
+        setRecalled({ index, text })
+        applyPrompt(text, text.length)
+        const recalledTrigger = detectComposerTrigger(text, text.length)
+        if (recalledTrigger)
+          setDismissedTriggerKey(
+            `${recalledTrigger.kind}:${recalledTrigger.rangeStart}`
+          )
+      } else if (browsing && direction === "next") {
+        setRecalled(null)
+        applyPrompt("", 0)
+      }
+      return browsing || text !== undefined
+    },
+    [applyPrompt, composerEmpty, promptHistory, recalled, value]
+  )
 
   const restoredKeyRef = useRef<number | null>(null)
   // Kept with the draft, so a suggestion still replaces the last one after a remount.
@@ -823,8 +978,16 @@ export const ChatComposer = memo(function ChatComposer({
         }
       }
 
+      const unmodified =
+        !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
+      if (key === "ArrowUp" && unmodified && !previousPromptOverride)
+        return recallPrompt("previous")
+      if (key === "ArrowDown" && unmodified && !nextPromptOverride)
+        return recallPrompt("next")
+
       if (key === "Enter" && !event.shiftKey) {
         const alternate = event.metaKey || event.ctrlKey
+        if (alternate ? alternateOverride : sendOverride) return false
         if (canSubmit) {
           void handleSubmit({ alternate })
         } else if (alternate && composerEmpty && onSteerQueued) {
@@ -846,10 +1009,56 @@ export const ChatComposer = memo(function ChatComposer({
       handleSubmit,
       onSteerQueued,
       menuOpen,
+      nextPromptOverride,
+      previousPromptOverride,
+      recallPrompt,
       selectCommandItem,
       triggerKey,
+      alternateOverride,
+      sendOverride,
     ]
   )
+
+  const handleCustomKeyDown = (event: KeyboardEvent): "new-line" | boolean => {
+    if (
+      menuOpen &&
+      ["Enter", "Tab", "Escape", "ArrowUp", "ArrowDown"].includes(event.key)
+    )
+      return false
+    if (newLineOverride && DesktopShortcutKey.matches(event, newLineOverride))
+      return "new-line"
+    if (
+      previousPromptOverride &&
+      DesktopShortcutKey.matchesHeld(event, previousPromptOverride) &&
+      recallPrompt("previous")
+    )
+      return true
+    if (
+      nextPromptOverride &&
+      DesktopShortcutKey.matchesHeld(event, nextPromptOverride) &&
+      recallPrompt("next")
+    )
+      return true
+    const alternate = Boolean(
+      alternateOverride && DesktopShortcutKey.matches(event, alternateOverride)
+    )
+    if (
+      alternate ||
+      (sendOverride && DesktopShortcutKey.matches(event, sendOverride))
+    ) {
+      if (canSubmit) void handleSubmit({ alternate })
+      else if (alternate && composerEmpty) onSteerQueued?.()
+      return true
+    }
+    return Boolean(
+      newLineOverride &&
+      event.key === "Enter" &&
+      event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    )
+  }
 
   const addFiles = useCallback(async (files: FileList | Array<File>) => {
     const nextImages = await Promise.all(
@@ -991,7 +1200,7 @@ export const ChatComposer = memo(function ChatComposer({
           setFocused(false)
       }}
       className={cn(
-        "relative w-full font-sans text-xs",
+        "relative flex min-h-0 w-full flex-col font-sans text-xs",
         compact ? "max-w-none" : "max-w-2xl"
       )}
     >
@@ -1012,7 +1221,7 @@ export const ChatComposer = memo(function ChatComposer({
         {...run.composer}
         data-chat-composer
         aria-label="Message composer"
-        className="relative z-floating-bar"
+        className="relative z-floating-bar flex min-h-0 flex-col [&>fieldset:last-child]:min-h-0"
         disabled={disabled}
         submitDisabled={!canSubmit}
         onSubmit={(event) => {
@@ -1106,6 +1315,9 @@ export const ChatComposer = memo(function ChatComposer({
             setCursor(nextCursor)
           }}
           onCommandKeyDown={handleCommandKeyDown}
+          {...(hasDesktopShortcutSettings
+            ? { onCustomKeyDown: handleCustomKeyDown }
+            : {})}
           placeholder={
             busy && !disabled
               ? followUpBehavior === "steer"
@@ -1113,11 +1325,13 @@ export const ChatComposer = memo(function ChatComposer({
                 : `Send a message to queue next, or ${alternateShortcut} to steer...`
               : placeholder
           }
+          placeholderAction={placeholderAction}
           skillNames={skillNames}
           value={value}
         />
 
         <ChatComposerToolbar
+          className="shrink-0"
           modelSelector={
             modelSelectionEnabled && models.length > 0 ? (
               <ModelPicker
@@ -1139,7 +1353,29 @@ export const ChatComposer = memo(function ChatComposer({
             </>
           }
         >
-          <ChatComposerAttachmentMenu disabled={disabled} />
+          <IconButton
+            type="button"
+            icon={PaperclipIcon}
+            iconWeight="regular"
+            label="Upload files"
+            color="secondary"
+            variant="plain"
+            size="sm"
+            disabled={disabled}
+            onClick={() => fileInputRef.current?.click()}
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            hidden
+            multiple
+            disabled={disabled}
+            onChange={({ currentTarget }) => {
+              const files = Array.from(currentTarget.files ?? [])
+              currentTarget.value = ""
+              if (!disabled && files.length) void addFiles(files)
+            }}
+          />
         </ChatComposerToolbar>
       </MacawChatComposer>
 

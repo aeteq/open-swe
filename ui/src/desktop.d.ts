@@ -4,6 +4,7 @@ export type DesktopCommandId =
   | "open-settings"
   | "show-keyboard-shortcuts"
   | "toggle-sidebar"
+  | "rename-thread"
 
 /** A native menu the shell puts dashboard commands in; `app` is the macOS app menu, File elsewhere. */
 export type DesktopMenu =
@@ -23,6 +24,11 @@ export interface DesktopMenuCommand {
   menu: DesktopMenu
   /** Registered as the item's native accelerator when it has a modifier. */
   shortcut?: string
+}
+
+export interface DesktopShortcutSettings {
+  bindings: Record<string, string>
+  native: Array<{ id: string; label: string; shortcuts: Array<string> }>
 }
 
 export type DesktopUpdateState = {
@@ -51,6 +57,10 @@ declare global {
       copyPageLink: () => Promise<void>
       /** Missing before desktop builds that open app pages in the system browser. */
       openInBrowser?: (path: string) => Promise<void>
+      getDesktopTabsPreference?: () => Promise<boolean>
+      setDesktopTabsPreference?: (enabled: boolean) => Promise<void>
+      openThreadTab?: (href: string) => Promise<void>
+      onShowParentThread?: (callback: (pathname: string) => void) => () => void
       onCommand: (callback: (commandId: DesktopCommandId) => void) => () => void
       /**
        * Missing before desktop builds that list the dashboard's commands in their
@@ -63,6 +73,18 @@ declare global {
       onMenuCommand?: (
         callback: (commandId: string, viaShortcut: boolean) => void
       ) => () => void
+      getKeyboardShortcuts?: () => Promise<DesktopShortcutSettings>
+      setKeyboardShortcut?: (
+        id: string,
+        shortcut: string | null
+      ) => Promise<
+        | { ok: true; bindings: Record<string, string> }
+        | { ok: false; error: string }
+      >
+      onKeyboardShortcutsChanged?: (
+        callback: (bindings: Record<string, string>) => void
+      ) => () => void
+      setKeyboardShortcutCapture?: (capturing: boolean) => Promise<void>
       getVersion: () => Promise<string>
       getUpdateState: () => Promise<DesktopUpdateState>
       installUpdate: () => Promise<boolean>
@@ -80,6 +102,8 @@ declare global {
        * names as `local_access_bridge_id`.
        */
       ensureLocalAccessBridge?: () => Promise<string>
+      /** Whether `~/.claude` and `~/.codex` exist on this machine; nothing in them is read. */
+      detectAgentSetups?: () => Promise<{ claude: boolean; codex: boolean }>
       /** Folders (`~/…` under home) this thread may act in without asking, and until when (ms, or null until revoked). */
       localAccessGrants?: (
         threadId: string

@@ -26,7 +26,7 @@ from starlette.types import Receive, Scope, Send
 
 from openswe.github.app import get_github_app_installation_token
 from openswe.github.checks import APPROVAL_CHECK_RUN_NAME
-from openswe.github.http import GitHubClient, RepoClient, or_none
+from openswe.github.http import GitHubClient, RepoClient, or_none, read_result
 from openswe.github.metering import MeteredTransport
 from openswe.github.pull_request_diff import (
     fetch_file_versions,
@@ -537,6 +537,16 @@ class PendingReview(BaseModel):
         ]
         return cls(id=pending.id, node_id=pending.node_id, comments=comments)
 
+    @staticmethod
+    async def own_id(pull: PullRequestClient) -> int | None:
+        """The id of the pending review the client's own token holds, read over every page.
+
+        GitHub lists a pending review only to its author, so whatever pending review the
+        client sees is its own.
+        """
+        reviews = [_GithubReview.model_validate(raw) for raw in await pull.reviews()]
+        return next((review.id for review in reviews if review.state == "PENDING"), None)
+
     @classmethod
     async def reload(cls, pull: PullRequestClient, *, login: str) -> Self:
         if (pending := await cls.load(pull, login=login)) is None:
@@ -566,14 +576,30 @@ class PendingReview(BaseModel):
         """Edit a pending comment; REST answers 404 for comments that are not yet submitted."""
         if not body.strip():
             raise HTTPException(422, "comment body is required")
+        comment = await cls._own_comment(pull, comment_id, login=login)
+        await pull.edit_pending_comment(comment.node_id, body)
+        return await cls.reload(pull, login=login)
+
+    @classmethod
+    async def delete_comment(
+        cls, repository: RepoClient, pull: PullRequestClient, comment_id: int, *, login: str
+    ) -> Self | None:
+        """Delete a comment of the viewer's pending review, never a submitted or someone else's."""
+        await cls._own_comment(pull, comment_id, login=login)
+        await repository.delete_review_comment(comment_id)
+        return await cls.load(pull, login=login)
+
+    @classmethod
+    async def _own_comment(
+        cls, pull: PullRequestClient, comment_id: int, *, login: str
+    ) -> PendingReviewComment:
         pending = await cls.load(pull, login=login)
         comment = (
             next((c for c in pending.comments if c.id == comment_id), None) if pending else None
         )
         if comment is None:
             raise HTTPException(404, "comment is not in your pending review")
-        await pull.edit_pending_comment(comment.node_id, body)
-        return await cls.reload(pull, login=login)
+        return comment
 
     @classmethod
     async def discard(cls, pull: PullRequestClient, *, login: str) -> bool:
@@ -821,6 +847,7 @@ class PullRequestPreview(BaseModel):
     author_avatar_url: str | None
     state: str
     draft: bool
+    in_merge_queue: bool | None = None
     head_ref: str
     base_ref: str
     commits: int
@@ -918,8 +945,11 @@ async def get_pull_request_preview(pull_request: PullRequestClient) -> PullReque
     repository = pull_request.repo
     owner, repo, pr_number = repository.owner, repository.name, pull_request.number
     with MeteredTransport.attributed():
-        pull_payload, raw_files, threads = await asyncio.gather(
-            pull_request.pull(), pull_request.files(), pull_request.unresolved_threads()
+        pull_payload, raw_files, threads, queue = await asyncio.gather(
+            pull_request.pull(),
+            pull_request.files(),
+            pull_request.unresolved_threads(),
+            read_result(pull_request.in_merge_queue()),
         )
     pull = _GithubPreviewPull.model_validate(pull_payload)
     files = [
@@ -957,6 +987,7 @@ async def get_pull_request_preview(pull_request: PullRequestClient) -> PullReque
         author_avatar_url=pull.user.avatar_url if pull.user else None,
         state="merged" if pull.merged else pull.state,
         draft=pull.draft,
+        in_merge_queue=queue.value,
         head_ref=pull.head.ref if pull.head else "",
         base_ref=pull.base.ref if pull.base else "",
         commits=pull.commits,

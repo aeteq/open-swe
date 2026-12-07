@@ -70,6 +70,8 @@ class ToolSpec(BaseModel):
     # Whether the runtime runs the tool itself, as this spec describes it, rather than
     # calling the operation; a runtime that cannot run it calls the operation.
     runtime_runs: bool = False
+    # Whether a call of it waits for the other calls of its turn to finish first.
+    runs_last: bool = False
 
 
 class McpServerSpec(BaseModel):
@@ -173,6 +175,9 @@ class SandboxSpec(BaseModel):
 
     create: SandboxCreate
     sandbox_id: str | None = None
+    # Whether the backend accepted losing the thread's sandbox, set only without
+    # ``sandbox_id``: once LangSmith confirms it gone, MDA creates the thread's sandbox again.
+    recreate_if_missing: bool = False
     # The sandbox's whole proxy config, which MDA creates it with and writes before its
     # commands. It is the same on every run, so it holds no credential: commands get
     # GitHub's and the tool channel's from the backend's proxy callback, which LangSmith

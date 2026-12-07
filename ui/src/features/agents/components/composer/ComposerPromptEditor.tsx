@@ -31,8 +31,10 @@ import {
   $setSelection,
   COMMAND_PRIORITY_HIGH,
   DecoratorNode,
+  INSERT_LINE_BREAK_COMMAND,
   KEY_ARROW_DOWN_COMMAND,
   KEY_ARROW_UP_COMMAND,
+  KEY_DOWN_COMMAND,
   KEY_ENTER_COMMAND,
   KEY_ESCAPE_COMMAND,
   KEY_TAB_COMMAND,
@@ -42,6 +44,7 @@ import { SlackUserMention } from "../messages/SlackMrkdwn"
 import { SkillBadge } from "../SkillBadge"
 import { splitPromptIntoSegments } from "./composerMentions"
 import { basenameOfPath, serializeComposerFileLink } from "./composerTrigger"
+import type { ReactNode } from "react"
 import type { InitialConfigType } from "@lexical/react/LexicalComposer"
 import type {
   EditorState,
@@ -584,15 +587,21 @@ function $setComposerPrompt(
   root.append(paragraph)
 }
 
+type ComposerCustomKeyDown = (event: KeyboardEvent) => "new-line" | boolean
+
 function CommandKeyPlugin({
   onCommandKeyDown,
+  onCustomKeyDown,
 }: {
   onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean
+  onCustomKeyDown?: ComposerCustomKeyDown
 }) {
   const handlerRef = useRef(onCommandKeyDown)
+  const customHandlerRef = useRef(onCustomKeyDown)
   useEffect(() => {
     handlerRef.current = onCommandKeyDown
-  }, [onCommandKeyDown])
+    customHandlerRef.current = onCustomKeyDown
+  }, [onCommandKeyDown, onCustomKeyDown])
 
   const [editor] = useLexicalComposerContext()
 
@@ -618,6 +627,25 @@ function CommandKeyPlugin({
     }
 
     const unregister = [
+      editor.registerCommand(
+        KEY_DOWN_COMMAND,
+        (event) => {
+          if (
+            event.defaultPrevented ||
+            event.isComposing ||
+            event.keyCode === 229
+          )
+            return false
+          const result = customHandlerRef.current?.(event)
+          if (!result) return false
+          if (result === "new-line")
+            editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false)
+          event.preventDefault()
+          event.stopPropagation()
+          return true
+        },
+        COMMAND_PRIORITY_HIGH
+      ),
       editor.registerCommand(
         KEY_ARROW_DOWN_COMMAND,
         (e) => handle("ArrowDown", e),
@@ -661,10 +689,13 @@ interface ComposerPromptEditorProps {
   disabled?: boolean
   skillNames?: ReadonlySet<string>
   placeholder: string
+  /** Interactive content shown after the placeholder, such as a link out. */
+  placeholderAction?: ReactNode
   className?: string
   editorRef: React.RefObject<ComposerPromptEditorHandle | null>
   onChange: (value: string, cursor: number) => void
   onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean
+  onCustomKeyDown?: ComposerCustomKeyDown
   onPaste?: React.ClipboardEventHandler<HTMLElement>
 }
 
@@ -674,10 +705,12 @@ function ComposerPromptEditorInner({
   disabled = false,
   skillNames = EMPTY_SKILL_NAMES,
   placeholder,
+  placeholderAction,
   className,
   editorRef,
   onChange,
   onCommandKeyDown,
+  onCustomKeyDown,
   onPaste,
 }: ComposerPromptEditorProps) {
   const [editor] = useLexicalComposerContext()
@@ -794,17 +827,14 @@ function ComposerPromptEditorInner({
   )
 
   return (
-    <div className="relative">
+    <div className={cn("relative flex min-h-0 flex-col", className)}>
       <PlainTextPlugin
         ErrorBoundary={LexicalErrorBoundary}
         contentEditable={
           <ContentEditable
             aria-label="Message"
             aria-placeholder={placeholder}
-            className={cn(
-              "block max-h-50 w-full overflow-y-auto bg-transparent text-sm leading-relaxed break-words whitespace-pre-wrap text-primary focus:outline-none",
-              className
-            )}
+            className="block max-h-50 w-full grow overflow-y-auto bg-transparent text-sm leading-relaxed break-words whitespace-pre-wrap text-primary focus:outline-none"
             data-testid="composer-editor"
             onBlur={() => {
               commandTapRef.current = false
@@ -833,11 +863,19 @@ function ComposerPromptEditorInner({
         placeholder={
           <div className="pointer-events-none absolute inset-0 text-sm leading-relaxed text-placeholder">
             {placeholder}
+            {placeholderAction && (
+              <span className="pointer-events-auto ml-space-2 inline-flex align-middle">
+                {placeholderAction}
+              </span>
+            )}
           </div>
         }
       />
       <OnChangePlugin onChange={handleEditorChange} />
-      <CommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
+      <CommandKeyPlugin
+        {...(onCommandKeyDown ? { onCommandKeyDown } : {})}
+        {...(onCustomKeyDown ? { onCustomKeyDown } : {})}
+      />
       <HistoryPlugin />
     </div>
   )

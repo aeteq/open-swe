@@ -5,6 +5,7 @@ const desktopCommandIds = new Set([
   "open-settings",
   "show-keyboard-shortcuts",
   "toggle-sidebar",
+  "rename-thread",
 ]);
 
 function isDesktopCommandId(value) {
@@ -13,6 +14,8 @@ function isDesktopCommandId(value) {
 
 contextBridge.exposeInMainWorld("openSweDesktop", {
   isDesktop: true,
+  getLangSmithAccess: () => ipcRenderer.invoke("desktop:langsmith-access"),
+  getBackendUrl: () => ipcRenderer.invoke("desktop:backend-url"),
   onCommand: (callback) => {
     const listener = (_event, commandId) => {
       if (isDesktopCommandId(commandId)) callback(commandId);
@@ -22,6 +25,21 @@ contextBridge.exposeInMainWorld("openSweDesktop", {
   },
   setMenuCommands: (commands) =>
     ipcRenderer.invoke("desktop:set-menu-commands", commands),
+  getKeyboardShortcuts: () =>
+    ipcRenderer.invoke("desktop:get-keyboard-shortcuts"),
+  setKeyboardShortcut: (id, shortcut) =>
+    ipcRenderer.invoke("desktop:set-keyboard-shortcut", id, shortcut),
+  setKeyboardShortcutCapture: (capturing) =>
+    ipcRenderer.invoke("desktop:set-keyboard-shortcut-capture", capturing),
+  onKeyboardShortcutsChanged: (callback) => {
+    const listener = (_event, bindings) => callback(bindings);
+    ipcRenderer.on("desktop:keyboard-shortcuts-changed", listener);
+    return () =>
+      ipcRenderer.removeListener(
+        "desktop:keyboard-shortcuts-changed",
+        listener,
+      );
+  },
   onMenuCommand: (callback) => {
     const listener = (_event, commandId, viaShortcut) => {
       if (typeof commandId === "string")
@@ -34,6 +52,20 @@ contextBridge.exposeInMainWorld("openSweDesktop", {
     ipcRenderer.invoke("desktop:write-clipboard", value),
   copyPageLink: () => ipcRenderer.invoke("desktop:copy-page-link"),
   openInBrowser: (path) => ipcRenderer.invoke("desktop:open-in-browser", path),
+  getDesktopTabsPreference: (): Promise<boolean> =>
+    ipcRenderer.invoke("desktop:get-tabs-preference"),
+  setDesktopTabsPreference: (enabled: boolean): Promise<void> =>
+    ipcRenderer.invoke("desktop:set-tabs-preference", enabled),
+  ...(process.argv.includes("--robin-desktop-tabs") && {
+    openThreadTab: (href: string): Promise<void> =>
+      ipcRenderer.invoke("desktop:open-thread-tab", href),
+    onShowParentThread: (callback: (pathname: string) => void) => {
+      const listener = (_event, pathname: string) => callback(pathname);
+      ipcRenderer.on("desktop:show-parent-thread", listener);
+      return () =>
+        ipcRenderer.removeListener("desktop:show-parent-thread", listener);
+    },
+  }),
   getVersion: () => ipcRenderer.invoke("desktop:version"),
   getUpdateState: () => ipcRenderer.invoke("desktop:update-state"),
   installUpdate: () => ipcRenderer.invoke("desktop:install-update"),
@@ -49,6 +81,7 @@ contextBridge.exposeInMainWorld("openSweDesktop", {
   openExternal: (url) => ipcRenderer.invoke("desktop:open-external", url),
   ensureLocalAccessBridge: () =>
     ipcRenderer.invoke("desktop:ensure-local-access-bridge"),
+  detectAgentSetups: () => ipcRenderer.invoke("desktop:detect-agent-setups"),
   localAccessGrants: (threadId) =>
     ipcRenderer.invoke("desktop:local-access-grants", threadId),
   revokeLocalAccessGrants: (threadId) =>

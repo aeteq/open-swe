@@ -15,11 +15,11 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from deepagents.middleware.filesystem import NUM_CHARS_PER_TOKEN
 from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
 from langchain.agents.middleware.types import AgentState, ModelRequest, ModelResponse
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
-    BaseMessage,
     SystemMessage,
     ToolMessage,
 )
@@ -34,22 +34,21 @@ from langchain_quickjs.middleware import PersistenceMode, REPLState
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
-from pydantic import TypeAdapter, ValidationError
-from runtime_api.catalog import SEARCH_TOOLS, Catalog, SubagentSpec, ToolSpec
+from runtime_api.catalog import Catalog, SubagentSpec, ToolSpec
 from runtime_api.loop import ModelCall
 from runtime_api.provenance import Provenance
-from runtime_api.tool_search import ToolBrief, ToolMatch
 
 from rt.backend import BackendCallError, OpenSweBackend, Run, RunLocal, current_run, harness_message
-from rt.file_tools import FileToolsMiddleware
+from rt.file_tools import FILE_TOOLS, FileToolsMiddleware
 from rt.gateway import RUN_GATEWAY
 from rt.loop import latest_with_id, visible_messages
 from rt.mcp import McpTools
 from rt.models import build_model
-from rt.search_tools import resolve_tool, search_tools_tool
+from rt.search_tools import resolve_tool, run_tool_index, search_tools_tool
 from rt.slack_move import MOVE_TOOL, SlackMoveMiddleware
 from rt.tools import backend_tool, operation_tool, run_id
 from rt.tracing import MIDDLEWARE_TRACE_POLICY
+from rt.turn_order import TurnOrder
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +56,16 @@ _TASK_TOOL: Final = "task"
 _EVAL_TOOL: Final = "eval"
 # Starts the id of the message listing the tools code mode calls.
 _CODE_TOOLS: Final = "code-tools:"
+# The longest tool result the agent's FilesystemMiddleware keeps in the conversation, at
+# create_deep_agent's default token limit; it writes a longer one, `eval`'s included, to a
+# file whole and leaves a preview and the file's path. It is also the most one read_file
+# returns, and read_file pages only by whole lines, so a longer line's tail is out of its reach.
+_TOOL_RESULT_INLINE_CHARS: Final = NUM_CHARS_PER_TOKEN * 20_000
+# An eval cuts its result, and separately its console output, past this. A fifth of the
+# limit is left for the block's tags, read_file's header and the result's XML escaping
+# (`<` and `>` grow by 3 characters, `&` by 4), so one block alone stays inline, and a result
+# and console output moved to a file together can each be read back whole with read_file.
+EVAL_MAX_RESULT_CHARS: Final = _TOOL_RESULT_INLINE_CHARS * 4 // 5
 
 ToolHandler = Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]
 ModelHandler = Callable[[ModelRequest], Awaitable[ModelResponse]]
@@ -83,6 +92,7 @@ class RunTools:
         self._backend = backend
         self._files = files
         self._operations = [operation_tool(spec, backend) for spec in catalog.operations]
+        self.runs_last = frozenset(spec.name for spec in catalog.operations if spec.runs_last)
         # None until the run connects to the MCP servers its catalog names.
         self._mcp: McpTools | None = None if catalog.mcp_servers else McpTools()
         self._connecting = asyncio.Lock()
@@ -121,6 +131,9 @@ class RunTools:
             else []
         )
         self.by_name = {tool.name: tool for tool in (*tools, *searched)}
+        # What the model calls by name itself, so not through ``call_tool``: the run's own
+        # tools, and the graph's file, shell and Slack move tools.
+        self.called_directly = frozenset(self.by_name) | FILE_TOOLS | {MOVE_TOOL}
         # Every schema offered costs each call its context, and OpenAI answers some
         # requests carrying hundreds with nothing; the tools the model seldom needs are
         # called from code. A run with code mode calls its MCP servers' tools from code
@@ -221,28 +234,10 @@ class BackendTools:
     def tool(self, name: str) -> BaseTool:
         """The tool called as ``name``, whichever run calls it."""
         if name not in self._tools:
-            self._tools[name] = backend_tool(name, self._backend, self.resolve)
+            self._tools[name] = backend_tool(
+                name, self._backend, self.resolve, self.close_code_names
+            )
         return self._tools[name]
-
-    async def discovered(self, messages: Sequence[BaseMessage]) -> list[BaseTool]:
-        """Bind the latest search results after resolving their authorized schemas."""
-        for message in reversed(messages):
-            if not isinstance(message, ToolMessage) or message.name != SEARCH_TOOLS:
-                continue
-            if (
-                message.status == "error"
-                or not isinstance(message.content, str)
-                or not message.content.startswith("[")
-            ):
-                return []
-            try:
-                matches = TypeAdapter(list[ToolMatch | ToolBrief]).validate_json(message.content)
-            except ValidationError:
-                logger.warning("Invalid tool search results", exc_info=True)
-                return []
-            specs = await asyncio.gather(*(self.resolve(match.name) for match in matches))
-            return [operation_tool(spec, self._backend) for spec in specs if spec is not None]
-        return []
 
     async def resolve(self, name: str) -> ToolSpec | None:
         """The tool the calling run calls as ``name``, resolved once per run."""
@@ -252,6 +247,15 @@ class BackendTools:
         if name not in run.backend_tools:
             run.backend_tools[name] = await resolve_tool(self._backend, name)
         return run.backend_tools[name]
+
+    async def close_code_names(self, name: str) -> list[str]:
+        """The code names nearest ``name``, which resolves to no tool, that the calling run
+        may call, read from its set here: the backend hears of no name the run did not call."""
+        run = current_run()
+        if not run.catalog.search_tools:
+            return []
+        index = await run_tool_index(self._backend)
+        return [] if index is None else index.close_code_names(name, run.catalog.disabled)
 
 
 class RunToolsMiddleware(AgentMiddleware):
@@ -281,6 +285,7 @@ class RunToolsMiddleware(AgentMiddleware):
         self._backend_tools = backend_tools
         # The ``task`` tool as each run describes its subagents, by the description.
         self._task_tools = RunLocal[dict[tuple[int, str], BaseTool]](dict)
+        self._turns = RunLocal[TurnOrder](TurnOrder)
 
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> None:  # noqa: ARG002
         # In a node of its own: a person asked to grant a connection resumes this node
@@ -297,11 +302,6 @@ class RunToolsMiddleware(AgentMiddleware):
             hidden = tools.excluded
             spec = tools.subagents.get(self._subagent)
             own = [] if spec is None else tools.subagent_tools(spec)
-        if tools.catalog.tool_mode == "traditional" and self._backend_tools is not None:
-            # A search also finds operations the run already offers; list each once.
-            known = {tool.name for tool in own}
-            found = await self._backend_tools.discovered(request.messages)
-            own = [*own, *(tool for tool in found if tool.name not in known)]
         planned = request.state.get("open_swe_call")
         if isinstance(planned, dict):
             hidden |= frozenset(ModelCall.model_validate(planned).hidden_tools)
@@ -332,8 +332,15 @@ class RunToolsMiddleware(AgentMiddleware):
     async def awrap_tool_call(
         self, request: ToolCallRequest, handler: ToolHandler
     ) -> ToolMessage | Command:
-        name = request.tool_call["name"]
         tools = await self._toolsets.ready(request.state)
+        return await self._turns.get(current_run()).run(
+            request, lambda call: self._call(call, handler, tools), tools.runs_last
+        )
+
+    async def _call(
+        self, request: ToolCallRequest, handler: ToolHandler, tools: RunTools
+    ) -> ToolMessage | Command:
+        name = request.tool_call["name"]
         # Subagents have no `eval`, so they call the run's tools directly in either mode.
         code_arm = tools.catalog.tool_mode == "code" and self._subagent is None
         wrong_mode = (tools.catalog.tool_mode == "traditional" and name == _EVAL_TOOL) or (
@@ -439,6 +446,7 @@ class RunCodeInterpreter(CodeInterpreterMiddleware):
             ptc=[],
             subagents=subagents,
             mode=mode,
+            max_result_chars=EVAL_MAX_RESULT_CHARS,
             resolve_tool=None if backend_tools is None else backend_tools.tool,
         )
 

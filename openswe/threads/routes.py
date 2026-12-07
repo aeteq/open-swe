@@ -10,8 +10,8 @@ from uuid import UUID
 import httpx
 import httpx2
 import orjson
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from openswe.audit_logs.middleware import audit_endpoint
@@ -83,7 +83,6 @@ from openswe.threads.proxy import (
     proxy_dashboard_thread_commands,
     proxy_dashboard_thread_history,
     proxy_dashboard_thread_run_cancel,
-    proxy_dashboard_thread_stream_events,
 )
 from openswe.threads.read_state import THREAD_READ_STATES
 from openswe.threads.runs import (
@@ -884,25 +883,47 @@ async def api_get_thread_state(
     return Response(body, media_type="application/json", headers={"Server-Timing": header})
 
 
-@router.post("/threads/{thread_id}/stream/events")
-async def api_thread_stream_events(
+@router.get("/threads/{thread_id}/blobs/{digest}")
+async def api_get_thread_blob(
     thread_id: str,
-    request: Request,
+    digest: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
     principal: PrincipalDep,
-) -> StreamingResponse:
-    body = await request.body()
-    stream = await proxy_dashboard_thread_stream_events(
-        thread_id,
-        principal.login or "",
-        body,
-        email=principal.email,
-        content_type=request.headers.get("content-type", "application/json"),
-        principal=principal,
-    )
-    return StreamingResponse(
-        stream,
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    request: Request,
+) -> Response:
+    """An image MDA offloaded from the thread's state, which names it by its digest."""
+    thread = await THREADS.get(thread_id)
+    if thread is None:
+        raise HTTPException(404, "thread not found")
+    principal.assert_can_read(thread.metadata)
+    # A digest names its bytes for good, but access to the thread can end, so a browser keeps
+    # the image only for the credentials that read it and asks again on every use: once the
+    # read check above passes, a copy it still holds is good.
+    cached = {
+        "ETag": f'"{digest}"',
+        "Cache-Control": "private, no-cache",
+        "Vary": "Cookie, Authorization, X-Api-Key, X-Service-Key, X-Tenant-Id",
+    }
+    held = {
+        tag.strip().removeprefix("W/")
+        for tag in request.headers.get("if-none-match", "").split(",")
+    }
+    if cached["ETag"] in held or "*" in held:
+        return Response(status_code=304, headers=cached)
+    try:
+        blob = await THREADS.blob_of(thread, digest)
+    except httpx2.TimeoutException as exc:
+        raise HTTPException(504, "the thread's sandbox did not answer in time") from exc
+    if blob is None:
+        raise HTTPException(404, "image not found")
+    content, media_type = blob
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            **cached,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
     )
 
 

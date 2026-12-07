@@ -6,11 +6,17 @@ which every check-in reads before suggesting anything again.
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Self
+from uuid import NAMESPACE_URL, UUID, uuid5
 
+from openswe.notifications.service import AppNotification
 from openswe.prompts import prompt
 from openswe.schedules import store as schedules
+from openswe.threads.read_state import THREAD_READ_STATES
+from openswe.threads.store import THREADS
 from openswe.users import User
+from openswe.utils.dashboard_links import dashboard_thread_url
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +35,11 @@ def automation_name(subject: str) -> str:
     return f"Robin: {subject_of(subject)}"
 
 
+def check_in_id(user_id: UUID, checked_at: str) -> str:
+    """A stable id for one check-in, shared by its logs and run metadata."""
+    return str(uuid5(NAMESPACE_URL, f"robin:check-in:{user_id}:{checked_at}"))
+
+
 @dataclass(frozen=True)
 class ProactivityEngine:
     user: User
@@ -45,6 +56,38 @@ class ProactivityEngine:
     @classmethod
     def for_user(cls, user: User) -> Self:
         return cls(user, user.github_login or f"user:{user.id}")
+
+    async def surface(self, thread_id: str, check_in_id: str, headline: str = "") -> None:
+        """Bring a check-in that has suggestions to the person: unread, on top and notified.
+
+        A check-in with nothing for them stays quiet, so this waits for its first suggestion."""
+        if self.user.typed_preferences.proactive_thread_id != thread_id:
+            return
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        # A system run leaves the thread's activity time alone; the check-in should surface it.
+        await THREADS.update(thread_id, {"updated_at_ms": now_ms})
+        # Only a run the person asked for marks its reply unread, and no one asked for this one.
+        await THREAD_READ_STATES.set(
+            self.login, thread_id, viewed=False, run_id=None, viewed_at_ms=now_ms
+        )
+        url = dashboard_thread_url(thread_id)
+        if url is None:
+            return
+        # The headline counts what changed before the run looked; its suggestions may be about
+        # something else, so the two are stated separately.
+        body = (
+            f"New since your last check-in: {headline}. Robin has suggestions for you."
+            if headline
+            else "Robin has suggestions from what changed in your work."
+        )
+        await AppNotification.send(
+            self.user,
+            key=f"proactive-check-in:{check_in_id}",
+            title="Robin checked in",
+            body=body,
+            url=url,
+            fallback_text=f"{body} <{url}|Open>",
+        )
 
     async def accepted(
         self, *, subject: str, details: str, triggers: list[schedules.TriggerConfig]

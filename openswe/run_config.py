@@ -243,11 +243,11 @@ class RunConfig(BaseModel):
     # Eval harness
     eval: bool | None = None
     reviewer_eval: bool | None = None
-    reviewer_eval_severity_threshold: str | None = None
     # A shadow review, which records what it would publish (``openswe.review.shadow``).
     review_shadow: bool | None = None
 
     # Background jobs
+    reviewer_pick_wake_id: str | None = None
     watch_key: str | None = None
     schedule_id: str | None = None
     automation_invocation_id: str | None = None
@@ -256,6 +256,7 @@ class RunConfig(BaseModel):
     # A proactive check-in, which reads what others wrote and runs with nobody watching.
     proactive_check_in: bool | None = None
     background_requester_id: UUID | None = None
+    background_billed_user_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod

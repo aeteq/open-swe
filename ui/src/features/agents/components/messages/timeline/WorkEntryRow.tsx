@@ -48,6 +48,7 @@ const TOOL_STATUS = {
   in_progress: "running",
   completed: "succeeded",
   error: "failed",
+  stopped: "canceled",
 } satisfies Record<
   Exclude<WorkEntryView["status"], "unknown">,
   ChatToolCallStatus
@@ -115,7 +116,10 @@ export function WorkEntryRow({
         </span>
       )}
       {hoverTimestamp && (
-        <time className="text-xxs text-tertiary tabular-nums opacity-0 transition-opacity duration-normal group-focus-within/entry:opacity-100 group-hover/entry:opacity-100">
+        <time
+          data-work-entry-time=""
+          className="hidden text-xxs text-tertiary tabular-nums group-hover/row:inline group-has-[>button:focus-visible]/row:inline"
+        >
           {hoverTimestamp}
         </time>
       )}
@@ -144,7 +148,7 @@ export function WorkEntryRow({
       </span>
     )
     return (
-      <div className="group/entry">
+      <div>
         {details ? (
           <ExpandableMessageChip
             label={label}
@@ -160,7 +164,7 @@ export function WorkEntryRow({
             {details}
           </ExpandableMessageChip>
         ) : (
-          <div className="flex items-center gap-space-2 text-xs">
+          <div className="group/row flex items-center gap-space-2 text-xs">
             {label}
             {meta}
           </div>
@@ -190,7 +194,7 @@ export function WorkEntryRow({
         meta={meta}
         expanded={expanded}
         onExpandedChange={setExpanded}
-        className="group/entry min-w-0 flex-1"
+        className="min-w-0 flex-1 [&>div:first-child>span:has(>[data-work-entry-time]:only-child)]:contents"
       >
         {details}
       </ChatToolCall>

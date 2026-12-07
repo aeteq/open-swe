@@ -97,6 +97,11 @@ interface DataBlockSource {
   base64?: string
   mime_type?: string
   file_id?: string
+  /**
+   * What a harness adds to the block, such as the `deepagents_blob` digest of
+   * a block whose bytes Deep Agents moved out of thread state.
+   */
+  extras?: Record<string, unknown>
 }
 
 export interface ImageBlock extends DataBlockSource {
@@ -210,3 +215,8 @@ export interface StreamEvents {
 }
 
 export type Delta = StreamEvents["delta"]
+
+/** One `transcript` stream event, as `onEvent` gets it: the SSE event's name and its data. */
+export type TranscriptEvent = {
+  [Name in keyof StreamEvents]: { event: Name; data: StreamEvents[Name] }
+}[keyof StreamEvents]

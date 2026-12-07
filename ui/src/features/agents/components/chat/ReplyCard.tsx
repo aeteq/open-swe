@@ -1,7 +1,10 @@
 import { SlackLinks } from "@/lib/slack-links"
 import { dashboardApiUrl } from "@/lib/dashboard-fetch"
 import { Button } from "@langchain/macaw-components/Button"
-import { ChatState } from "@langchain/macaw-components/ChatState"
+import {
+  ChatState,
+  type ChatStateStatus,
+} from "@langchain/macaw-components/ChatState"
 import { Link } from "@langchain/macaw-components/Link"
 import { createContext, memo, useContext, useState } from "react"
 import { toast } from "sonner"
@@ -16,7 +19,7 @@ interface ReplyCardProps {
   chunk: ToolExecutionChunk
 }
 
-type Delivery = "pending" | "failed" | "delivered"
+type Delivery = "pending" | "failed" | "stopped" | "delivered"
 
 // Reply tools report some failures as a `{"success": false}` result rather than raising.
 // A result that carries images arrives as content blocks, with that object as the first text.
@@ -48,7 +51,15 @@ function delivery(chunk: ToolExecutionChunk): Delivery {
   }
   if (chunk.status === "error" || replyResult(chunk.output)?.success === false)
     return "failed"
+  if (chunk.status === "stopped") return "stopped"
   return "delivered"
+}
+
+const DELIVERY_STATE: Record<Delivery, ChatStateStatus> = {
+  pending: "streaming",
+  failed: "failed",
+  stopped: "canceled",
+  delivered: "completed",
 }
 
 type ReplyKind = "linear" | "notion" | "slack"
@@ -64,6 +75,7 @@ const HEADER_LABELS: Record<ReplyKind, Record<Delivery, string>> = {
   linear: {
     pending: "Commenting on Linear…",
     failed: "Failed to comment on Linear",
+    stopped: "Run stopped, Linear comment not confirmed",
     delivered: "Commented on Linear",
   },
   notion: {
@@ -74,6 +86,7 @@ const HEADER_LABELS: Record<ReplyKind, Record<Delivery, string>> = {
   slack: {
     pending: "Sending to Slack…",
     failed: "Failed to send to Slack",
+    stopped: "Run stopped, Slack delivery not confirmed",
     delivered: "Sent to Slack",
   },
 }
@@ -293,13 +306,7 @@ export const ReplyCard = memo(function ReplyCard({ chunk }: ReplyCardProps) {
         ) : (
           <ChatState
             key={chunk.toolCallId}
-            status={
-              state === "pending"
-                ? "streaming"
-                : state === "failed"
-                  ? "failed"
-                  : "completed"
-            }
+            status={DELIVERY_STATE[state]}
             label={label}
           />
         )}

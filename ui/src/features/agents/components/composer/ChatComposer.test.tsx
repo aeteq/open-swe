@@ -2,6 +2,7 @@
 
 import { TooltipProvider } from "@langchain/macaw-components/Tooltip"
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -70,7 +71,8 @@ beforeEach(() => {
 
 function renderComposer(
   running: boolean,
-  props: Partial<ChatComposerProps> = {}
+  props: Partial<ChatComposerProps> = {},
+  Composer = ChatComposer
 ) {
   const client = new QueryClient({
     defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
@@ -80,7 +82,7 @@ function renderComposer(
       <AgentThreadStreamBoundary>
         <ThreadSourceProvider threadId="thread-1">
           <section aria-label="Chat" data-chat-drop-zone>
-            <ChatComposer
+            <Composer
               activeRun={{ threadId: "thread-1", running }}
               {...props}
             />
@@ -416,7 +418,7 @@ describe("ChatComposer steering", () => {
 })
 
 describe("ChatComposer drafts", () => {
-  it("restores independent mode drafts and attachments across remounts, but not after sending", async () => {
+  it("restores independent mode drafts and attachments across remounts, keeps their text for page loads, but not after sending", async () => {
     Object.defineProperty(Range.prototype, "getBoundingClientRect", {
       configurable: true,
       value: () => new DOMRect(),
@@ -462,6 +464,31 @@ describe("ChatComposer drafts", () => {
     cleanup()
     renderComposer(false, { draftKey: "draft-user:new:home" })
     expect(screen.getByRole("textbox").textContent).toBe("")
+    expect(
+      JSON.parse(sessionStorage.getItem("robin.composer-drafts") ?? "{}")
+    ).toEqual({ "draft-user:new:code": { text: "Code draft" } })
+  })
+
+  it("replaces an untouched suggestion after a page load", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    const suggest = (text: string) => ({
+      draftKey: "draft-user:thread:reloaded",
+      restoreDraft: { key: 1, text, images: [], replacesSuggestion: true },
+    })
+    renderComposer(false, suggest("Walk me through it"))
+    await waitFor(() =>
+      expect(screen.getByRole("textbox").textContent).toBe("Walk me through it")
+    )
+    cleanup()
+    vi.resetModules()
+    const reloaded = await import("./ChatComposer")
+    renderComposer(false, suggest("What is riskiest?"), reloaded.ChatComposer)
+    await waitFor(() =>
+      expect(screen.getByRole("textbox").textContent).toBe("What is riskiest?")
+    )
   })
 
   it("replaces an untouched suggestion and its images, even after a remount", async () => {
@@ -596,6 +623,124 @@ describe("ChatComposer drafts", () => {
   })
 })
 
+describe("ChatComposer prompt history", () => {
+  it("recalls earlier prompts with the arrow keys from an empty composer", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    const onSubmit = vi.fn()
+    renderComposer(false, {
+      promptHistory: ["First prompt", "Second prompt"],
+      onSubmit,
+    })
+    const editor = screen.getByRole("textbox")
+    const shows = (text: string) =>
+      waitFor(() => expect(editor.textContent).toBe(text))
+
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await shows("Second prompt")
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await shows("First prompt")
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await shows("First prompt")
+    fireEvent.keyDown(editor, { key: "ArrowDown" })
+    await shows("Second prompt")
+    fireEvent.keyDown(editor, { key: "ArrowDown" })
+    await shows("")
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await shows("Second prompt")
+    fireEvent.keyDown(editor, { key: "Enter" })
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { text: "Second prompt", images: [], replies: [] },
+        expect.anything()
+      )
+    )
+  })
+})
+
+describe("ChatComposer prompt history autocomplete", () => {
+  it("keeps stepping through prompts that end in an autocomplete token", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    renderComposer(false, {
+      promptHistory: ["Older prompt", "check $PATH"],
+      skills: [
+        {
+          name: "patch-notes",
+          description: "Write release notes",
+          instructions: "",
+        },
+      ],
+    })
+    const editor = screen.getByRole("textbox")
+
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await waitFor(() => expect(editor.textContent).toBe("check $PATH"))
+    expect(screen.queryByRole("option", { name: /patch-notes/ })).toBeNull()
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await waitFor(() => expect(editor.textContent).toBe("Older prompt"))
+    fireEvent.keyDown(editor, { key: "ArrowDown" })
+    await waitFor(() => expect(editor.textContent).toBe("check $PATH"))
+    fireEvent.keyDown(editor, { key: "ArrowDown" })
+    await waitFor(() => expect(editor.textContent).toBe(""))
+  })
+})
+
+describe("ChatComposer prompt history shortcuts", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("recalls with a remapped desktop shortcut instead of the arrow key", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    vi.stubGlobal("openSweDesktop", {
+      getKeyboardShortcuts: async () => ({
+        bindings: { "composer-previous-prompt": "f6" },
+        native: [],
+      }),
+      setKeyboardShortcut: vi.fn(),
+    })
+    renderComposer(false, { promptHistory: ["Earlier prompt"] })
+    const editor = screen.getByRole("textbox")
+    await waitFor(() => {
+      fireEvent.keyDown(editor, { key: "F6" })
+      expect(editor.textContent).toBe("Earlier prompt")
+    })
+    fireEvent.keyDown(editor, { key: "ArrowDown" })
+    await waitFor(() => expect(editor.textContent).toBe(""))
+
+    fireEvent.keyDown(editor, { key: "ArrowUp" })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(editor.textContent).toBe("")
+  })
+
+  it("keeps recalling while a remapped key is held", async () => {
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    })
+    vi.stubGlobal("openSweDesktop", {
+      getKeyboardShortcuts: async () => ({
+        bindings: { "composer-previous-prompt": "f6" },
+        native: [],
+      }),
+      setKeyboardShortcut: vi.fn(),
+    })
+    renderComposer(false, { promptHistory: ["Older prompt", "Newer prompt"] })
+    const editor = screen.getByRole("textbox")
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
+    fireEvent.keyDown(editor, { key: "F6" })
+    await waitFor(() => expect(editor.textContent).toBe("Newer prompt"))
+    fireEvent.keyDown(editor, { key: "F6", repeat: true })
+    await waitFor(() => expect(editor.textContent).toBe("Older prompt"))
+  })
+})
+
 describe("ChatComposer options", () => {
   it("asks someone without GitHub to link it before choosing a repository", async () => {
     const onRepoChange = vi.fn()
@@ -621,23 +766,15 @@ describe("ChatComposer options", () => {
     expect(onRepoChange).not.toHaveBeenCalled()
   })
 
-  it("offers attachments without a plan-mode toggle", async () => {
+  it("opens the file picker directly and accepts files without a MIME type", async () => {
     renderComposer(false)
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')
+    if (!input) throw new Error("Missing file input")
+    const openPicker = vi.fn()
+    input.addEventListener("click", openPicker)
 
-    fireEvent.keyDown(screen.getByRole("button", { name: "Add attachments" }), {
-      key: "Enter",
-    })
-
-    expect(
-      await screen.findByRole("menuitem", { name: "Upload files" })
-    ).toBeTruthy()
-    expect(screen.queryByRole("menuitem", { name: /plan mode/i })).toBeNull()
-  })
-
-  it("attaches files of any type, such as a typeless JSONL", async () => {
-    renderComposer(false)
-    const input =
-      document.querySelector<HTMLInputElement>('input[type="file"]')!
+    fireEvent.click(screen.getByRole("button", { name: "Upload files" }))
+    expect(openPicker).toHaveBeenCalledOnce()
 
     fireEvent.change(input, {
       target: { files: [new File(['{"a":1}\n'], "trace.jsonl")] },

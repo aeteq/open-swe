@@ -16,7 +16,8 @@ export interface ServerTimingEntry {
 export type TimedRequestKind =
   | "thread_detail"
   | "thread_state"
-  | "stream_events"
+  /** The Agent Server transcript's first page, which hydrates a thread in place of `thread_state`. */
+  | "thread_transcript"
   | "command"
   /** The SDK's lookups for a run to join or queue when it opens a thread. */
   | "running_lookup"
@@ -48,7 +49,8 @@ const THREAD_REQUEST_RE =
 const KINDS_BY_SUFFIX: Record<string, TimedRequestKind> = {
   "": "thread_detail",
   "/state": "thread_state",
-  "/stream/events": "stream_events",
+  // The Agent Server's transcript, which `useTranscript` reads.
+  "/runtime/transcript": "thread_transcript",
   "/commands": "command",
   // `@langchain/react` 2.0 starts a run and streams it in one request.
   "/runs/stream": "command",

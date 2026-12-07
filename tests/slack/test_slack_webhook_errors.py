@@ -1,10 +1,12 @@
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from langgraph_api import metrics_otlp
 
 from openswe.run_config import Repo
 from openswe.slack import failures as slack_failures
+from openswe.slack import thread_owner
 from openswe.slack import webhook as slack_webhook
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
@@ -61,6 +63,27 @@ async def test_slack_processing_error_replies_even_without_an_agent_thread(
     assert await_args is not None
     assert await_args.args[:2] == ("C1", "123.45")
     assert await_args.kwargs["agent_thread_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_refused_request_leaves_the_thread_it_was_refused_from_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mark_errored = AsyncMock()
+    post_reply = AsyncMock(return_value=True)
+    monkeypatch.setattr(slack_webhook, "_mark_slack_thread_errored", mark_errored)
+    monkeypatch.setattr(slack_failures, "post_slack_thread_reply", post_reply)
+    request = _event_data().model_copy(update={"thread_id": "owned-thread"})
+
+    await slack_webhook.notify_slack_processing_error(
+        request, None, slack_failures.SlackRequestError("refused")
+    )
+
+    mark_errored.assert_not_awaited()
+    post_reply.assert_awaited_once()
+    await_args = post_reply.await_args
+    assert await_args is not None
+    assert "refused" in await_args.args[2]
 
 
 @pytest.mark.asyncio
@@ -146,3 +169,53 @@ async def test_errored_dm_owner_requires_explicit_slack_identity(
     else:
         upsert.assert_not_awaited()
     email_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("result", ["started", "folded", "failed", "lookup_error"])
+async def test_background_handoff_reports_delivery_outcome(
+    monkeypatch: pytest.MonkeyPatch, result: str
+) -> None:
+    reporter = Mock()
+    monkeypatch.setattr(metrics_otlp, "get_otlp_metrics_reporter", lambda: reporter)
+    resolve = AsyncMock(return_value="thread-1")
+    if result == "lookup_error":
+        resolve.side_effect = RuntimeError("lookup unavailable")
+    else:
+        monkeypatch.setattr(
+            slack_webhook,
+            "start_slack_run",
+            AsyncMock(return_value=slack_webhook.SlackRunOutcome(result)),
+        )
+    monkeypatch.setattr(thread_owner, "resolve_slack_thread_id", resolve)
+    monkeypatch.setattr(
+        thread_owner.SlackChannel,
+        "context_for",
+        AsyncMock(return_value=SlackChannelContext(id="C1")),
+    )
+    monkeypatch.setattr(webhook_common, "get_slack_repo_config", AsyncMock(return_value=None))
+
+    pending = thread_owner.wake_thread_owner(
+        "C1",
+        "123.45",
+        "U1",
+        "reviewer needed",
+        workflow=thread_owner.WakeWorkflow.REVIEWER_PICK,
+    )
+    if result == "lookup_error":
+        with pytest.raises(RuntimeError, match="lookup unavailable"):
+            await pending
+    elif result == "failed":
+        with pytest.raises(thread_owner.ThreadOwnerWakeError):
+            await pending
+    else:
+        assert await pending == "thread-1"
+
+    reporter.inc_counter.assert_called_once_with(
+        metrics_otlp.def_counter(
+            "open_swe_slack_background_handoffs", metrics_otlp.METRIC_TIER_INFO
+        ),
+        attributes={
+            "workflow": "reviewer_pick",
+            "outcome": "failed" if result == "lookup_error" else result,
+        },
+    )

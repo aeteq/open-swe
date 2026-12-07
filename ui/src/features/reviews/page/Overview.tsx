@@ -6,7 +6,7 @@ import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react"
 import type { ReactNode } from "react"
 
 import { Textarea } from "@langchain/macaw-components/Textarea"
-import { SubmitShortcut } from "@/components/SubmitShortcut"
+import { SubmitShortcut, useSubmitShortcut } from "@/components/SubmitShortcut"
 import { api, reviewImageProxyUrl, type ReviewUserRef } from "@/lib/api"
 import { cn, INHERITED_LINK } from "@/lib/utils"
 import { Markdown } from "@/features/agents/components/chat/Markdown"
@@ -20,6 +20,7 @@ import { reviewQueries, type PullRequestRef } from "./queries"
 import { StandingPanel } from "./Standing"
 import { RelativeTimestamp } from "./RelativeTimestamp"
 import { commentFacts } from "./commentFacts"
+import { reviewPagePath } from "../reviewLocation"
 
 const CLAMP_PX = 320
 
@@ -50,7 +51,7 @@ function linkGithubRefs(
                 target.repo.toLowerCase() === pr.repo.toLowerCase()
               const href =
                 sameRepo && pullRequests.includes(Number(number))
-                  ? `/agents/reviews/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/${number}`
+                  ? reviewPagePath(pr.owner, pr.repo, number)
                   : `https://github.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/issues/${number}`
               return `${lead}[${text}](${href})`
             }
@@ -163,6 +164,7 @@ function Description({
   createdAt: string | null
   labels: ReactNode
 }) {
+  const submitShortcut = useSubmitShortcut()
   const ref = useRef<HTMLDivElement>(null)
   const editButton = useRef<HTMLButtonElement>(null)
   const queryClient = useQueryClient()
@@ -261,7 +263,7 @@ function Description({
             value={draft}
             onChange={setDraft}
             onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              if (submitShortcut.matches(event.nativeEvent)) {
                 event.preventDefault()
                 event.stopPropagation()
                 save()
@@ -282,7 +284,7 @@ function Description({
               size="sm"
               disabled={draft === body || update.isPending}
               aria-label="Save description"
-              aria-keyshortcuts="Meta+Enter Control+Enter"
+              aria-keyshortcuts={submitShortcut.aria}
               onClick={save}
             >
               Save description

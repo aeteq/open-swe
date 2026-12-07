@@ -18,6 +18,7 @@ from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.github.http import GitHubAppUnavailable, GitHubClient, RepoClient
 from openswe.github.pull_requests import PullRequest, PullRequestPayload
+from openswe.review.approval_withdrawal import ApprovalWithdrawal
 from openswe.review.approvals import ApprovalPolicy, approval_mode_for
 from openswe.review.findings import list_findings
 from openswe.review.publish import ReviewAssessment, render_review_body
@@ -64,6 +65,7 @@ class PublishedAssessment(ReviewAssessment):
     dry_run: bool = False
     run_id: str | None = None
     policy_sha256: str | None = None
+    skills_unavailable: bool = False
 
     @classmethod
     async def get(cls, github_review_id: int) -> Self | None:
@@ -159,7 +161,9 @@ class PublishedAssessment(ReviewAssessment):
         number = self.pr_number
         pull = repo.pull_request(number)
         pr = PullRequestPayload.model_validate(await pull.pull())
-        if pr.state != "open" or pr.draft or pr.head_sha != self.head_sha:
+        if pr.state != "open" or pr.draft or not pr.base_sha or pr.head_sha != self.head_sha:
+            return None
+        if await ApprovalPolicy.requires_human_review(repo, number):
             return None
         policy = await (await ApprovalPolicy.fetch(repo)).for_pull(repo, number)
         if self.policy_sha256 is None or self.policy_digest(policy.render()) != self.policy_sha256:
@@ -176,7 +180,17 @@ class PublishedAssessment(ReviewAssessment):
             ui_url=dashboard_review_url(self.owner, self.repo, number),
             assessment=self,
             approved=True,
+            skills_unavailable=self.skills_unavailable,
         )
+        current = PullRequestPayload.model_validate(await pull.pull())
+        if (
+            current.state != "open"
+            or current.draft
+            or current.head_sha != self.head_sha
+            or current.base_sha != pr.base_sha
+        ):
+            await event_claims.release(_APPROVAL_CLAIM_SCOPE, claim_key)
+            return None
         try:
             review = await pull.create_review(
                 {"commit_id": self.head_sha, "event": "APPROVE", "body": body}
@@ -198,7 +212,14 @@ class PublishedAssessment(ReviewAssessment):
                 extra={"repository": repo.full_name, "pr_number": number},
             )
             return None
-        return review_id
+        live_head = await ApprovalWithdrawal(
+            owner=self.owner,
+            repo=self.repo,
+            number=number,
+            expected_base_sha=pr.base_sha,
+            review_id=review_id,
+        ).attempt()
+        return review_id if live_head == self.head_sha else None
 
     @classmethod
     async def for_viewer(

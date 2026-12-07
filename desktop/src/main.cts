@@ -31,16 +31,19 @@ const {
 const { LocalAccessBridge } = require("./local-access.cjs");
 const { ApprovalQueue } = require("./approval-queue.cjs");
 const { ApprovalPanel } = require("./approval-panel.cjs");
+const { DesktopTabsPreference } = require("./desktop-tabs-preference.cjs");
 const { AppTabs } = require("./tabs.cjs");
 const { DesktopUi } = require("./desktop-ui.cjs");
 const { getUserShellEnv } = require("./shell-env.cjs");
 const { beginLogin } = require("./login-server.cjs");
 const { MenuCommands, isDesktopCommandId } = require("./commands.cjs");
+const { KeyboardShortcuts } = require("./keyboard-shortcuts.cjs");
 const { FramePolicy } = require("./frame-policy.cjs");
 const { DesktopLinks } = require("./desktop-links.cjs");
 const { DesktopEnvironments } = require("./desktop-environments.cjs");
 const { CloseConfirmation } = require("./close-confirmation.cjs");
 const { LifecycleLog } = require("./lifecycle-log.cjs");
+const { LangSmithAccessCache } = require("./langsmith-access.cjs");
 const {
   APP_ORIGIN,
   APP_URL,
@@ -57,6 +60,7 @@ const {
   isAppUrl,
   headersFramedByApp,
   isConnectProvider,
+  isCredentialRequestUrl,
   isTrustedPermissionRequest,
   isTrustedProxyRequest,
   localCallbackUrl,
@@ -122,6 +126,22 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let backendUrl = null;
+
+const langsmithAccess = new LangSmithAccessCache();
+
+/** The LangSmith access the current backend grants the signed-in session, if any. */
+async function currentLangSmithAccess() {
+  const backend = backendUrl;
+  if (!backend) return null;
+  const [cookie] = await session.defaultSession.cookies.get({
+    url: backend,
+    name: SESSION_COOKIE_NAME,
+  });
+  if (!cookie || backend !== backendUrl) return null;
+  const access = await langsmithAccess.forSession(backend, cookie.value);
+  return backend === backendUrl ? access : null;
+}
+
 // The backend the app started on; `backendUrl` differs only while switched to
 // one of its alternate environments, which lasts until the app restarts.
 let primaryBackendUrl = null;
@@ -149,16 +169,55 @@ const desktopUi = {
     return this.instance;
   },
 };
+const desktopTabs = new DesktopTabsPreference(
+  path.join(app.getPath("userData"), "desktop-tabs.json"),
+);
+const keyboardShortcuts = new KeyboardShortcuts(
+  path.join(app.getPath("userData"), "keyboard-shortcuts.json"),
+  desktopTabs.enabled,
+);
+
+let shortcutCapture: {
+  contents: Electron.WebContents;
+  timeout: NodeJS.Timeout;
+} | null = null;
+const keyboardShortcutCapture = {
+  clear(contents?: Electron.WebContents) {
+    if (!shortcutCapture || (contents && shortcutCapture.contents !== contents))
+      return;
+    const capture = shortcutCapture;
+    shortcutCapture = null;
+    clearTimeout(capture.timeout);
+    if (!capture.contents.isDestroyed())
+      capture.contents.setIgnoreMenuShortcuts(false);
+  },
+  start(contents: Electron.WebContents) {
+    this.clear();
+    contents.setIgnoreMenuShortcuts(true);
+    shortcutCapture = {
+      contents,
+      timeout: setTimeout(() => this.clear(contents), 60_000),
+    };
+  },
+};
+
 type Tab = Electron.WebContentsView;
 let mainWindow: Electron.BaseWindow | null = null;
 let appTabs: InstanceType<typeof AppTabs> | null = null;
 let activeTab: Tab | null = null;
 const tabMenuCommands = new WeakMap<Tab, unknown>();
 const tabThreadScopes = new WeakMap<Tab, Map<string, unknown>>();
-const menuCommands = new MenuCommands((commandId, viaShortcut) => {
-  if (activeTab && !activeTab.webContents.isDestroyed())
-    activeTab.webContents.send("desktop:menu-command", commandId, viaShortcut);
-});
+const menuCommands = new MenuCommands(
+  (commandId, viaShortcut) => {
+    if (activeTab && !activeTab.webContents.isDestroyed())
+      activeTab.webContents.send(
+        "desktop:menu-command",
+        commandId,
+        viaShortcut,
+      );
+  },
+  (accelerator: string) => keyboardShortcuts.isNativeAccelerator(accelerator),
+);
 
 function sendToTabs(channel: string, ...args: unknown[]) {
   for (const tab of appTabs?.tabs ?? [])
@@ -166,6 +225,7 @@ function sendToTabs(channel: string, ...args: unknown[]) {
 }
 
 function onTabActivated(tab: Tab | null) {
+  keyboardShortcutCapture.clear();
   activeTab = tab;
   menuCommands.reset();
   const commands = tab && tabMenuCommands.get(tab);
@@ -384,7 +444,78 @@ async function sendBridgeRequest(method, apiPath, { body, signal }) {
   return text ? JSON.parse(text) : null;
 }
 
+const appTabIpc = {
+  requireTab(event: Electron.IpcMainInvokeEvent, active = false) {
+    requireTrustedDesktopIpc(event);
+    const tab = appTabs?.tabFor(event.sender);
+    if (
+      !tab ||
+      (active && tab !== activeTab) ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error("Forbidden");
+  },
+};
+
 function configureDesktopIpc() {
+  ipcMain.handle("desktop:get-tabs-preference", (event) => {
+    appTabIpc.requireTab(event);
+    return desktopTabs.saved;
+  });
+  ipcMain.handle("desktop:set-tabs-preference", (event, enabled: unknown) => {
+    appTabIpc.requireTab(event, true);
+    desktopTabs.set(enabled);
+  });
+  ipcMain.handle("desktop:get-keyboard-shortcuts", (event) => {
+    appTabIpc.requireTab(event);
+    return keyboardShortcuts.snapshot();
+  });
+  ipcMain.handle(
+    "desktop:set-keyboard-shortcut",
+    (event, id: unknown, shortcut: unknown) => {
+      appTabIpc.requireTab(event, true);
+      const result = keyboardShortcuts.set(id, shortcut);
+      if (result.ok) {
+        const commands = activeTab && tabMenuCommands.get(activeTab);
+        if (commands) menuCommands.publish(commands);
+        createMenu();
+        sendToTabs("desktop:keyboard-shortcuts-changed", result.bindings);
+      }
+      return result;
+    },
+  );
+  ipcMain.handle(
+    "desktop:set-keyboard-shortcut-capture",
+    (event, capturing: unknown) => {
+      appTabIpc.requireTab(event, capturing === true);
+      if (capturing === true) keyboardShortcutCapture.start(event.sender);
+      else if (capturing === false) keyboardShortcutCapture.clear(event.sender);
+    },
+  );
+
+  ipcMain.handle("desktop:langsmith-access", async (event) => {
+    requireTrustedDesktopIpc(event);
+    if (
+      !appTabs?.tabFor(event.sender) ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error("Forbidden");
+    const access = await currentLangSmithAccess();
+    if (!access) return null;
+    return {
+      apiUrl: access.apiUrl,
+      headers: access.headers,
+      workspaceId: access.headers["X-Tenant-Id"],
+    };
+  });
+
+  // The app calls the backend directly with its LangSmith access, so it needs
+  // the backend the shell is connected to, which can change while it runs.
+  ipcMain.handle("desktop:backend-url", (event) => {
+    requireTrustedDesktopIpc(event);
+    return backendUrl;
+  });
+
   ipcMain.handle("desktop:set-menu-commands", (event, commands) => {
     requireTrustedDesktopIpc(event);
     const tab = appTabs?.tabFor(event.sender);
@@ -392,7 +523,11 @@ function configureDesktopIpc() {
     tabMenuCommands.set(tab, commands);
     if (tab !== activeTab) {
       // A background tab's menu shows once it comes to the front.
-      const pending = new MenuCommands(() => {});
+      const pending = new MenuCommands(
+        () => {},
+        (accelerator: string) =>
+          keyboardShortcuts.isNativeAccelerator(accelerator),
+      );
       pending.publish(commands);
       return pending.nativeShortcutIds();
     }
@@ -421,6 +556,44 @@ function configureDesktopIpc() {
     await shell.openExternal(
       await desktopEnvironments.dashboardPageUrl(backendUrl, pagePath),
     );
+  });
+  ipcMain.handle("desktop:open-thread-tab", (event, href: unknown) => {
+    appTabIpc.requireTab(event);
+    const tabs = appTabs;
+    const source = tabs?.tabFor(event.sender);
+    if (!desktopTabs.enabled || !tabs || !source) throw new Error("Forbidden");
+    if (
+      !backendUrl ||
+      typeof href !== "string" ||
+      href.length > 8192 ||
+      !isAppUrl(href)
+    )
+      throw new Error("Invalid thread URL");
+    const target = new URL(href);
+    if (!/^\/agents\/[a-z0-9_-]+\/?$/i.test(target.pathname))
+      throw new Error("Invalid thread path");
+    const threadPath = target.pathname.replace(/\/$/, "");
+    const existing = tabs.tabs.find((tab) => {
+      if (tab.webContents.isDestroyed()) return false;
+      const url = tab.webContents.getURL() || appNavigations.get(tab)?.url;
+      return (
+        url &&
+        isAppUrl(url) &&
+        new URL(url).pathname.replace(/\/$/, "") === threadPath
+      );
+    });
+    if (!existing) {
+      openTab(target.href, source);
+      return;
+    }
+    const existingUrl = existing.webContents.getURL();
+    if (
+      existingUrl &&
+      new URL(existingUrl).searchParams.get("subagent") &&
+      !target.searchParams.get("subagent")
+    )
+      existing.webContents.send("desktop:show-parent-thread", threadPath);
+    tabs.activateWhenLoaded(existing);
   });
   ipcMain.handle("desktop:version", (event) => {
     requireTrustedDesktopIpc(event);
@@ -533,6 +706,21 @@ function configureDesktopIpc() {
       approve: (request, signal) => approvalQueue.request(request, signal),
     });
     return localAccessBridge.ensure();
+  });
+  // Only whether each folder exists: the import itself reads it through
+  // approved local actions.
+  ipcMain.handle("desktop:detect-agent-setups", async (event) => {
+    requireTrustedDesktopIpc(event);
+    const home = require("node:os").homedir();
+    const [claude, codex] = await Promise.all(
+      [".claude", ".codex"].map((folder) =>
+        fs.promises.stat(path.join(home, folder)).then(
+          (stats) => stats.isDirectory(),
+          () => false,
+        ),
+      ),
+    );
+    return { claude, codex };
   });
   ipcMain.handle("desktop:local-access-requests", (event, threadId) => {
     requireTrustedDesktopIpc(event);
@@ -698,6 +886,7 @@ async function loadAlternativeEnvironments() {
 /** Point the app at `url` and reload it there, dropping the last backend's page state. */
 async function connectToBackend(url) {
   const previousUrl = backendUrl;
+  if (previousUrl !== url) langsmithAccess.clear();
   backendUrl = url;
   void desktopEnvironments.response(url).catch(() => {});
   if (previousUrl && previousUrl !== url)
@@ -784,6 +973,9 @@ async function proxyBackendRequest(
 ) {
   const source = new URL(request.url);
   const headers = new Headers(request.headers);
+  if (isCredentialRequestUrl(request.url)) {
+    return new Response("Forbidden", { status: 403 });
+  }
   const pageUrls = (appTabs?.tabs ?? [])
     .filter((tab) => !tab.webContents.isDestroyed())
     .map((tab) => tab.webContents.getURL());
@@ -881,6 +1073,7 @@ async function storeResponseCookies(targetUrl, response) {
       }
     }
     const cookieUrl = new URL(details.path, targetUrl).toString();
+    if (name === SESSION_COOKIE_NAME && remove) langsmithAccess.clear();
     if (remove) await session.defaultSession.cookies.remove(cookieUrl, name);
     else await session.defaultSession.cookies.set(details);
   }
@@ -979,7 +1172,7 @@ function createMenu() {
               { type: "separator" },
               {
                 label: `Quit ${app.name}`,
-                accelerator: "Command+Q",
+                accelerator: keyboardShortcuts.accelerators("quit")[0],
                 click: () =>
                   void closeConfirmation.request(
                     "quit",
@@ -1022,7 +1215,7 @@ function createMenu() {
                   ),
               },
             ]
-          : [{ role: "quit" }]),
+          : [keyboardShortcuts.role("quit", "quit")]),
       ],
     },
     {
@@ -1053,7 +1246,7 @@ function createMenu() {
         { type: "separator" },
         {
           label: "Reload",
-          accelerator: "CmdOrCtrl+R",
+          accelerator: keyboardShortcuts.accelerators("reload")[0],
           click: () => {
             if (!activeTab || activeTab.webContents.isDestroyed()) return;
             if (isAppUrl(activeTab.webContents.getURL()))
@@ -1063,13 +1256,13 @@ function createMenu() {
           },
         },
         // Installed builds too: the renderer is sandboxed with no Node access.
-        { role: "toggleDevTools" },
+        keyboardShortcuts.role("developer-tools", "toggleDevTools"),
         { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
+        keyboardShortcuts.role("reset-zoom", "resetZoom"),
+        keyboardShortcuts.role("zoom-in", "zoomIn"),
+        keyboardShortcuts.role("zoom-out", "zoomOut"),
         { type: "separator" },
-        { role: "togglefullscreen" },
+        keyboardShortcuts.role("fullscreen", "togglefullscreen"),
       ],
     },
     ...menuCommands.commandMenus(),
@@ -1080,17 +1273,15 @@ function createMenu() {
         { role: "minimize" },
         { role: "zoom" },
         { type: "separator" },
-        ...tabMenuItems(),
+        ...(desktopTabs.enabled ? tabMenuItems() : []),
+        ...((appTabs?.tabs.length ?? 0) <= 1
+          ? [keyboardShortcuts.role("close-tab", "close")]
+          : process.platform === "darwin"
+            ? []
+            : [{ role: "close", registerAccelerator: false }]),
         ...(process.platform === "darwin"
           ? [{ type: "separator" }, { role: "front" }]
-          : [
-              { type: "separator" },
-              // Ctrl+W closes the tab while there is another one.
-              {
-                role: "close",
-                registerAccelerator: (appTabs?.tabs.length ?? 0) <= 1,
-              },
-            ]),
+          : []),
       ],
     },
     {
@@ -1312,9 +1503,10 @@ async function backendFetch(url, init: any = {}) {
 }
 
 async function completeExternalLogin(verifier, code, exchanged?: Response) {
+  const loginBackend = backendUrl;
   const response =
     exchanged ??
-    (await fetch(desktopExchangeUrl(backendUrl), {
+    (await fetch(desktopExchangeUrl(loginBackend), {
       method: "POST",
       headers: { "content-type": "application/json", origin: APP_ORIGIN },
       body: JSON.stringify({ code, verifier }),
@@ -1326,15 +1518,22 @@ async function completeExternalLogin(verifier, code, exchanged?: Response) {
   if (typeof payload?.session !== "string") {
     throw new Error("Backend returned no session");
   }
+  if (backendUrl !== loginBackend) {
+    throw new Error("Backend changed during sign-in");
+  }
   await session.defaultSession.cookies.set({
-    url: backendUrl,
+    url: loginBackend,
     name: SESSION_COOKIE_NAME,
     value: payload.session,
     path: "/",
     httpOnly: true,
-    secure: new URL(backendUrl).protocol === "https:",
+    secure: new URL(loginBackend).protocol === "https:",
     expirationDate: Date.now() / 1000 + Number(payload.expires_in),
   });
+  if (backendUrl !== loginBackend) {
+    throw new Error("Backend changed during sign-in");
+  }
+  langsmithAccess.clear();
   if (exchanged) return;
 
   const window =
@@ -1343,7 +1542,7 @@ async function completeExternalLogin(verifier, code, exchanged?: Response) {
   window.show();
   window.focus();
   app.focus({ steal: true });
-  if (activeTab) await loadApp(activeTab);
+  if (activeTab) await loadApp(activeTab, activeTab.webContents.getURL());
 }
 
 async function handleNavigation(tab: Tab, event, url, inNewTab = false) {
@@ -1385,12 +1584,13 @@ async function handleNavigation(tab: Tab, event, url, inNewTab = false) {
   }
 }
 
-function showEditContextMenu(tab: Tab, params) {
+function showEditContextMenu(tab: Tab, params: Electron.ContextMenuParams) {
   const { editFlags, isEditable, misspelledWord, dictionarySuggestions } =
     params;
   const linkURL = params.linkURL;
   const hasSelection = params.selectionText.trim().length > 0;
-  if (!isEditable && !hasSelection && !linkURL) return;
+  const canCopyImage = params.mediaType === "image" && params.hasImageContents;
+  if (!isEditable && !hasSelection && !linkURL && !canCopyImage) return;
   const template = [];
   if (isEditable && misspelledWord) {
     for (const suggestion of dictionarySuggestions)
@@ -1425,18 +1625,28 @@ function showEditContextMenu(tab: Tab, params) {
     if (template.length) template.push({ type: "separator" });
     if (isAppUrl(linkURL) && !isAppLoginUrl(linkURL))
       template.push({
-        label: "Open Link in New Tab",
-        click: () => openInNewTab(tab, linkURL),
+        label: desktopTabs.enabled
+          ? "Open Link in New Tab"
+          : "Open Link in Browser",
+        click: () => openLinkInNewContext(tab, linkURL),
       });
     template.push({
       label: "Copy Link Address",
       click: () => clipboard.writeText(linkURL),
     });
   }
+  if (canCopyImage) {
+    if (template.length) template.push({ type: "separator" });
+    template.push({
+      label: "Copy Image",
+      click: () => tab.webContents.copyImageAt(params.x, params.y),
+    });
+  }
   Menu.buildFromTemplate(template).popup();
 }
 
-function openInNewTab(tab: Tab, url) {
+function openLinkInNewContext(tab: Tab, url: string) {
+  if (!desktopTabs.enabled) return openLinkInBrowser(tab, url);
   const target =
     backendUrl && isAppUrl(url) && !isAppLoginUrl(url)
       ? backendRequestUrl(backendUrl, url) + new URL(url).hash
@@ -1465,21 +1675,25 @@ function tabMenuItems() {
   return [
     {
       label: "New Tab",
-      accelerator: "CmdOrCtrl+T",
+      accelerator: keyboardShortcuts.accelerators("new-tab")[0],
       enabled: Boolean(backendUrl),
       click: () => openTab(APP_URL),
     },
     {
       label: "Close Tab",
       // Only with another tab left: closing the last tab closes the window.
-      ...(count > 1 ? { accelerator: "CmdOrCtrl+W" } : {}),
+      ...(count > 1
+        ? {
+            accelerator: keyboardShortcuts.accelerators("close-tab")[0],
+          }
+        : {}),
       enabled: count > 1,
       click: (_: unknown, window?: Electron.BaseWindow) =>
         window === mainWindow && activeTab && appTabs?.close(activeTab),
     },
     {
       label: "Close Other Tabs",
-      accelerator: "CmdOrCtrl+Alt+W",
+      accelerator: keyboardShortcuts.accelerators("close-other-tabs")[0],
       enabled: count > 1,
       // The app menu also fires from other windows, such as settings.
       click: (_: unknown, window?: Electron.BaseWindow) =>
@@ -1488,11 +1702,11 @@ function tabMenuItems() {
     { type: "separator" },
     ...(
       [
-        ["Show Next Tab", 1, "CmdOrCtrl+Alt+Right", "Ctrl+Tab"],
-        ["Show Previous Tab", -1, "CmdOrCtrl+Alt+Left", "Ctrl+Shift+Tab"],
+        ["next-tab", "Show Next Tab", 1],
+        ["previous-tab", "Show Previous Tab", -1],
       ] as const
-    ).flatMap(([label, step, accelerator, alias]) =>
-      [accelerator, alias].map((key, index) => ({
+    ).flatMap(([id, label, step]) =>
+      keyboardShortcuts.accelerators(id).map((key, index) => ({
         label,
         accelerator: key,
         visible: index === 0,
@@ -1502,12 +1716,37 @@ function tabMenuItems() {
     ),
     ...Array.from({ length: 9 }, (_, index) => ({
       label: index === 8 ? "Show Last Tab" : `Show Tab ${index + 1}`,
-      accelerator: `CmdOrCtrl+${index + 1}`,
+      accelerator: keyboardShortcuts.accelerators(`tab-${index + 1}`)[0],
       visible: false,
       enabled: count > 1,
       click: () => appTabs?.select(index === 8 ? -1 : index),
     })),
   ];
+}
+
+function openLinkInBrowser(tab: Tab, url: string) {
+  if (isAppLoginUrl(url) || desktopLinks.slackUrl(url)) {
+    void handleNavigation(tab, { preventDefault() {} }, url);
+    return;
+  }
+  if (!isAppUrl(url)) {
+    const target = URL.parse(url);
+    if (target && ["http:", "https:", "mailto:"].includes(target.protocol))
+      void shell
+        .openExternal(target.href)
+        .catch((error: unknown) =>
+          console.warn("Could not open desktop link in the browser", error),
+        );
+    return;
+  }
+  if (!backendUrl) return;
+  const { pathname, search, hash } = new URL(url);
+  void desktopEnvironments
+    .dashboardPageUrl(backendUrl, pathname + search + hash)
+    .then((target) => shell.openExternal(target))
+    .catch((error: unknown) =>
+      console.warn("Could not open desktop link in the browser", error),
+    );
 }
 
 function createTabView(): Tab {
@@ -1517,6 +1756,7 @@ function createTabView(): Tab {
       navigateOnDragDrop: false,
       nodeIntegration: false,
       preload: path.join(__dirname, "preload.cjs"),
+      additionalArguments: desktopTabs.enabled ? ["--robin-desktop-tabs"] : [],
       sandbox: true,
     },
   });
@@ -1529,7 +1769,7 @@ function createTabView(): Tab {
   );
   // Cmd-click, middle-click and target="_blank" links.
   contents.setWindowOpenHandler(({ url }) => {
-    openInNewTab(tab, url);
+    openLinkInNewContext(tab, url);
     return { action: "deny" };
   });
   contents.on("will-navigate", (event, url) =>
@@ -1550,6 +1790,7 @@ function createTabView(): Tab {
   });
   contents.on("will-attach-webview", (event) => event.preventDefault());
   contents.on("did-navigate", () => {
+    keyboardShortcutCapture.clear(contents);
     tabMenuCommands.delete(tab);
     tabThreadScopes.delete(tab);
     if (activeTab === tab) {
@@ -1597,20 +1838,22 @@ function createWindow(initialUrl = APP_URL) {
   mainWindow = window;
   appTabs = new AppTabs(window, {
     createTab: createTabView,
-    createStrip: () =>
-      new WebContentsView({
-        webPreferences: {
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-        },
-      }),
     onActivate: onTabActivated,
     onLaidOut: () => approvalPanel.sync(),
-    onNewTab: () => openTab(APP_URL),
     onTabsChanged: () => createMenu(),
-    showMenu: (items) => Menu.buildFromTemplate(items).popup(),
-    dark: () => nativeTheme.shouldUseDarkColors,
+    ...(desktopTabs.enabled && {
+      createStrip: () =>
+        new WebContentsView({
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        }),
+      onNewTab: () => openTab(APP_URL),
+      showMenu: (items) => Menu.buildFromTemplate(items).popup(),
+      dark: () => nativeTheme.shouldUseDarkColors,
+    }),
   });
   lifecycleLog.record("window-created", { id: window.id });
   window.on("close", () =>
@@ -1626,6 +1869,7 @@ function createWindow(initialUrl = APP_URL) {
     if (menuCommands.reset()) createMenu();
   });
   window.on("focus", () => activeTab?.webContents.focus());
+  window.on("blur", () => keyboardShortcutCapture.clear());
   window.on("resize", () => approvalPanel.sync());
   window.on("enter-full-screen", () =>
     sendToTabs("desktop:fullscreen-change", true),
@@ -1633,13 +1877,15 @@ function createWindow(initialUrl = APP_URL) {
   window.on("leave-full-screen", () =>
     sendToTabs("desktop:fullscreen-change", false),
   );
-  const tab = openTab(initialUrl, null);
+  const tab = appTabs.add();
+  appTabs.activateWhenLoaded(tab);
   // Shown once the first page has painted, as a browser window's ready-to-show.
   const show = () => {
     if (!window.isDestroyed() && !window.isVisible()) window.show();
   };
-  tab?.webContents.once("did-finish-load", show);
-  tab?.webContents.once("did-fail-load", show);
+  tab.webContents.once("did-finish-load", show);
+  tab.webContents.once("did-fail-load", show);
+  void loadApp(tab, initialUrl);
   setTimeout(show, 3000);
   return window;
 }

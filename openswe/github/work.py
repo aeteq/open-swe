@@ -97,10 +97,12 @@ def _pull_request(action: str, facts: GitHubDeliveryFacts) -> list[GitHubWorkNam
             "delete_app_documents_on_close",
             "delete_review_sandboxes_on_close",
         ]
-    elif action in GH_PR_AGENT_STATE_ACTIONS:
+    elif action in GH_PR_AGENT_STATE_ACTIONS or action in {"enqueued", "dequeued"}:
         work.append("settle_human_reviews")
     if action == "reopened":
         work.append("delete_review_sandboxes_on_close")
+    if action in {"synchronize", "closed"}:
+        work.append("update_baby_sit_watch")
     if action in GH_PR_WATCH_TOGGLE_ACTIONS:
         work.append("update_reviewer_watch")
     elif action in GH_PR_FIRST_REVIEW_ACTIONS and facts.auto_review:

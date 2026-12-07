@@ -104,6 +104,9 @@ Every call is authenticated with the run token.
 - **MDA-native behaviour:** model-call shaping stays MDA's own: retries, the fallback model the backend names, call limits, caching, and automatic summarization.
   Innermost around every model call, subagents' included, `rt/model_calls.py` sends a history the provider accepts on replay (parallel tool results in call order, no empty Anthropic thinking blocks, no unresolvable OpenAI reasoning ids, no legacy Fireworks `function_call`) and fails an attempt that outlives 15 minutes, its retries included, with `ModelCallTimeoutError`.
   `rt/model_retries.py` owns up to five transient-error retries for OpenAI, Anthropic, Fireworks and Google GenAI; `rt/models.py` disables their SDK retries (Google counts total attempts, so receives one).
+  A main-agent attempt on OpenAI that outlives 5 minutes fails with `ModelCallTimeoutError`.
+  A streaming OpenAI or Anthropic attempt that sends nothing back within 120 seconds fails with the integration's `StreamChunkTimeoutError` (`stream_chunk_timeout`).
+  Either is retried once; a second such attempt goes to the fallback.
   Other integrations keep SDK ownership and receive no extra middleware retries.
   Backoff uses jitter and honors `Retry-After`, with at most 60 seconds of total retry sleep per provider call; an excessive hint fails rather than retrying before the provider permits it.
   Structured logs and `model_retry` custom events report retry counts and waits without including provider error text.
@@ -163,7 +166,7 @@ The backend:
 | `MDA_RUNTIME_API_KEY` | LangSmith service key the backend calls this deployment with |
 | `MDA_WORKSPACE_ID` | This deployment's LangSmith workspace, if not the backend's; dashboard follow-ups on a channel's thread run as the person's principal there |
 | `ROBIN_SKILLS_HUB_PREFIX` | Optional skill repository prefix; defaults to `robin-skills` in production and `robin-skills-<OPENSWE_ENV>` elsewhere |
-| `MDA_DEPLOYMENT_ID` | This deployment's id (`host.project_id` of its `/info`): the backend reads the Slack app's bot token from Agent Auth, where this deployment's Slack channel keeps it (`mda/slack-bot-token`), so a reinstalled app's token is set in one place, `mda deploy`'s. Unset: the backend's own `SLACK_BOT_TOKEN` |
+| `MDA_DEPLOYMENT_ID` | This deployment's id (its `LANGSMITH_HOST_PROJECT_ID`; [CONNECTIONS.md](CONNECTIONS.md) shows how to look it up): the backend reads the Slack app's bot token from Agent Auth, where this deployment's Slack channel keeps it (`mda/slack-bot-token`), so a reinstalled app's token is set in one place, `mda deploy`'s. Unset: the backend's own `SLACK_BOT_TOKEN` |
 | `MDA_LANGSMITH_PROJECT` | This deployment's LangSmith project (its `LANGSMITH_PROJECT`, the deployment name), where its runs are traced; the backend's trace links, costs, feedback and reviewer evals read runs there. Unset: the backend's `LANGSMITH_PROJECT` |
 | `REMOTE_RUNTIME_TOKEN_SECRET` | Signs run tokens; comma-separated for rotation |
 | `MDA_SERVICE_SECRET` | The same value as this deployment's; `/mda/channel-api/*` and `/github/channel/*` answer only calls signed with it |
@@ -427,7 +430,7 @@ To keep an environment on the backend, leave its `MDA_SLACK_*_<ENV>` secrets out
 
 Each deployment's runtime logs (its API and queue replicas) are in LangSmith: the deployment's **Logs** tab, or the LangSmith MCP tools `list_deployments` (find the deployment by name) and `get_deployment_logs`, which filter by `run_id`, a text `query` such as a thread id, time range and level (`sort_order: asc` reads a run in order).
 The `langsmith` CLI has no command for them yet.
-Filtering by `run_id` gives the run's own lines; a thread's `/state` and `/stream/events` requests carry no run id, so search for the thread id.
+Filtering by `run_id` gives the run's own lines; a thread's `/state` and `/stream` requests carry no run id, so search for the thread id.
 
 The lines worth knowing, each with its attributes (`run_id`, `thread_id`, `request_id`, `langgraph_node`, …):
 

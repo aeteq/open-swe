@@ -143,6 +143,8 @@ class NativePull(Snapshot):
     branch: str = Field(validation_alias="baseRefName")
     repository: str | None = Field(validation_alias=AliasPath("headRepository", "nameWithOwner"))
     stack_base: str | None = Field(default=None, validation_alias=AliasPath("stack", "baseRefName"))
+    head_branch: str | None = Field(default=None, validation_alias="headRefName")
+    base_ref_sha: GitSHA | None = Field(default=None, validation_alias="baseRefOid")
 
     @property
     def target_branch(self) -> str:
@@ -163,11 +165,23 @@ class NativeEntry(Snapshot):
     parent_count: int = Field(
         default=0, validation_alias=AliasPath("headCommit", "parents", "totalCount")
     )
+    squash_proven: bool = False
+    squash_disproven: bool = False
 
     @property
     def skipped(self) -> bool:
         """GitHub keeps an unmergeable entry queued but builds later entries without it."""
         return self.state == "UNMERGEABLE" and self.head_sha is None
+
+    @property
+    def stale_head(self) -> bool:
+        """Whether GitHub built this queue entry from an older PR commit."""
+        return (
+            self.head_sha is not None
+            and self.parent_count == 2
+            and len(self.parents) == 2
+            and self.parents[1] != {"oid": self.pull.head_sha}
+        )
 
 
 class NativeEntries(Snapshot):
@@ -232,8 +246,13 @@ class NativeQueueSnapshot(Snapshot):
                 or entry.head_sha is None
                 or entry.head_sha in candidates
                 or entry.base_sha != previous
-                or entry.parent_count != 2
-                or entry.parents != ({"oid": previous}, {"oid": pull.head_sha})
+                or not (
+                    entry.parent_count == 2
+                    and entry.parents == ({"oid": previous}, {"oid": pull.head_sha})
+                    or entry.parent_count == 1
+                    and entry.parents == ({"oid": previous},)
+                    and entry.squash_proven
+                )
             ):
                 break
             members.append(pull)
