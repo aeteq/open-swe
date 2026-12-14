@@ -12,6 +12,7 @@ from typing import Literal, cast
 
 import httpx2
 from langchain_core.messages.content import create_text_block
+from langgraph_sdk import get_client
 from pydantic import JsonValue
 
 from openswe.input_messages import (
@@ -45,7 +46,6 @@ from openswe.prompts import prompt
 from openswe.source_context import NotionPageRef, SourceContext
 from openswe.thread_ids import notion_discussion_thread_id, notion_page_thread_id
 from openswe.users import User
-from openswe.utils.thread_ops import langgraph_client
 from openswe.webhooks import common
 
 logger = logging.getLogger(__name__)
@@ -145,7 +145,7 @@ async def _resolve_repo(
 
 async def _thread_busy(thread_id: str) -> bool:
     try:
-        thread = await langgraph_client().threads.get(thread_id)
+        thread = await get_client().threads.get(thread_id)
     except Exception as exc:
         if common.is_not_found_error(exc):
             return False
