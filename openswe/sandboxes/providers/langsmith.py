@@ -7,6 +7,7 @@ import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, NotRequired, TypedDict
+from uuid import uuid7
 
 import httpx2
 from deepagents.backends import LangSmithSandbox
@@ -21,6 +22,7 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 from langsmith.sandbox import (
+    AsyncCommandHandle,
     AsyncSandbox,
     AsyncSandboxClient,
     CommandTimeoutError,
@@ -37,7 +39,7 @@ from runtime_api.sandbox_setup import GitIdentity
 
 from openswe.config import ENV
 from openswe.sandboxes.cloud_identity import federated_cloud
-from openswe.sandboxes.configuration import ExecutionConfiguration
+from openswe.sandboxes.configuration import ExecutionConfiguration, SandboxIdleTTL
 from openswe.sandboxes.paths import WORKSPACE_DIR, forget_work_dir, remember_work_dir
 from openswe.sandboxes.providers.langsmith_api import SandboxAPI
 from openswe.sandboxes.providers.registry import SandboxGoneError
@@ -58,7 +60,6 @@ else:
 DEFAULT_SNAPSHOT_FS_CAPACITY_BYTES = 128 * 1024**3
 DEFAULT_SANDBOX_VCPUS = 4
 DEFAULT_SANDBOX_MEM_BYTES = 16 * 1024**3
-DEFAULT_SANDBOX_IDLE_TTL_SECONDS = 2 * 60 * 60  # 2 hours
 # 0: LangSmith keeps a stopped sandbox until Robin deletes it, when its thread is deleted or
 # its pull request closes (``ThreadSandbox``).
 DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS = 0
@@ -78,8 +79,14 @@ SERVICE_URL_TIMEOUT_SECONDS = 15.0
 # sandbox's layers can take up to the API's 20-minute capture budget; outlast it.
 SNAPSHOT_CAPTURE_REQUEST_TIMEOUT_SECONDS = 1260.0
 _KILL_TIMEOUT_SECONDS = 5.0
+# A command start normally gets its "started" frame in well under a second, but the odd
+# start stalls with no error; re-send it rather than wait out the SDK's 60s read timeout.
+_START_TIMEOUT_SECONDS = 10.0
 # The most entries the sandbox file API returns for one listing.
 _LS_MAX_ENTRIES = 1000
+# A file API listing answers in well under a second, but the odd one stalls connecting
+# or in the guest for minutes; the listing command answers those instead.
+_FILE_API_LS_TIMEOUT_SECONDS = 5.0
 # Above this, a file API read would pull the whole file into the worker to return
 # one page; the base class's read script pages inside the sandbox instead.
 _FILE_API_READ_MAX_BYTES = 2 * 1024 * 1024
@@ -120,9 +127,7 @@ def _get_sandbox_snapshot_config() -> tuple[int, int, int, int, int]:
     )
     vcpus = _parse_optional_int("DEFAULT_SANDBOX_VCPUS", DEFAULT_SANDBOX_VCPUS)
     mem_bytes = _parse_optional_int("DEFAULT_SANDBOX_MEM_BYTES", DEFAULT_SANDBOX_MEM_BYTES)
-    idle_ttl_seconds = _parse_optional_int(
-        "DEFAULT_SANDBOX_IDLE_TTL_SECONDS", DEFAULT_SANDBOX_IDLE_TTL_SECONDS
-    )
+    idle_ttl_seconds = SandboxIdleTTL.seconds()
     delete_after_stop_seconds = _parse_optional_int(
         "DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS",
         DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS,
@@ -487,6 +492,43 @@ class LiveSandboxProxy:
     async def write(self, client: httpx2.AsyncClient, proxy_config: dict[str, JsonValue]) -> None:
         await _patch_sandbox(client, self.url, {"proxy_config": proxy_config}, self.api, self.name)
 
+    @classmethod
+    async def reapply(cls, name: str) -> bool:
+        """Write running sandbox ``name``'s proxy config back to it as it is, which makes
+        LangSmith's proxy drop the answers it keeps from the config's callbacks, so the next
+        request asks them again; whether it was written. Not without a LangSmith API key, for
+        a sandbox that isn't running (its proxy keeps nothing), or for one without callbacks.
+
+        LangSmith hides a secret header's value when it answers and keeps the stored one when
+        a write leaves it hidden, so the config goes back unchanged."""
+        api = SandboxAPI.from_env()
+        if not api.api_key:
+            logger.info("No LangSmith API key to rewrite a sandbox's proxy config with")
+            return False
+        live = cls(api, name)
+        async with httpx2.AsyncClient(
+            transport=pooled_transport(), timeout=PROXY_CONFIG_TIMEOUT_SECONDS
+        ) as client:
+            sandbox = await live.live(client)
+            proxy_config = sandbox.get("proxy_config")
+            if (
+                sandbox.get("status") != "ready"
+                or not isinstance(proxy_config, dict)
+                or not proxy_config.get("callbacks")
+            ):
+                logger.info(
+                    "Not rewriting a sandbox's proxy config",
+                    extra={
+                        "sandbox_id": name,
+                        "status": sandbox.get("status"),
+                        "has_callbacks": isinstance(proxy_config, dict)
+                        and bool(proxy_config.get("callbacks")),
+                    },
+                )
+                return False
+            await live.write(client, proxy_config)
+        return True
+
 
 async def configure_sandbox_proxy(
     sandbox_name: str,
@@ -536,7 +578,9 @@ async def create_workspace_service_url(sandbox_id: str, port: int) -> str:
 def get_async_sandbox_client() -> AsyncSandboxClient:
     """Build an ``AsyncSandboxClient`` from the resolved sandbox LangSmith credentials."""
     api = SandboxAPI.from_env()
-    return AsyncSandboxClient(api_key=api.api_key, api_endpoint=api.endpoint)
+    return AsyncSandboxClient(
+        api_key=api.api_key, api_endpoint=api.endpoint, headers=api.workspace_headers
+    )
 
 
 async def capture_snapshot_with_tag(
@@ -772,12 +816,19 @@ class TimeoutLangSmithSandbox(LangSmithSandbox):
         """List through the sandbox file API, keeping the listing command for its edge cases.
 
         The file API caps a listing and answers a file path with no entries, so a
-        capped, empty or failed listing is redone by the base class's command.
+        capped, empty, failed or stalled listing is redone by the base class's command.
         """
         try:
-            listing = await self._aget_sandbox().ls(path, limit=_LS_MAX_ENTRIES)
+            async with asyncio.timeout(_FILE_API_LS_TIMEOUT_SECONDS):
+                listing = await self._aget_sandbox().ls(path, limit=_LS_MAX_ENTRIES)
         except ResourceNotFoundError:
             return LsResult(error=f"Path '{path}': path_not_found")
+        except TimeoutError:
+            logger.warning(
+                "Sandbox file API listing stalled; using the listing command",
+                extra={"timeout_seconds": _FILE_API_LS_TIMEOUT_SECONDS},
+            )
+            return await super().als(path)
         except SandboxClientError:
             logger.debug(
                 "Sandbox file API listing failed; using the listing command", exc_info=True
@@ -915,7 +966,7 @@ class TimeoutLangSmithSandbox(LangSmithSandbox):
         # connect/setup failures raise here — fall back to the base path.
         try:
             async with asubphase("sandbox.exec.connect", sandbox_id=self.id):
-                handle = await self._aget_sandbox().run(command, timeout=effective, wait=False)
+                handle = await self._astart(command, effective)
         except (*self._WS_FALLBACK_ERRORS, *SANDBOX_NOT_READY_ERRORS, TimeoutError) as exc:
             return await self._afallback_execute(command, timeout, exc)
         deadline = self._deadline(effective)
@@ -954,6 +1005,36 @@ class TimeoutLangSmithSandbox(LangSmithSandbox):
             return await self._afallback_execute(command, timeout, exc)
         return self._result_to_response(result)
 
+    async def _astart(self, command: str, timeout: int) -> AsyncCommandHandle:  # noqa: ASYNC109 - forwarded semantic timeout, not an asyncio contract
+        """Start ``command``, re-sending a stalled start once under the same command id."""
+        command_id = uuid7().hex
+        try:
+            return await self._astart_once(command, timeout, command_id)
+        except TimeoutError:
+            logger.warning(
+                "Sandbox command start stalled; re-sending it", extra={"sandbox_id": self.id}
+            )
+        try:
+            return await self._astart_once(command, timeout, command_id)
+        except (*self._WS_FALLBACK_ERRORS, *SANDBOX_NOT_READY_ERRORS, TimeoutError) as exc:
+            msg = (
+                f"Sandbox {self.id} did not confirm command {command_id} after a stalled start. "
+                "The command may already have run; its outcome is unknown. "
+                "Check its effects before running it again."
+            )
+            raise RuntimeError(msg) from exc
+
+    async def _astart_once(
+        self,
+        command: str,
+        timeout: int,  # noqa: ASYNC109 - forwarded semantic timeout, not an asyncio contract
+        command_id: str,
+    ) -> AsyncCommandHandle:
+        async with asyncio.timeout(_START_TIMEOUT_SECONDS):
+            return await self._aget_sandbox().run(
+                command, timeout=timeout, wait=False, command_id=command_id
+            )
+
     async def _afallback_execute(
         self, command: str, timeout: int | None, cause: BaseException
     ) -> ExecuteResponse:
@@ -990,9 +1071,9 @@ class LangSmithProvider(SandboxProvider):
         api = SandboxAPI.from_env()
         self._api_key = api_key or api.api_key
         self._api_endpoint = api.endpoint
+        self._headers = api.workspace_headers
         if not self._api_key:
-            msg = "LANGSMITH_API_KEY not set"
-            raise ValueError(msg)
+            raise ValueError(SandboxAPI.MISSING_KEY)
 
     @classmethod
     def validate_startup_config(cls) -> None:
@@ -1048,7 +1129,7 @@ class LangSmithProvider(SandboxProvider):
             msg = f"Received unsupported arguments: {list(kwargs.keys())}"
             raise TypeError(msg)
         async with AsyncSandboxClient(
-            api_key=self._api_key, api_endpoint=self._api_endpoint
+            api_key=self._api_key, api_endpoint=self._api_endpoint, headers=self._headers
         ) as client:
             if sandbox_id:
                 sandbox = await _reuse_existing_sandbox(client, sandbox_id)

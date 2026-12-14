@@ -54,10 +54,11 @@ from openswe.github.app import INSTALLATIONS
 from openswe.github.approval_policy import PullRequestApproval
 from openswe.github.comments import OPEN_SWE_TAGS
 from openswe.github.repo_cache import forget_cached_repos
-from openswe.github.work import delivery_work
+from openswe.github.work import INSTALLATION_EVENTS, delivery_work
 from openswe.human_review.completed_reviews import CompletedReview
 from openswe.mda_channels.api import ChannelCall
 from openswe.merge_queue.controller import wake_native_queue
+from openswe.merge_queue.validation_contract import ValidationDispatch
 from openswe.review.sandboxes import ReviewSandboxes
 from openswe.review_apps.cleanup import ReviewAppData
 from openswe.schedules import store as schedules
@@ -102,10 +103,10 @@ _OUTSIDE_THE_ALLOWLIST: Final = GitHubDeliveryFacts(
 )
 
 
-def _allowed(delivery: GitHubDelivery, refs: EventRefs) -> bool:
-    """Whether the repository allowlist takes the delivery, with a log line when not."""
+def _allowed(delivery: GitHubDelivery, refs: EventRefs, *, check_suppression: bool = True) -> bool:
+    """Whether the repository allowlist and event filter take the delivery."""
     action = delivery.payload.get("action")
-    if EventLog.dropped(
+    if check_suppression and EventLog.dropped(
         "github", delivery.event, delivery.delivery_id, action if isinstance(action, str) else ""
     ):
         return False
@@ -237,8 +238,13 @@ def _tasks(
     payload = cast(_Payload, delivery.payload)
     event, delivery_id = delivery.event, delivery.delivery_id
     return {
-        "wake_merge_queue": lambda: wake_native_queue(payload),
-        "forget_cached_repos": _forget_installations,
+        "wake_merge_queue": lambda: wake_native_queue(
+            payload, validation_completed=event == "workflow_run"
+        ),
+        # An access change leaves each repository in its installation.
+        "forget_cached_repos": (
+            _forget_installations if event in INSTALLATION_EVENTS else forget_cached_repos
+        ),
         "track_pull_request_state": lambda: common.update_agent_thread_pr_state(payload),
         "track_pull_request_usage": lambda: common.update_agent_pr_usage_from_webhook(
             payload, delivery_id=delivery_id
@@ -300,6 +306,12 @@ async def take_forwarded_delivery(call: ChannelCall, delivery: GitHubDelivery) -
             # A dropped CI delivery can still say a preview is deployed (``PreviewReady``).
             call.background.add_task(
                 _run, "review_apps_on_preview", _tasks(delivery)["review_apps_on_preview"], delivery
+            )
+        elif ValidationDispatch.matches_completion(delivery.event, delivery.payload) and _allowed(
+            delivery, refs, check_suppression=False
+        ):
+            call.background.add_task(
+                _run, "wake_merge_queue", _tasks(delivery)["wake_merge_queue"], delivery
             )
         return
     await EventLog.record_once(
@@ -478,7 +490,12 @@ async def github_automation_rules(
     for the channel to match a delivery to."""
     repository = request.repository.lower()
     automations = [
-        GitHubAutomation(id=str(record["id"]), prompt=str(record["prompt"]), events=events)
+        GitHubAutomation(
+            id=str(record["id"]),
+            prompt=str(record["prompt"]),
+            events=events,
+            revision=record["updated_at"],
+        )
         for record in await schedules.github_automation_rules(repository)
         if (events := schedules.github_trigger_events(record, repository, request.branches))
     ]

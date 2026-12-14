@@ -16,6 +16,7 @@ from pydantic import AliasChoices, AliasPath, BaseModel, Field, JsonValue, Valid
 
 from openswe import event_claims
 from openswe.baby_sit import handle_ci_webhook
+from openswe.dashboard.settings_cache import cached_settings
 from openswe.dispatch import channel_of
 from openswe.expedited_review.reviews import REVIEW_BODY_PREFIX
 from openswe.github.comments import GitHubAuthError
@@ -37,6 +38,7 @@ from openswe.input_messages import (
     system_input,
     system_introduction,
 )
+from openswe.invocation import new_invocation_id, with_invocation_id
 from openswe.jobs import queue
 from openswe.jobs.queue import Job
 from openswe.notion.notifications import record_pull_request_merged
@@ -57,6 +59,7 @@ from openswe.review.findings import (
 from openswe.review.publish import settle_review_check_run
 from openswe.review.reconcile import reconcile_linked_findings
 from openswe.review.shadow import ReviewShadow
+from openswe.review.spend_cap import AutoReviewSpendCap
 from openswe.review_apps.outcomes import ReviewOutcomes
 from openswe.run_config import Repo, RunConfig
 from openswe.slack.client import GitHubPrRef
@@ -222,7 +225,7 @@ async def trigger_pr_review_from_ref(
     thread_id = await succession.succeed(
         reviewer_thread_id(pr_ref.owner, pr_ref.repo, pr_ref.number), restart_deleted=True
     )
-    langgraph_client = common.get_client(url=common.LANGGRAPH_URL)
+    langgraph_client = common.get_client()
     if not await common.ensure_thread_exists_for_metadata(
         thread_id,
         langgraph_client,
@@ -246,9 +249,44 @@ async def trigger_pr_review_from_ref(
             "channel_id": slack_channel_id,
             "thread_ts": slack_thread_ts,
         }
-    await common.set_reviewer_thread_metadata(
-        thread_id, pr=pr_meta, watch=True, slack_thread=slack_thread_meta, head_sha=head_sha
+    existing_metadata = await common.get_thread_metadata_safe(thread_id)
+    was_paused = bool(
+        existing_metadata
+        and (
+            existing_metadata.get("auto_review_paused") is True
+            or type(existing_metadata.get("paused_check_run_id")) is int
+        )
     )
+    await AutoReviewSpendCap.clear_paused_artifacts(
+        existing_metadata,
+        owner=pr_ref.owner,
+        repo=pr_ref.repo,
+        token=app_token,
+    )
+    await common.set_reviewer_thread_metadata(
+        thread_id,
+        pr=pr_meta,
+        watch=True,
+        slack_thread=slack_thread_meta,
+        head_sha=head_sha,
+        extra=AutoReviewSpendCap.reset_metadata(),
+    )
+    if was_paused:
+        check_run_id = await common.create_review_check_run(
+            owner=pr_ref.owner,
+            repo=pr_ref.repo,
+            head_sha=head_sha,
+            token=app_token,
+            details_url=common.dashboard_thread_url(thread_id),
+        )
+        if check_run_id is not None:
+            await common.track_review_check_run(
+                thread_id,
+                owner=pr_ref.owner,
+                repo=pr_ref.repo,
+                token=app_token,
+                check_run_id=check_run_id,
+            )
     await common.post_review_started_comment(
         thread_id=thread_id,
         owner=pr_ref.owner,
@@ -347,13 +385,36 @@ async def _dispatch_first_review_from_pr_payload(payload: dict[str, Any], *, sou
         "author": (pull_request.get("user") or {}).get("login", ""),
     }
     last_reviewed_sha = ""
+    existing_metadata: dict[str, Any] | None = None
     if payload.get("action") == "ready_for_review":
         metadata = await common.get_thread_metadata_safe(thread_id)
+        existing_metadata = metadata
         if metadata is not None and metadata.get("kind") == common.REVIEWER_THREAD_KIND:
             existing_last_reviewed_sha = metadata.get("last_reviewed_sha")
             if isinstance(existing_last_reviewed_sha, str) and existing_last_reviewed_sha:
                 if existing_last_reviewed_sha == head_sha:
-                    await common.set_reviewer_thread_metadata(thread_id, pr=pr_meta, watch=True)
+                    if (
+                        type(metadata.get("paused_comment_id")) is int
+                        or type(metadata.get("paused_check_run_id")) is int
+                    ):
+                        cleanup_token, _ = await common.reviewer_token_for_repo(
+                            repo_config,
+                            repo_private=repo_private,
+                            repo_id=repo_id,
+                        )
+                        if cleanup_token:
+                            await AutoReviewSpendCap.clear_paused_artifacts(
+                                metadata,
+                                owner=repo_config["owner"],
+                                repo=repo_config["name"],
+                                token=cleanup_token,
+                            )
+                    await common.set_reviewer_thread_metadata(
+                        thread_id,
+                        pr=pr_meta,
+                        watch=True,
+                        extra=AutoReviewSpendCap.reset_metadata(),
+                    )
                     assessment = await PublishedAssessment.withheld(
                         repo_config["owner"], repo_config["name"], pr_number, head_sha
                     )
@@ -385,7 +446,7 @@ async def _dispatch_first_review_from_pr_payload(payload: dict[str, Any], *, sou
         return
 
     thread_id = await succession.succeed(thread_id, restart_deleted=True)
-    langgraph_client = common.get_client(url=common.LANGGRAPH_URL)
+    langgraph_client = common.get_client()
     if not await common.ensure_thread_exists_for_metadata(
         thread_id,
         langgraph_client,
@@ -393,8 +454,18 @@ async def _dispatch_first_review_from_pr_payload(payload: dict[str, Any], *, sou
     ):
         return
 
+    await AutoReviewSpendCap.clear_paused_artifacts(
+        existing_metadata,
+        owner=repo_config["owner"],
+        repo=repo_config["name"],
+        token=app_token,
+    )
     await common.set_reviewer_thread_metadata(
-        thread_id, pr=pr_meta, watch=True, head_sha=head_sha, extra={"review_base_sha": base_sha}
+        thread_id,
+        pr=pr_meta,
+        watch=True,
+        head_sha=head_sha,
+        extra={"review_base_sha": base_sha, **AutoReviewSpendCap.reset_metadata()},
     )
 
     check_run_id = await common.create_review_check_run(
@@ -606,6 +677,14 @@ async def process_github_pr_close(payload: dict[str, Any]) -> None:
             return
         desired_watch = False
     else:
+        if action == "reopened" and metadata.get("auto_review_paused") is True:
+            common.logger.info(
+                "PR %s/%s#%s reopened while automatic reviews are paused; keeping watch off",
+                repo_config.get("owner"),
+                repo_config.get("name"),
+                pr_number,
+            )
+            return
         desired_watch = action == "reopened"
     if metadata.get("watch") == desired_watch:
         return
@@ -818,13 +897,61 @@ async def _process_github_head_update(
             ).configured
         )
     ):
+        live_head = pull_request.head_sha
+        if event_type == "pull_request":
+            try:
+                async with GitHubClient.connect(token=app_token) as github:
+                    live_head = (
+                        await github.repo(repo_config["owner"], repo_config["name"])
+                        .pull_request(pr_number)
+                        .head_sha()
+                    )
+            except httpx2.HTTPError, ValueError:
+                common.logger.warning(
+                    "Could not verify live PR head for fork push to %s; skipping carry-forward",
+                    head_ref,
+                    exc_info=True,
+                )
+                return
+        if live_head and live_head not in {head_sha, last_reviewed_sha}:
+            common.logger.info(
+                "Push to %s ignored: PR head already moved to %s",
+                head_ref,
+                live_head,
+            )
+            return
+        initial_head = metadata.get("head_sha")
+        latest_metadata = await common.get_thread_metadata_safe(thread_id)
+        latest_head = latest_metadata.get("head_sha") if isinstance(latest_metadata, dict) else None
+        latest_reviewed = (
+            latest_metadata.get("last_reviewed_sha") if isinstance(latest_metadata, dict) else None
+        )
+        if (
+            isinstance(latest_head, str)
+            and latest_head
+            and latest_head != initial_head
+            and latest_head != head_sha
+        ) or (
+            isinstance(latest_reviewed, str)
+            and latest_reviewed
+            and latest_reviewed != last_reviewed_sha
+        ):
+            common.logger.info(
+                "Push to %s ignored: reviewer thread already moved past %s",
+                head_ref,
+                last_reviewed_sha,
+            )
+            return
         await PullRequest(
             owner=repo_config["owner"], repo=repo_config["name"], number=pr_number
         ).link_review(reviewer_thread_id=thread_id, head_sha=head_sha)
         if previous_assessment is not None and previous_assessment.head_sha == last_reviewed_sha:
             await previous_assessment.model_copy(update={"head_sha": head_sha}).save()
         await common.set_reviewer_thread_metadata(
-            thread_id, last_reviewed_sha=head_sha, last_reviewed_base_sha=base_sha
+            thread_id,
+            head_sha=head_sha,
+            last_reviewed_sha=head_sha,
+            last_reviewed_base_sha=base_sha,
         )
         try:
             await Walkthrough.carry_forward(
@@ -877,8 +1004,30 @@ async def _process_github_head_update(
         )
         return
 
+    cap = AutoReviewSpendCap.from_metadata(
+        metadata, limit_usd=(await cached_settings()).review_auto_spend_limit_usd
+    )
+    if cap.reached:
+        await cap.pause(
+            thread_id=thread_id,
+            owner=repo_config["owner"],
+            repo=repo_config["name"],
+            pr_number=pr_number,
+            head_sha=head_sha,
+            token=app_token,
+        )
+        common.logger.info(
+            "Paused automatic reviews for %s/%s#%s after spending $%.2f (limit $%.2f)",
+            repo_config["owner"],
+            repo_config["name"],
+            pr_number,
+            cap.allowance_spend_usd,
+            cap.limit_usd,
+        )
+        return
+
     thread_id = await succession.succeed(thread_id, restart_deleted=True)
-    langgraph_client = common.get_client(url=common.LANGGRAPH_URL)
+    langgraph_client = common.get_client()
     if not await common.ensure_thread_exists_for_metadata(
         thread_id,
         langgraph_client,
@@ -910,8 +1059,13 @@ async def _process_github_head_update(
         "base_ref": base_ref,
         "author": pull_request.author,
     }
+    invocation_id = new_invocation_id()
     await common.set_reviewer_thread_metadata(
-        thread_id, pr=pr_meta, watch=True, head_sha=head_sha, extra={"review_base_sha": base_sha}
+        thread_id,
+        pr=pr_meta,
+        watch=True,
+        head_sha=head_sha,
+        extra={"review_base_sha": base_sha, **cap.track_metadata(metadata, invocation_id)},
     )
 
     # GitHub only shows check runs on a PR's current head commit, so the check
@@ -939,19 +1093,22 @@ async def _process_github_head_update(
         f"{head_sha}. Reconcile existing findings against the new diff, add any "
         f"net-new findings, and call `publish_review` once you're done."
     )
-    configurable = await common.build_reviewer_configurable(
-        source="github_push",
-        github_login=context.actor,
-        github_user_id=context.actor_id,
-        repo_config=repo_config,
-        pr_number=pr_number,
-        pr_url=pr_url,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        branch_name=head_ref,
-        repo_private=repo_private,
-        re_review=True,
-        last_reviewed_sha=last_reviewed_sha if isinstance(last_reviewed_sha, str) else "",
+    configurable = with_invocation_id(
+        await common.build_reviewer_configurable(
+            source="github_push",
+            github_login=context.actor,
+            github_user_id=context.actor_id,
+            repo_config=repo_config,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            branch_name=head_ref,
+            repo_private=repo_private,
+            re_review=True,
+            last_reviewed_sha=last_reviewed_sha if isinstance(last_reviewed_sha, str) else "",
+        ),
+        invocation_id,
     )
 
     common.logger.info("Dispatching push re-review run for thread %s", thread_id)
@@ -1299,8 +1456,13 @@ class PreviewReady:
                 extra={"repository": f"{owner}/{repo}", "pr_number": number},
                 exc_info=True,
             )
+        if not again:
+            return
+        expires_at = datetime.fromisoformat(deadline)
+        if expires_at.tzinfo is None:
+            raise ValueError("Preview deadline must include a timezone")
         due = datetime.now(UTC) + cls.LOOK
-        if again and due < datetime.fromisoformat(deadline):
+        if due < expires_at:
             await queue.schedule(cls.RECONCILE, job.payload, due_at=due, key=job.key)
 
     @staticmethod
@@ -1316,11 +1478,11 @@ class PreviewReady:
         thread = await index.get(thread_id)
         if thread is None:
             return
-        runs = RUNTIMES.runs_on(thread.runtime).client.runs
+        runs = RUNTIMES.runs_on(thread.runtime)
         for status in ("pending", "running"):
-            for run in await runs.list(thread_id, status=status, limit=100):
+            for run in await runs.runs(thread_id, status=status, limit=100):
                 if (run.get("metadata") or {}).get("reviewer_event") == "preview_ready":
-                    await runs.cancel(thread_id, run["run_id"])
+                    await runs.cancel_run(thread_id, run["run_id"])
 
     @classmethod
     async def start_job(cls, job: Job) -> None:
@@ -1411,8 +1573,8 @@ class PreviewReady:
         request_id = payload.get("request_id")
         if isinstance(request_id, str):
             mark += f":{request_id}"
-        runs = RUNTIMES.runs_on(thread.runtime).client.runs
-        recent = await runs.list(thread_id, limit=50)
+        runs = RUNTIMES.runs_on(thread.runtime)
+        recent = await runs.runs(thread_id, limit=50)
         pending_same_preview = any(
             run.get("status") in ("pending", "running")
             and (
@@ -1489,8 +1651,8 @@ class PreviewReady:
             # have looked before the run was there. A run queued on a ``local`` thread's
             # successor is on Managed Deep Agents (``succession``).
             queued_thread, queued_run = queued
-            on = runs if queued_thread == thread_id else RUNTIMES.mda.client.runs
-            await on.cancel(queued_thread, queued_run)
+            on = runs if queued_thread == thread_id else RUNTIMES.mda
+            await on.cancel_run(queued_thread, queued_run)
             return
         await cls._again(job, payload, cls.FOLLOW_UP)
 
@@ -1979,6 +2141,9 @@ async def process_github_pr_comment(
             "pull_request_review": "review",
         }[event_type],
         "comment_id": comment_id,
+        "review_id": event.get("pull_request_review_id"),
+        "review_state": event.get("state", "") if event_type == "pull_request_review" else "",
+        "url": event.get("html_url", ""),
         "path": event.get("path", ""),
         "line": event.get("line") or event.get("original_line"),
     }
@@ -2146,6 +2311,11 @@ async def process_github_pr_comment(
                         "path": str(item.get("path", "")),
                         "line": str(item.get("line", "")),
                         "created_at": str(item.get("created_at", "")),
+                        **{
+                            key: str(item[key])
+                            for key in ("comment_id", "review_id", "review_state", "url")
+                            if item.get(key)
+                        },
                     },
                 },
             )
@@ -2333,7 +2503,7 @@ async def process_github_review_finding_reply(payload: dict[str, Any]) -> None:
         reply_body=reply_body,
         pr_number=pr_number,
     )
-    langgraph_client = common.get_client(url=common.LANGGRAPH_URL)
+    langgraph_client = common.get_client()
     run = await common.dispatch_agent_run(
         thread_id,
         None,
@@ -2479,7 +2649,11 @@ async def settle_human_reviews(payload: dict[str, Any]) -> None:
     for number in event.numbers:
         if payload.get("action") in ("enqueued", "dequeued"):
             request = await HumanReviewRequest.active_for(owner, repo, number)
-            if request is not None and request.kind == "standard" and request.slack_message_ts:
+            if request is None:
+                continue
+            if request.kind == "posted":
+                await SettleTarget.queue(owner, repo, number)
+            elif request.kind == "standard" and request.slack_message_ts:
                 await ReviewCard(request).refresh()
         else:
             await SettleTarget.queue(owner, repo, number)

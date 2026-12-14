@@ -578,12 +578,12 @@ async def test_later_failed_run_posts_even_if_prior_run_replied(
             "run_id": "run-2",
             "status": status,
             "error": {"error": error_type, "message": error_message},
-            "metadata": {"invocation_id": "invocation-2"},
+            "metadata": {"invocation_id": "invocation-2", "robin_trace_project": "restricted"},
         }
     )
 
     assert result["status"] == "ok"
-    trace.assert_awaited_once_with("t1", "invocation-2", error_message)
+    trace.assert_awaited_once_with("t1", "invocation-2", error_message, project_name="restricted")
     reply.assert_awaited_once()
     assert reply.await_args is not None
     assert reply.await_args.args[:2] == ("C1", "123.45")
@@ -645,3 +645,22 @@ async def test_completion_waits_for_running_background_tasks(monkeypatch, status
     monkeypatch.setattr(slack_thinking, "set_slack_thread_status", set_status)
     await completion.handle_run_completion({"thread_id": "t1", "run_id": "run-1", "status": status})
     assert set_status.await_args.args == ("C1", "123.45", "Waiting for background tasks…")
+
+
+@pytest.mark.parametrize(("code", "stops"), [("model_refused", True), ("provider_timeout", False)])
+async def test_only_a_blocked_run_stops_baby_sitting_its_thread(
+    monkeypatch: pytest.MonkeyPatch, code: str, stops: bool
+) -> None:
+    metadata = _slack_metadata()
+    metadata["last_model_error"] = {"run_id": "run-1", "error_type": "APIError", "code": code}
+    monkeypatch.setattr(completion, "langgraph_client", lambda: _FakeClient(metadata))
+    monkeypatch.setattr(completion, "post_slack_thread_reply", AsyncMock(return_value=True))
+    monkeypatch.setattr(completion, "get_langsmith_error_url", AsyncMock(return_value=None))
+    stop = AsyncMock(return_value=["https://github.com/acme/repo/pull/7"])
+    monkeypatch.setattr(completion, "stop_after_refusal", stop)
+
+    await completion.handle_run_completion(
+        {"thread_id": "t1", "run_id": "run-1", "status": "error", "error": {"error": "APIError"}}
+    )
+
+    assert stop.await_count == int(stops)

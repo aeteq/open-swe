@@ -3,10 +3,12 @@ Open a GitHub pull request using the thread’s credential scope.
 Use this to OPEN a NEW pull request instead of `gh pr create` so authorship and repository-access checks are enforced.
 The PR normally opens as the thread’s owner or as the GitHub App on a system-owned thread.
 Follow the current channel instructions on when to implement or open a PR; if they require investigation and a human choice, a bug report alone does not authorize PR creation.
-In a shared Slack thread, an option click opens a PR as the authenticated clicker using their linked GitHub authorization.
-Public listening-channel PRs likewise use the authenticated requester.
+In a shared Slack thread, use the authenticated requester's linked GitHub authorization, including the clicker's for an option click.
+Moving a Slack thread does not transfer its owner's authority.
 A Slack background completion may finish an existing explicit PR request as the recorded requester who started the work.
 Missing authorization fails without falling back to another person or the bot.
+When a Slack thread has no signed-in requester, such as work an allowed bot started, this posts an **Open draft PR** button in the thread instead and returns `handoff_offered: true`.
+A teammate with a linked GitHub account clicks it to open the draft as themselves; don't retry or open the PR another way.
 
 Push your branch with `git push origin <branch>` BEFORE calling this.
 The `Made by [Robin]` footer is appended to the body here, naming the thread and the model that opened the PR; do not write one yourself.
@@ -30,5 +32,5 @@ Returns: On success: {"success": True, "created": bool, "url": str, "number": in
 ``created`` is False when an open PR already existed.
 On failure: {"success": False, "error": str}, where ``error`` states what failed and quotes the request, status, headers, and body GitHub actually returned — read it and decide what to do next.
 
-Public listening-channel PRs use the requester’s linked GitHub authorization and repository access, without falling back to the App, and remain drafts.
+Public listening-channel PRs use the requester’s linked GitHub authorization and repository access, without falling back to the App, and follow the requester’s draft preference.
 A human other than the requester must validate and approve; preserve the repository’s review policy.

@@ -7,16 +7,29 @@ from urllib.parse import quote
 from uuid import UUID, uuid5
 
 import pytest
-from runtime_api.loop import FIRST_OUTPUT_AT_KEY, FIRST_TEXT_AT_KEY
+from runtime_api.loop import (
+    FIRST_OUTPUT_AT_KEY,
+    FIRST_TEXT_AT_KEY,
+    MODEL_SELECTION_KEY,
+    REPLY_MODEL_ID_KEY,
+    RUN_ATTEMPT_KEY,
+    RUN_STARTED_AT_KEY,
+)
 
 from openswe.dashboard import ttft
-from openswe.trace_metadata import RunOrigin
+from openswe.dashboard.langsmith_login import LangSmithLogin
+from openswe.threads import runtimes
+from openswe.threads.identity import ThreadIdentity
+from openswe.threads.store import THREADS
+from openswe.trace_metadata import TRACE_PROJECT_KEY, RunOrigin
 
 SENT_AT = 1_767_225_600_000  # 2026-01-01T00:00:00Z
 
 
-def _reply(content: str, *, output_at: int, text_at: int | None = None) -> dict[str, object]:
-    stamps = {FIRST_OUTPUT_AT_KEY: output_at}
+def _reply(
+    content: str, *, output_at: int, text_at: int | None = None, **model_stamps: int | str
+) -> dict[str, object]:
+    stamps: dict[str, int | str] = {FIRST_OUTPUT_AT_KEY: output_at, **model_stamps}
     if text_at is not None:
         stamps[FIRST_TEXT_AT_KEY] = text_at
     return {"type": "ai", "content": content, "response_metadata": stamps}
@@ -96,7 +109,9 @@ class _Recorded:
         # The marks whose report is claimed, as ``event_claims`` keeps them.
         self.claimed: set[tuple[str, str, str]] = set()
 
-        def record(timeline: ttft.DashboardRunTimeline, seconds: dict[str, float]) -> None:
+        def record(
+            timeline: ttft.DashboardRunTimeline, seconds: dict[str, float], model: ttft.ReplyModel
+        ) -> None:
             self.histograms.append(dict(seconds))
 
         async def metadata(*_: object) -> dict[str, object]:
@@ -147,9 +162,84 @@ def langsmith(monkeypatch: pytest.MonkeyPatch) -> _RecordingClient:
     monkeypatch.setattr(
         ttft.MdaRuntime,
         "trace_access",
-        AsyncMock(return_value={"owner_ls_user_id": "ls-user-1", "visibility": "private"}),
+        AsyncMock(return_value=({"owner_ls_user_id": "ls-user-1", "visibility": "private"}, None)),
     )
     return client
+
+
+@pytest.mark.parametrize(
+    ("owner", "stored", "expected"),
+    [
+        ("restricted", True, "restricted"),
+        (None, True, "default"),
+        # One whose project can't be worked out traces by default.
+        (RuntimeError("unverified"), True, "default"),
+        # One that starts a thread traces where its sender routes their runs.
+        (None, False, "restricted"),
+    ],
+    ids=["routed-owner", "unrouted-owner", "unverified-owner", "new-thread"],
+)
+async def test_a_routed_send_traces_only_into_its_runs_project(
+    monkeypatch: pytest.MonkeyPatch,
+    langsmith: _RecordingClient,
+    owner: str | Exception | None,
+    stored: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("ROBIN_TRACE_PROJECT_GROUPS", "restricted:group-1")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "default")
+    monkeypatch.delenv("MDA_LANGSMITH_PROJECT", raising=False)
+    access = {"owner_ls_user_id": "ls-user-1", "visibility": "private"}
+    monkeypatch.setattr(
+        ttft.MdaRuntime,
+        "trace_access",
+        AsyncMock(side_effect=owner)
+        if isinstance(owner, Exception)
+        else AsyncMock(return_value=(access, owner)),
+    )
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace() if stored else None)
+    )
+    # The sender of a thread's first message is its owner, whose stored login reads their groups.
+    sender = SimpleNamespace(identities=[SimpleNamespace(provider="langsmith", external_id="ls-1")])
+    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=sender))
+    monkeypatch.setattr(LangSmithLogin, "user_group_ids", AsyncMock(return_value={"group-1"}))
+    trace = await ttft.DashboardSendTrace.open(
+        thread_id="thread-1",
+        client=ttft.DashboardClient.DESKTOP,
+        started_at_ms=SENT_AT - 300,
+        received_at_ms=SENT_AT,
+        inputs={"messages": [{"type": "human", "content": "Fix login"}]},
+        origin=RunOrigin.DASHBOARD,
+        sender_login="ada",
+    )
+    assert trace is not None
+    await trace.adopt(thread_id="thread-1", invocation_id="invocation-1")
+    assert langsmith.runs
+    assert {run.get("session_name") for run in langsmith.runs} == {expected}
+    # The run nests in the send trace, in the same project.
+    assert f"langsmith-project={expected}" in trace.headers()["baggage"]
+    assert ttft.DashboardSendTrace.project_of({TRACE_PROJECT_KEY: expected}) == expected
+
+
+def test_an_unrouted_runs_send_trace_closes_in_the_mda_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "backend")
+    monkeypatch.setenv("MDA_LANGSMITH_PROJECT", "open-swe-mda")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "deployment-key")
+    trace_id = "01a25608-17c8-738e-8559-760bd4fb0f88"
+    trace = ttft.DashboardSendTrace.of_run(
+        {
+            ttft.DashboardSendTrace.TRACE_ID_KEY: trace_id,
+            ttft.DashboardSendTrace.DOTTED_ORDER_KEY: f"20261208T000000000000Z{trace_id}",
+        },
+        thread_id="thread-1",
+        started_at_ms=SENT_AT,
+    )
+    assert trace is not None
+    assert trace.root.session_name == "open-swe-mda"
 
 
 @pytest.mark.parametrize(
@@ -273,6 +363,7 @@ async def test_run_completion_times_the_send_from_its_replies_and_closes_its_tra
     (timing,) = [r for r in caplog.records if r.getMessage() == "Dashboard run timing"]
     assert (timing.first_generation_ms, timing.ttft_ms) == (9_000, 30_000)  # type: ignore[attr-defined]
     assert timing.dashboard_client == "web"  # type: ignore[attr-defined]
+    assert timing.model == timing.model_selection == "unknown"  # type: ignore[attr-defined]
 
     trace_id = "0194a9b2-0000-7000-8000-000000000001"
     # ``commands`` is the request's own span, traced as it ran.
@@ -312,7 +403,6 @@ async def test_run_completion_times_the_send_from_its_replies_and_closes_its_tra
             "billed_user_email": "ada@example.com",
             "user_email": "ada@example.com",
             "kind": "agent",
-            "owner_ls_group_eng": True,
         }
     }
 
@@ -439,7 +529,7 @@ class _Reporter:
         self.counts.append((metric.name, attributes))  # type: ignore[attr-defined]
 
 
-async def test_each_mark_goes_to_its_histogram_labelled_by_client(
+async def test_each_mark_goes_to_its_histogram_labelled_by_client_reply_model_and_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from langgraph_api import metrics_otlp
@@ -450,15 +540,84 @@ async def test_each_mark_goes_to_its_histogram_labelled_by_client(
     timeline = ttft.DashboardRunTimeline(
         SENT_AT, run_id="run-1", client=ttft.DashboardClient.DESKTOP
     )
-    timeline.read([_reply("Hi", output_at=SENT_AT + 1_500, text_at=SENT_AT + 2_000)])
+    timeline.read(
+        [
+            _reply(
+                "",
+                output_at=SENT_AT + 1_500,
+                **{REPLY_MODEL_ID_KEY: "openai:gpt-6.2-sol", MODEL_SELECTION_KEY: "auto"},
+            ),
+            _reply(
+                "Hi",
+                output_at=SENT_AT + 1_900,
+                text_at=SENT_AT + 2_000,
+                # A deploy drained the run before its text, and its next attempt gave it.
+                **{
+                    REPLY_MODEL_ID_KEY: "anthropic:claude-opus-5-5",
+                    MODEL_SELECTION_KEY: "auto",
+                    RUN_ATTEMPT_KEY: 2,
+                },
+            ),
+        ]
+    )
 
     await timeline.report(thread_id="thread-1")
 
     labels = {"source": "dashboard", "client": "desktop"}
     assert sorted(reporter.latencies) == [
-        ("lg_api_open_swe_dashboard_thread_first_generation", 1.5, labels),
-        ("lg_api_open_swe_dashboard_thread_ttft", 2.0, labels),
+        (
+            "lg_api_open_swe_dashboard_thread_first_generation",
+            1.5,
+            {**labels, "model": "gpt-6.2-sol", "model_selection": "auto"},
+        ),
+        (
+            "lg_api_open_swe_dashboard_thread_ttft",
+            2.0,
+            {**labels, "model": "claude-opus-5-5", "model_selection": "auto", "resumed": "true"},
+        ),
     ]
+
+
+@pytest.mark.parametrize(("queued_by", "first_generation"), [("alice", 2.0), (None, 302.0)])
+async def test_a_send_queued_behind_a_live_run_is_timed_from_its_own_runs_start(
+    monkeypatch: pytest.MonkeyPatch, queued_by: str | None, first_generation: float
+) -> None:
+    recorded = _Recorded(monkeypatch)
+    context = AsyncMock(return_value={})
+    monkeypatch.setattr(runtimes, "remote_run_context", context)
+    monkeypatch.setattr(runtimes.MdaRuntime, "trace_access", AsyncMock(return_value=({}, None)))
+    run = await runtimes.MdaRuntime("http://mda.test").run_payload(
+        "thread-1",
+        {
+            "assistant_id": "agent",
+            "metadata": {
+                "dashboard_ttft_started_at_ms": SENT_AT,
+                **({"queued_by": queued_by} if queued_by else {}),
+            },
+        },
+        thread_metadata={},
+    )
+    reply = _reply("", output_at=SENT_AT + 302_000, **{RUN_STARTED_AT_KEY: SENT_AT + 300_000})
+    await ttft.DashboardRunTimeline.replied(
+        context.call_args.kwargs["metadata"],
+        [reply],
+        thread_id="thread-1",
+        run_id="run-1",
+        first=True,
+    )
+    assert recorded.histograms == [{"first_generation": first_generation}]
+
+    metadata = run["metadata"]
+    assert isinstance(metadata, dict)
+    timeline = ttft.DashboardRunTimeline.of_send(metadata, run_id="run-1")
+    assert timeline is not None
+    timeline.read(
+        [
+            _reply("Earlier", output_at=SENT_AT - 1_000, **{RUN_STARTED_AT_KEY: SENT_AT - 9_000}),
+            reply,
+        ]
+    )
+    assert timeline.seconds()["first_generation"] == first_generation
 
 
 def test_each_send_is_counted_as_it_arrives_labelled_by_client(

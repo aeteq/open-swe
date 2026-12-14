@@ -8,7 +8,7 @@ A failing check that GitHub does not require does not block the merge.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Self
 
@@ -39,10 +39,13 @@ class PullRequestSnapshot:
     failing_required_checks: list[str] = field(default_factory=list)
     unreported_required_checks: list[str] = field(default_factory=list)
     changes_requested_by: list[str] = field(default_factory=list)
+    # Each non-author reviewer's latest APPROVED, CHANGES_REQUESTED or DISMISSED state.
+    review_states: dict[str, str] = field(default_factory=dict)
     allowed_merge_methods: list[str] = field(default_factory=list)
     approved_review_ids: frozenset[int] = frozenset()
     # The latest time any check or status on the head finished.
     checks_finished_at: datetime | None = None
+    in_merge_queue: bool | None = None
 
     @property
     def green(self) -> bool:
@@ -86,8 +89,11 @@ class Readiness:
         return not self.blockers
 
     @classmethod
-    async def assess(cls, pull: PullRequestClient) -> Self | None:
-        """Fetch the PR and everything that gates a vote; ``None`` when GitHub was unavailable."""
+    async def assess(cls, pull: PullRequestClient, *, fresh: bool = False) -> Self | None:
+        """Fetch the PR and everything that gates a vote; ``None`` when GitHub was unavailable.
+
+        ``fresh`` reads CI from GitHub rather than reuse another poller's read from moments
+        ago; merging passes it."""
         pr = await or_none(pull.pull())
         if pr is None:
             return None
@@ -98,14 +104,16 @@ class Readiness:
         user = pr.get("user")
         author = user.get("login") if isinstance(user, Mapping) else None
 
-        checks = await CommitChecks.read(pull.repo, head_sha)
+        checks = await CommitChecks.read(pull.repo, head_sha, fresh=fresh)
         if checks is None:
             return None
+        base_ref = PullRequestPayload.model_validate(pr).base_ref
         required = await RequiredCheck.for_branch(
-            pull.repo, PullRequestPayload.model_validate(pr).base_ref, require_mappable_rules=True
+            pull.repo, base_ref, require_mappable_rules=True, recent=True
         )
         if required is None:
             return None
+        checks = await checks.with_required_apps(pull.repo, head_sha, required, fresh=fresh)
         threads = await pull.unresolved_threads()
         reviews = await or_none(pull.reviews())
         mergeability = await pull.mergeability()
@@ -113,15 +121,8 @@ class Readiness:
             return None
         mergeable, mergeable_state = _resolve_mergeability(pr, mergeability)
 
-        check_state = checks.state
-        failing_required_checks = sorted(
-            {
-                check.name
-                for check in required
-                if checks.for_required(check).state in {"failure", "blocked"}
-            }
-        )
         author_login = author if isinstance(author, str) else ""
+        review_states = _latest_reviews_by_user(reviews, author_login)
         snapshot = PullRequestSnapshot(
             state=str(pr.get("state") or ""),
             merged=bool(pr.get("merged")) or isinstance(pr.get("merged_at"), str),
@@ -131,16 +132,15 @@ class Readiness:
             author=author_login,
             mergeable=mergeable,
             mergeable_state=mergeable_state,
-            check_state=check_state,
+            check_state=checks.state,
             unresolved_threads=len(threads),
             failing_checks=sorted({failure.name for failure in checks.failures}),
-            failing_required_checks=failing_required_checks,
+            failing_required_checks=_failing_required(checks, required),
             unreported_required_checks=checks.unreported(required),
             changes_requested_by=sorted(
-                login
-                for login, state in _latest_reviews_by_user(reviews, author_login).items()
-                if state == "CHANGES_REQUESTED"
+                login for login, state in review_states.items() if state == "CHANGES_REQUESTED"
             ),
+            review_states=review_states,
             allowed_merge_methods=_merge_methods(pr),
             approved_review_ids=frozenset(
                 parsed.id
@@ -148,8 +148,42 @@ class Readiness:
                 if parsed.state == "APPROVED" and parsed.id is not None
             ),
             checks_finished_at=_checks_finished_at(checks.runs, checks.statuses),
+            in_merge_queue=mergeability.in_merge_queue if mergeability is not None else None,
         )
+        if _only_required_checks_block(snapshot):
+            # Nothing re-settles a request just because the cached rules expire, so a check
+            # dropped from the branch since they were cached must not be its last word.
+            required = await RequiredCheck.for_branch(
+                pull.repo, base_ref, require_mappable_rules=True
+            )
+            if required is None:
+                return None
+            checks = await checks.with_required_apps(pull.repo, head_sha, required, fresh=fresh)
+            snapshot.check_state = checks.state
+            snapshot.failing_checks = sorted({failure.name for failure in checks.failures})
+            snapshot.checks_finished_at = _checks_finished_at(checks.runs, checks.statuses)
+            snapshot.failing_required_checks = _failing_required(checks, required)
+            snapshot.unreported_required_checks = checks.unreported(required)
         return cls(snapshot=snapshot, blockers=readiness_blockers(snapshot))
+
+
+def _failing_required(checks: CommitChecks, required: set[RequiredCheck]) -> list[str]:
+    return sorted(
+        {
+            check.name
+            for check in required
+            if checks.for_required(check).state in {"failure", "blocked"}
+        }
+    )
+
+
+def _only_required_checks_block(snapshot: PullRequestSnapshot) -> bool:
+    """Whether the branch's required checks are all that keep this revision from ready."""
+    if not (snapshot.failing_required_checks or snapshot.unreported_required_checks):
+        return False
+    return not readiness_blockers(
+        replace(snapshot, failing_required_checks=[], unreported_required_checks=[])
+    )
 
 
 def _failed_check_blocker(snapshot: PullRequestSnapshot) -> str:

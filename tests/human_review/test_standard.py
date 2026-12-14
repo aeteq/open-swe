@@ -19,7 +19,7 @@ from openswe.github.pull_request_status import PullRequestClient
 from openswe.github.pull_requests import PullRequest, ThreadLink
 from openswe.github.repo_files import RepoSettings
 from openswe.human_review.lifecycle import ReviewCard, ReviewPicks
-from openswe.human_review.requests import HumanReviewParticipant, HumanReviewRequest
+from openswe.human_review.requests import HumanReviewParticipant, HumanReviewRequest, RequestKind
 from openswe.human_review.standard import (
     SUMMARY_MAX_CHARS,
     merge_wait,
@@ -251,6 +251,28 @@ async def test_losing_auto_assignment_does_not_wake_another_picker(author: str) 
     wake.assert_not_awaited()
 
 
+async def test_a_reviewer_pick_waits_while_another_is_being_made() -> None:
+    from openswe.human_review import standard
+
+    pr = PullRequest(owner="lc", repo="repo", number=7, author="ada")
+    request = HumanReviewRequest(pull_request_id=pr.id, head_sha="abc", kind="standard")
+    request.pull_request = pr
+    with (
+        patch.object(HumanReviewRequest, "get", AsyncMock(return_value=request)),
+        patch.object(standard, "_review_author_allowed", AsyncMock(return_value=True)),
+        patch.object(standard, "choose_reviewer", AsyncMock(return_value=None)) as choose,
+        patch.object(standard, "_schedule", AsyncMock(return_value=True)) as schedule,
+        patch.object(standard.AutoAssignTiming, "wake_picker", AsyncMock(return_value=True)),
+    ):
+        async with HumanReviewRequest.reviewer_pick_turn() as turn:
+            assert turn
+            assert (await standard.start_auto_assign(request)).status == "waiting"
+            choose.assert_not_awaited()
+            assert (await standard.start_auto_assign(request, asked=True)).status == "woken"
+            choose.assert_awaited_once()
+    schedule.assert_awaited_once_with(request, "unclaimed", standard._PICK_TURN_RETRY)
+
+
 @pytest.mark.parametrize(("status", "retried"), [(410, False), (500, True)])
 async def test_picker_stops_retrying_a_slack_thread_that_can_never_run_again(
     status: int, retried: bool
@@ -281,13 +303,16 @@ async def test_picker_stops_retrying_a_slack_thread_that_can_never_run_again(
             AsyncMock(return_value=SlackChannelContext(id="C1")),
         ),
         patch.object(thread_owner.common, "get_slack_repo_config", AsyncMock(return_value=None)),
-        patch.object(thread_owner.webhook, "start_slack_run", AsyncMock(side_effect=refused)),
+        patch.object(
+            thread_owner.webhook, "start_slack_run", AsyncMock(side_effect=refused)
+        ) as start_run,
         patch.object(standard, "_assignment_minutes", AsyncMock(return_value=120)),
         patch.object(standard, "_schedule", AsyncMock(return_value=True)) as schedule,
         patch.object(HumanReviewRequest, "log_event", AsyncMock()),
     ):
         woken = await standard._wake_picker(request, asked=False, trigger=None, suggestions=[])
     assert woken is False
+    assert start_run.await_args.args[0].unlisted is True
     assert schedule.await_count == int(retried)
 
 
@@ -598,7 +623,7 @@ async def test_unclaimed_deadline_honors_global_timeout(minutes: int, expected: 
         assert assign.await_args.kwargs["origin"] == "automation"
 
 
-@pytest.mark.parametrize("trigger", ["asked", "unclaimed", "pick_expiry"])
+@pytest.mark.parametrize("trigger", ["asked", "pick_expiry"])
 async def test_auto_assign_times_the_committed_pick(
     trigger: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -681,7 +706,7 @@ async def test_auto_assign_times_the_committed_pick(
                 "human_review", {"request_id": str(request.id), "step": trigger}, due_at=deadline
             )
             result = await _human_review_deadline(job)
-            assert result == {"status": "woken" if trigger == "unclaimed" else "rotating"}
+            assert result == {"status": "rotating"}
             reporter.record_latency.assert_not_called()
 
             assert wake.await_args is not None
@@ -689,14 +714,6 @@ async def test_auto_assign_times_the_committed_pick(
             assert wake_id
             current = await HumanReviewRequest.get(request.id)
             assert current is not None
-            if trigger == "unclaimed":
-                other = await User.sign_in("github", "3", login="linus")
-                added = await standard._add_reviewer(
-                    current, Participant(other, "linus"), picked=True
-                )
-                assert isinstance(added, HumanReviewRequest)
-                reporter.record_latency.assert_not_called()
-
             clock.now.return_value = deadline + timedelta(seconds=80)
             await standard._add_reviewer(
                 current, participant, picked=True, alongside=True, wake_id=wake_id
@@ -1229,7 +1246,6 @@ async def test_assignment_inbox_is_personal_and_hides_completed_or_inaccessible_
     from openswe.human_review.requests import (
         HumanReviewParticipant,
         HumanReviewRequest,
-        RequestKind,
         RequestState,
     )
     from openswe.human_review.routes import api_review_assignments
@@ -1527,15 +1543,23 @@ async def test_review_author_allowlist_requires_valid_default_branch_settings(
     )
 
 
-@pytest.mark.usefixtures("registry_db")
+@pytest.mark.usefixtures("registry_db", "slack_api")
 @pytest.mark.parametrize(
-    ("default", "override", "expected"),
-    [(True, None, True), (False, None, False), (True, False, False), (False, True, True)],
+    ("default", "override", "expected", "watched_post"),
+    [
+        (True, None, True, ""),
+        (False, None, False, ""),
+        (True, False, False, ""),
+        (False, True, True, ""),
+        (False, True, True, "replace"),
+        (False, True, True, "restore"),
+    ],
 )
 async def test_review_request_snapshots_merge_mode_and_preserves_it_on_reuse(
     default: bool,
     override: bool | None,
     expected: bool,
+    watched_post: str,
 ) -> None:
     from openswe.dashboard.settings import Settings
     from openswe.human_review import standard
@@ -1545,6 +1569,28 @@ async def test_review_request_snapshots_merge_mode_and_preserves_it_on_reuse(
 
     pr = await PullRequest(owner="lc", repo="repo", number=7, author="ada").save()
     pr = await pr.link_thread("implementation")
+    watched = None
+    if watched_post:
+        watched = await HumanReviewRequest(
+            pull_request_id=pr.id,
+            head_sha="abc",
+            kind="posted",
+            slack_channel_id="C2",
+            slack_message_ts="2.0",
+            auto_merge=False,
+            run_config={
+                "posted_pr_urls": [pr.url],
+                "supplementary_reviews": {
+                    "design": {
+                        "assessment_requested": True,
+                        "reason": "New navigation",
+                        "github_login": "grace",
+                        "github_requested": True,
+                        "slack_notified": True,
+                    }
+                },
+            },
+        ).save()
     details = MagicMock(head_sha="abc", body="Fix")
     ref = GitHubPrRef(owner="lc", repo="repo", number=7, url=pr.url)
     with (
@@ -1558,7 +1604,9 @@ async def test_review_request_snapshots_merge_mode_and_preserves_it_on_reuse(
             AsyncMock(return_value=Settings({"human_review_auto_merge_enabled": default})),
         ),
         patch.object(standard, "_assignment_minutes", AsyncMock(return_value=120)),
-        patch.object(standard, "_schedule", AsyncMock(return_value=True)) as schedule,
+        patch.object(
+            standard, "_schedule", AsyncMock(return_value=watched_post != "restore")
+        ) as schedule,
         patch.object(HumanReviewRequest, "permalink", AsyncMock(return_value="")),
         patch.object(ReviewCard, "post_standard", AsyncMock(return_value="1.0")),
         patch.object(
@@ -1570,9 +1618,20 @@ async def test_review_request_snapshots_merge_mode_and_preserves_it_on_reuse(
         result = await standard._request_review(
             ref, MagicMock(), Origin(), channel="", inline_summary="Fix", auto_merge=override
         )
-        assert result.success and result.auto_merge is expected
         request = await HumanReviewRequest.active_for("lc", "repo", 7)
+        if watched_post == "restore":
+            assert not result.success
+            assert watched is not None and request is not None and request.id == watched.id
+            return
+        assert result.success and not result.reused and result.auto_merge is expected
         assert request is not None and request.auto_merge is expected
+        assert request.kind == "standard" and request.slack_message_ts == "1.0"
+        if watched is not None:
+            retired = await HumanReviewRequest.get(watched.id)
+            assert retired is not None and retired.state == "superseded"
+            assert request.run_config == {
+                "supplementary_reviews": watched.run_config["supplementary_reviews"]
+            }
         assert request.pull_request.thread_ids == ["implementation"]
         async with HumanReviewRequest.locked(request.id) as (_, locked):
             assert locked is not None
@@ -1593,14 +1652,15 @@ async def test_review_request_snapshots_merge_mode_and_preserves_it_on_reuse(
 
 @pytest.mark.parametrize("trigger", ["event", "deadline"])
 @pytest.mark.parametrize(
-    ("auto_merge", "pending", "activity", "design_only"),
+    ("auto_merge", "pending", "activity", "design_only", "published"),
     [
-        (False, False, "idle", False),
-        (False, True, "idle", False),
-        (True, True, "idle", False),
-        (True, False, "idle", True),
+        (False, False, "idle", False, True),
+        (False, True, "idle", False, True),
+        (True, True, "idle", False, True),
+        (True, False, "idle", True, True),
+        (True, False, "idle", False, False),
         *[
-            (True, False, status, False)
+            (True, False, status, False, True)
             for status in ("idle", "busy", "pending", "running", "unknown", "unavailable")
         ],
     ],
@@ -1613,6 +1673,7 @@ async def test_only_auto_merge_requests_merge_when_approved(
     auto_merge: bool,
     pending: bool,
     activity: str,
+    published: bool,
     github_app: AsyncMock,
 ) -> None:
     from openswe.expedited_review.readiness import Readiness
@@ -1644,6 +1705,7 @@ async def test_only_auto_merge_requests_merge_when_approved(
     )
     request.pull_request = pr
     request.thread_id = "review-request"
+    request.slack_message_ts = "1.0" if published else ""
     request.created_at = datetime.now(UTC) - timedelta(hours=3)
     if design_only:
         request.run_config = {"supplementary_reviews": {"design": {"github_login": "grace"}}}
@@ -1659,15 +1721,22 @@ async def test_only_auto_merge_requests_merge_when_approved(
     async def locked(*_: object) -> AsyncIterator[tuple[None, HumanReviewRequest]]:
         yield None, request
 
+    async def assess(_: PullRequestClient, *, fresh: bool = False) -> Readiness:
+        return Readiness(
+            snapshot=_snapshot(
+                author=author,
+                head_sha="def" if fresh else "abc",
+                review_states={"grace": "APPROVED"},
+                check_state="success" if fresh else "pending",
+            ),
+            blockers=[] if fresh else ["checks are still running"],
+        )
+
     with (
         patch.object(HumanReviewRequest, "get", AsyncMock(return_value=request)),
         patch.object(HumanReviewRequest, "active_for", AsyncMock(return_value=request)),
         patch.object(HumanReviewRequest, "locked", locked),
-        patch.object(
-            Readiness,
-            "assess",
-            AsyncMock(return_value=Readiness(snapshot=_snapshot(author=author), blockers=[])),
-        ),
+        patch.object(Readiness, "assess", assess),
         patch.object(
             User, "for_login", AsyncMock(return_value=User() if author == "ada" else None)
         ),
@@ -1677,9 +1746,7 @@ async def test_only_auto_merge_requests_merge_when_approved(
             "read_file",
             AsyncMock(return_value='{"reviewAllowedAuthors": ["langsmith-engine[bot]"]}'),
         ),
-        patch.object(
-            standard, "latest_review_states", AsyncMock(return_value={"grace": "APPROVED"})
-        ),
+        patch.object(PullRequestClient, "reviews", AsyncMock()) as reviews,
         patch.object(Coverage, "load", AsyncMock(return_value=None)),
         patch.object(ReviewPicks, "complete", AsyncMock()),
         patch.object(ReviewPicks, "release", AsyncMock(return_value=request)),
@@ -1698,7 +1765,11 @@ async def test_only_auto_merge_requests_merge_when_approved(
         else:
             await standard.settle_pull_request("lc", "repo", 7)
         held = auto_merge and activity != "idle"
-        assert merge.await_count == int(auto_merge and not held and not design_only)
+        assert merge.await_count == int(published and auto_merge and not held and not design_only)
+        if merge.await_args is not None:
+            assert merge.await_args.args[1] == "def"
+        # The settle reads the reviews once, inside the readiness check.
+        reviews.assert_not_awaited()
         if held:
             assert request.state == "open"
             assert request.detail.startswith("auto-merge paused")
@@ -1806,3 +1877,60 @@ async def test_unreadable_settle_is_retried_with_backoff(
         queue.assert_awaited_once_with(
             "lc", "repo", 7, after=timedelta(minutes=delay), retries=retries + 1
         )
+
+
+@pytest.mark.parametrize(
+    ("kind", "visibility", "expected_field"),
+    [
+        ("standard", "public", "slack_card"),
+        ("posted", "public", "slack_post"),
+        ("standard", "private", ""),
+        ("posted", "private", ""),
+        ("posted", "unknown", ""),
+        ("standard", "unposted", ""),
+    ],
+)
+async def test_review_status_only_shares_public_slack_links(
+    kind: RequestKind,
+    visibility: str,
+    expected_field: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.human_review import standard
+    from openswe.human_review.coverage import Coverage
+    from openswe.slack import client
+    from openswe.slack.channels import SlackChannel
+
+    pr = PullRequest(owner="lc", repo="repo", number=7, author="ada")
+    request = HumanReviewRequest(
+        pull_request_id=pr.id,
+        head_sha="abc",
+        kind=kind,
+        slack_channel_id="C_MDA" if visibility != "unposted" else "",
+        slack_message_ts="1796623576.1" if visibility != "unposted" else "",
+    )
+    request.pull_request = pr
+    channel = (
+        SlackChannel.from_payload(
+            {
+                "id": "C_MDA",
+                "is_channel": True,
+                "is_private": visibility == "private",
+                "is_ext_shared": False,
+                "is_pending_ext_shared": False,
+            }
+        )
+        if visibility in {"public", "private"}
+        else None
+    )
+    monkeypatch.setattr(SlackChannel, "load", AsyncMock(return_value=channel))
+    monkeypatch.setattr(standard, "_github_approvers", AsyncMock(return_value=[]))
+    monkeypatch.setattr(standard, "_assignment_minutes", AsyncMock(return_value=120))
+    monkeypatch.setattr(Coverage, "load", AsyncMock(return_value=None))
+    permalink = "https://langchain.slack.com/archives/C_MDA/p17966235761"
+    monkeypatch.setattr(client, "get_slack_permalink", AsyncMock(return_value=permalink))
+
+    status = await standard.ReviewStatus.of(request)
+
+    assert status.slack_card == (permalink if expected_field == "slack_card" else "")
+    assert status.slack_post == (permalink if expected_field == "slack_post" else "")

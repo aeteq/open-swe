@@ -98,14 +98,6 @@ _UNBOUND = {"sandbox_id": None, "sandbox_base_proxy_config": None}
     [
         ({}, {}, "own", None, []),
         ({"sandbox_id": "mda-sandbox", "sandbox_owner": "mda"}, {}, "own", "mda-sandbox", []),
-        # Files a Slack message brought wait for preparing to write them in the sandbox.
-        (
-            {"slack_files_pending": [{"url": "https://files.invalid/a", "path": "/tmp/a"}]},
-            {},
-            "own",
-            None,
-            [],
-        ),
         # The sandbox the backend made becomes MDA's under its own name.
         (
             {"sandbox_id": "backend-sandbox"},
@@ -193,7 +185,7 @@ async def test_every_run_gets_an_mda_sandbox(
     assert sandbox.thread_id == (None if owner == "own" else owner)
     assert sandbox.sandbox_id == sandbox_id
     assert sandbox.recreate_if_missing is (SANDBOX_REPLACED_KEY in metadata)
-    assert sandbox.bind_after_prepare is (owner == "own" and "slack_files_pending" not in metadata)
+    assert sandbox.bind_after_prepare is (owner == "own")
     # A review prepares in its sandbox, and the deployment can turn the late report off.
     review = await ManagedSandbox.for_thread("thread-1")
     monkeypatch.setenv("MDA_BIND_SANDBOX_AFTER_PREPARE", "false")
@@ -456,14 +448,21 @@ async def test_legacy_run_digest_is_frozen_and_rejects_modified_records(monkeypa
     digest = "7975e5b0861291bee270bce69c31d0d2b80c1a1cef26ba0823153c70558de4cc"
     load = AsyncMock(return_value=record)
     monkeypatch.setattr(execution._records, "get", load)
+    monkeypatch.setattr(execution, "_kept", type(execution._kept)())
     kept = await ExecutionProfile.kept(digest)
     assert kept.create.snapshot_id == "old-snapshot"
     assert kept.digest() == digest
     config = await SandboxCreateConfig.from_profile(kept)
     assert config.proxy_config == {"rules": []}
+    # A process reads each digest once.
+    assert await ExecutionProfile.kept(digest) is kept
+    load.assert_awaited_once()
     record["create"]["extra_fields"] = {"proxy_config": {"rules": ["injected"]}}
+    execution._kept.clear()
     with pytest.raises(ValueError, match="profile has changed"):
         await ExecutionProfile.kept(digest)
+    # A record that fails its digest is not kept.
+    assert not execution._kept
 
 
 @pytest.mark.asyncio

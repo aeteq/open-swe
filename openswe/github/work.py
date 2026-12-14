@@ -12,6 +12,7 @@ from typing import Final
 
 from runtime_api.github import GitHubDeliveryFacts, GitHubWorkName
 
+from openswe.merge_queue.validation_contract import ValidationDispatch
 from openswe.webhooks.common import (
     GH_PR_AGENT_STATE_ACTIONS,
     GH_PR_FIRST_REVIEW_ACTIONS,
@@ -22,6 +23,29 @@ from openswe.webhooks.common import (
 # GitHub sends these to every App: it was installed, removed or suspended, or its
 # repositories changed.
 INSTALLATION_EVENTS: Final = frozenset({"installation", "installation_repositories"})
+# The actions after which a person may reach other repositories through an installation
+# they keep, by event (every action when ``None``): org and team membership, a team's
+# repositories or permission on them, collaborators, and a repository's name, owner,
+# visibility or existence. Edits to anything else, such as a description, keep the listings.
+ACCESS_ACTIONS: Final[Mapping[str, frozenset[str] | None]] = {
+    # A renamed org renames every repository in it.
+    "organization": frozenset({"member_added", "member_removed", "renamed"}),
+    "membership": None,
+    "member": None,
+    "team": frozenset({"added_to_repository", "removed_from_repository", "edited", "deleted"}),
+    "repository": frozenset(
+        {
+            "created",
+            "deleted",
+            "renamed",
+            "transferred",
+            "publicized",
+            "privatized",
+            "archived",
+            "unarchived",
+        }
+    ),
+}
 # Pull request actions after which the walkthrough plans the pull request, drafts included.
 PR_WALKTHROUGH_ACTIONS: Final = frozenset({"opened", "reopened", "ready_for_review", "synchronize"})
 # Pull request actions that can change who may approve it, or the base whose rules apply.
@@ -38,16 +62,23 @@ def delivery_work(
     if not facts.allowed:
         # The repository allowlist doesn't take it.
         return ()
-    if event in INSTALLATION_EVENTS:
-        # About the installation, not a repository, so no workspace owns it.
+    action = str(payload.get("action") or "")
+    if event in INSTALLATION_EVENTS or (
+        event in ACCESS_ACTIONS
+        and ((actions := ACCESS_ACTIONS[event]) is None or action in actions)
+    ):
+        # About the installation or who reaches what, so no workspace owns it.
         return ("forget_cached_repos",)
+    if event in ACCESS_ACTIONS:
+        return ()
     if not facts.routable:
         return ()
     if event == "merge_group":
         return ("wake_merge_queue",)
-    action = str(payload.get("action") or "")
     work: list[GitHubWorkName] = []
-    if event in {"push", "pull_request", "pull_request_review"}:
+    if event in {"push", "pull_request", "pull_request_review"} or (
+        ValidationDispatch.matches_completion(event, payload)
+    ):
         work.append("wake_merge_queue")
     if event == "pull_request":
         return (*work, *_pull_request(action, facts))
@@ -101,7 +132,7 @@ def _pull_request(action: str, facts: GitHubDeliveryFacts) -> list[GitHubWorkNam
         work.append("settle_human_reviews")
     if action == "reopened":
         work.append("delete_review_sandboxes_on_close")
-    if action in {"synchronize", "closed"}:
+    if action in {"synchronize", "closed", "ready_for_review", "enqueued", "dequeued"}:
         work.append("update_baby_sit_watch")
     if action in GH_PR_WATCH_TOGGLE_ACTIONS:
         work.append("update_reviewer_watch")

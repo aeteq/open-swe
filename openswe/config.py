@@ -135,17 +135,14 @@ class Registry:
 
 ENV = Registry()
 
-TRACE_TEAM_GROUPS_VAR = ENV.var(
-    "ROBIN_TRACE_TEAM_GROUPS",
-    "Comma-separated name:group-ID pairs. Names may contain up to 49 ASCII letters or underscores.",
+ENV.var(
+    "ROBIN_TRACE_PROJECT_GROUPS",
+    "Comma-separated project-name:LangSmith-user-group-id pairs; first matching group wins. "
+    "Use pre-created, access-restricted projects in Robin's tracing workspace, and deploy "
+    "an MDA runtime that routes its runs' traces before enabling this.",
     validate=lambda var: all(
-        re.fullmatch(r"[a-z_]{1,49}\s*:\s*[^:\s]+", pair, re.IGNORECASE | re.ASCII) is not None
-        for pair in var.get_list()
+        re.fullmatch(r"[^\s,]+:[^:\s,]+", pair) is not None for pair in var.get_list()
     ),
-)
-TRACE_TEAM_GROUPS = tuple(
-    (f"owner_ls_group_{name.strip().lower()}", group_id.strip())
-    for name, group_id in (pair.split(":", 1) for pair in TRACE_TEAM_GROUPS_VAR.get_list())
 )
 
 # --- LangSmith and LangGraph -------------------------------------------------------
@@ -228,6 +225,12 @@ ENV.var(
     "Repositories are private to the LangSmith workspace, not each person.",
 )
 ENV.var(
+    "ROBIN_ORG_SKILLS_HUB_PREFIX",
+    "Overrides the Context Hub repository prefix for organization skills only; defaults to "
+    "the prefix resolved from ROBIN_SKILLS_HUB_PREFIX and OPENSWE_ENV. Robin treats an "
+    "overridden organization skills repository as read-only outside production.",
+)
+ENV.var(
     "MDA_DEPLOYMENT_ID",
     "LangSmith deployment id of the deployment at MDA_RUNTIME_URL (its "
     "LANGSMITH_HOST_PROJECT_ID, shown as Deployment ID in the Deploy MDA workflow summary). "
@@ -255,6 +258,14 @@ ENV.var(
     "still being opened, bound to its thread and given its proxy config; its first tool call "
     "waits for those. Defaults to true; false has every run open its sandbox before it prepares.",
     default="true",
+)
+ENV.var(
+    "MDA_TENANT_SCOPED_THREADS",
+    "Whether the backend creates its new threads on MDA scoped to the caller's workspace, or "
+    "Robin's sign-in workspace when no caller names one, through MDA's trusted-backend "
+    "ingress (MDA_SERVICE_SECRET), so their runs act as the person who sent them. The thread "
+    "index records each thread's tenant. Needs an MDA deployment that accepts "
+    "`x-mda-tenant-id`. Threads already scoped stay scoped when it is off; off by default.",
 )
 ENV.var(
     "TOOL_MODE_EXPERIMENT",
@@ -451,6 +462,14 @@ ENV.var(
     "the dashboard (bundled build or DASHBOARD_DEV_SERVER_URL).",
 )
 ENV.var(
+    "DASHBOARD_LINK_BASE_URL",
+    "Base URL of the dashboard links Robin sends (Slack, GitHub, notifications), when another "
+    "frontend serves the same routes, e.g. https://smith.langchain.com/o/<workspace>/robin for "
+    "Robin in LangSmith; defaults to DASHBOARD_BASE_URL, which keeps serving sign-in, CORS and "
+    "the desktop app. A browser opening these links must have its origin in "
+    "DASHBOARD_ALLOWED_ORIGINS.",
+)
+ENV.var(
     "SANDBOX_PUBLIC_BASE_URL",
     "Public HTTPS URL sandboxes reach the backend through, for its proxy callback and tool "
     "channel; defaults to DASHBOARD_API_BASE_URL. Use the ngrok URL when the backend runs on "
@@ -499,6 +518,12 @@ ENV.var(
     default="https://api.smith.langchain.com",
 )
 ENV.var(
+    "ROBIN_GATEWAY_AGENT_ID",
+    "This deployment's LangSmith agent id, which picks a person's Robin budget out of the "
+    "gateway spend caps on Robin's usage page; production's agent when OPENSWE_ENV is "
+    "`production`, and no Robin budget elsewhere unless set.",
+)
+ENV.var(
     "LANGSMITH_OAUTH_CLIENT_ID",
     "Confidential OAuth application registered in the LangSmith organization (Settings > "
     "OAuth applications) for personal LangSmith connections. Unset hides the connection.",
@@ -524,18 +549,6 @@ ENV.var(
     "LangSmith Managed Tools profile whose credentials LMT_BOT_KIT_ID runs with, called with "
     "LANGSMITH_API_KEY (needs workspaces:credentials:use). Unset leaves managed tools out of "
     "runs outside private threads.",
-)
-ENV.var(
-    "LMT_BOT_ALERT_ONLY_TOOLS",
-    "Comma-separated prefixes of LMT_BOT_KIT_ID tool names, server name first "
-    "(homebase_bot_data_planes_), whose tools load only in a run LMT_BOT_ALERT_TRIGGERS names. "
-    "They act as Robin, so anyone who can mention Robin could otherwise use them.",
-    default="homebase_bot_data_planes_",
-)
-ENV.var(
-    "LMT_BOT_ALERT_TRIGGERS",
-    "Comma-separated <channel_id>:<bot_id> pairs: an allowed Slack bot's own thread in that "
-    "channel, with no person in the run, may use LMT_BOT_ALERT_ONLY_TOOLS. Unset, no run may.",
 )
 ENV.var(
     "LMT_TENANT_ID",
@@ -626,6 +639,24 @@ ENV.var(
     "DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS", "Seconds after stop before deletion; 0 disables."
 )
 ENV.var("SANDBOX_EXECUTE_CLIENT_GRACE_SECONDS", "Client-side grace past a command's own timeout.")
+ENV.var(
+    "LANGSMITH_SANDBOX_ENDPOINT",
+    "LangSmith API endpoint whose sandboxes the backend creates and opens, and whose keys it "
+    "verifies sandbox proxy callbacks with; defaults to LANGSMITH_ENDPOINT. Set it, with "
+    "LANGSMITH_SANDBOX_API_KEY, to run sandboxes in a hosted LangSmith while people sign in "
+    "to another, such as a local one.",
+)
+ENV.var(
+    "LANGSMITH_SANDBOX_API_KEY",
+    "LangSmith API key for the sandboxes at LANGSMITH_SANDBOX_ENDPOINT; defaults to "
+    "LANGSMITH_API_KEY.",
+    secret=True,
+)
+ENV.var(
+    "LANGSMITH_SANDBOX_WORKSPACE_ID",
+    "LangSmith workspace for the sandboxes at LANGSMITH_SANDBOX_ENDPOINT; without it, sandbox "
+    "calls go to LANGSMITH_SANDBOX_API_KEY's own workspace.",
+)
 ENV.var(
     "EXECUTION_SNAPSHOT_PREFIX",
     "Prefix for execution image snapshot names.",

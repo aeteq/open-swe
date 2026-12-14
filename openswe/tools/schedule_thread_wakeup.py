@@ -19,12 +19,11 @@ from openswe.dispatch import (
     prepare_run_config,
 )
 from openswe.input_messages import RunInput, build_run_input
-from openswe.jobs import queue
+from openswe.jobs import WAKE_THREAD_JOB, queue
 from openswe.prompts import prompt
 from openswe.run_config import RunConfig
 from openswe.slack.client import get_active_slack_thread
 from openswe.threads.wake_budget import THREAD_WAKEUPS
-from openswe.utils.thread_ops import langgraph_url
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +37,10 @@ _run_config = TypeAdapter(WakeupRunConfig)
 _run_input = TypeAdapter(RunInput)
 
 _AGENT_ASSISTANT_ID = "agent"
-_MIN_DELAY_SECONDS = 60
-_MAX_DELAY_SECONDS = 86_400
+_MAX_WAKEUP_DAYS = 30
+_MAX_DELAY_MINUTES = _MAX_WAKEUP_DAYS * 24 * 60
 _END_TIME_PADDING_SECONDS = 90
 
-WAKEUP_KIND = "thread_wakeup"
-WAKE_THREAD_JOB = "thread_wakeup"
 _WAKEUP_SENDER_ID = "system:thread-wakeup"
 _WAKEUP_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _PURGE_PAGE_SIZE = 100
@@ -87,7 +84,7 @@ async def find_expired_wakeup_cron_ids(client: Any, *, now: datetime) -> list[st
     offset = 0
     while True:
         page = await client.crons.search(
-            metadata={"kind": WAKEUP_KIND},
+            metadata={"kind": WAKE_THREAD_JOB},
             limit=_PURGE_PAGE_SIZE,
             offset=offset,
         )
@@ -122,15 +119,15 @@ async def purge_expired_wakeup_crons(client: Any, *, now: datetime) -> int:
 
 
 async def cancel_thread_wakeups(thread_id: str) -> None:
-    await queue.cancel_matching({"kind": WAKEUP_KIND, "thread_id": thread_id})
+    await queue.cancel_matching({"kind": WAKE_THREAD_JOB, "thread_id": thread_id})
     # Wakeups scheduled before the job queue are Agent Server crons.
-    client = get_client(url=langgraph_url())
+    client = get_client()
     cron_ids: list[str] = []
     offset = 0
     while True:
         page = await client.crons.search(
             thread_id=thread_id,
-            metadata={"kind": WAKEUP_KIND},
+            metadata={"kind": WAKE_THREAD_JOB},
             limit=_PURGE_PAGE_SIZE,
             offset=offset,
         )
@@ -148,7 +145,7 @@ async def cancel_thread_wakeups(thread_id: str) -> None:
 async def _purge_expired_wakeups_best_effort() -> None:
     """Opportunistically purge expired wakeup crons; never raises."""
     try:
-        client = get_client(url=langgraph_url())
+        client = get_client()
         deleted = await purge_expired_wakeup_crons(client, now=datetime.now(UTC))
         if deleted:
             logger.info("Purged %d expired thread_wakeup cron(s)", deleted)
@@ -161,7 +158,7 @@ async def _schedule_wakeup(
 ) -> dict[str, Any]:
     run_config = prepare_run_config(
         {"configurable": configurable},
-        {"kind": WAKEUP_KIND, "thread_id": thread_id},
+        {"kind": WAKE_THREAD_JOB, "thread_id": thread_id},
     )
     run_input = build_run_input(
         prompt,
@@ -187,7 +184,7 @@ async def _schedule_wakeup(
             }
         ),
         due_at=fire_time,
-        metadata={"kind": WAKEUP_KIND, "thread_id": thread_id},
+        metadata={"kind": WAKE_THREAD_JOB, "thread_id": thread_id},
     )
     return {
         "success": True,
@@ -230,7 +227,7 @@ async def run_thread_wakeup(
         _object(payload.get("metadata")),
         source="wakeup",
     )
-    run = await get_client(url=langgraph_url()).runs.create(
+    run = await get_client().runs.create(
         thread_id,
         _AGENT_ASSISTANT_ID,
         # ty does not match a TypedDict against the SDK's TypedDict-like protocol.
@@ -245,23 +242,42 @@ async def run_thread_wakeup(
     return run["run_id"]
 
 
-async def schedule_thread_wakeup(delay_minutes: int, prompt: str | None = None) -> dict[str, Any]:
-    """Implement the `schedule_thread_wakeup` tool."""
-    if not isinstance(delay_minutes, int) or delay_minutes < 1:
-        return {"success": False, "error": "delay_minutes must be a positive integer (>= 1)"}
-    delay_seconds = delay_minutes * 60
-    if delay_seconds < _MIN_DELAY_SECONDS:
-        return {"success": False, "error": "delay must be at least 1 minute"}
-    if delay_seconds > _MAX_DELAY_SECONDS:
-        return {"success": False, "error": "delay must be at most 1440 minutes (24 hours)"}
+async def schedule_thread_wakeup(
+    delay_minutes: int | None = None, prompt: str | None = None, *, wake_at: str | None = None
+) -> dict[str, Any]:
+    """Schedule a one-shot wakeup after a delay or at a future timestamp."""
+    if (delay_minutes is None) == (wake_at is None):
+        return {"success": False, "error": "Specify exactly one of delay_minutes or wake_at"}
+
+    now = datetime.now(UTC)
+    if delay_minutes is not None:
+        if type(delay_minutes) is not int or not 1 <= delay_minutes <= _MAX_DELAY_MINUTES:
+            return {
+                "success": False,
+                "error": f"delay_minutes must be an integer from 1 to {_MAX_DELAY_MINUTES}",
+            }
+        due_at = now + timedelta(minutes=delay_minutes)
+    else:
+        parsed = _parse_iso(wake_at)
+        if parsed is None or parsed.tzinfo is None:
+            return {
+                "success": False,
+                "error": "wake_at must be an ISO 8601 timestamp with a UTC offset",
+            }
+        if not now < parsed <= now + timedelta(days=_MAX_WAKEUP_DAYS):
+            return {
+                "success": False,
+                "error": f"wake_at must be in the next {_MAX_WAKEUP_DAYS} days",
+            }
+        due_at = parsed.astimezone(UTC)
+    fire_time = _ceil_to_next_minute(due_at)
 
     cfg = RunConfig.from_runtime()
     thread_id = cfg.thread_id
     if not thread_id:
         return {"success": False, "error": "No thread_id in current run config"}
 
-    client = get_client(url=langgraph_url())
-    fire_time = _ceil_to_next_minute(datetime.now(UTC) + timedelta(seconds=delay_seconds))
+    client = get_client()
     wakeup_prompt = (
         prompt.strip() if isinstance(prompt, str) and prompt.strip() else _DEFAULT_WAKEUP_PROMPT
     )

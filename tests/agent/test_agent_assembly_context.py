@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from langgraph.graph.state import RunnableConfig
 
+from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.agent_api.tokens import AGENT_TURN_KEY, AgentTurnSettings
 from openswe.dashboard.settings import Settings
 from openswe.mcp.runtime import MCPTools
@@ -67,7 +68,7 @@ async def test_public_agent_excludes_personal_skills_and_tools(saved_thread_scop
             "read_user_settings",
         }
     )
-    mcps.assert_awaited_once_with(None, unattended=False)
+    assert mcps.await_args is not None and mcps.await_args.args == (None,)
 
 
 async def test_runtime_resolves_personal_authority_from_the_run_token(
@@ -194,7 +195,7 @@ async def _agent_catalog(
             or Settings(
                 {
                     **_MODEL_DEFAULTS,
-                    "default_agent_routing_fast_model": TestModels.GOOGLE,
+                    "default_agent_routing_fast_model": TestModels.FIREWORKS,
                     "default_agent_routing_fast_reasoning_effort": "low",
                     "default_agent_routing_balanced_model": TestModels.DEFAULT,
                     "default_agent_routing_balanced_reasoning_effort": TestModels.DEFAULT_EFFORT,
@@ -232,6 +233,29 @@ def _models(agent: dict[str, object]) -> SurfaceModels:
 
 def _main_model(agent: dict[str, object]) -> ModelChoice:
     return _models(agent).main
+
+
+@pytest.mark.asyncio
+async def test_followup_keeps_disabled_thread_choice() -> None:
+    saved = {"model_id": "google_genai:gemini-4-carbon", "effort": "high"}
+    await index.create("thread-ctx", runtime="mda", metadata={"agent_settings": saved})
+    agent = await _agent_catalog(thread_settings=saved)
+    assert _main_model(agent).model_id != saved["model_id"]
+    thread = await index.get("thread-ctx")
+    assert thread and thread.metadata["agent_settings"] == saved
+
+    config = _base_config()
+    config["configurable"].update(
+        agent_model_id=TestModels.PERFORMANCE,
+        agent_effort="high",
+        model_selection="explicit",
+        model_selection_changed=True,
+    )
+    await _agent_catalog(config, thread_settings=saved)
+    switched = await index.get("thread-ctx")
+    assert switched and isinstance(snapshot := switched.metadata["agent_settings"], dict)
+    followup = await _agent_catalog(thread_settings=snapshot)
+    assert _main_model(followup).model_id == TestModels.PERFORMANCE
 
 
 @pytest.mark.asyncio
@@ -389,18 +413,18 @@ async def test_admin_model_changes_only_affect_new_threads(legacy_thread: bool) 
     snapshot = json.loads(json.dumps(store.call_args.args[2]))
     changed_defaults = Settings(
         {
-            "default_agent_model": TestModels.GOOGLE,
+            "default_agent_model": TestModels.FIREWORKS,
             "default_agent_reasoning_effort": "high",
-            "default_agent_subagent_model": TestModels.GOOGLE,
+            "default_agent_subagent_model": TestModels.FIREWORKS,
             "default_agent_subagent_reasoning_effort": "high",
-            "default_thread_title_model": TestModels.GOOGLE,
+            "default_thread_title_model": TestModels.FIREWORKS,
             "default_thread_title_reasoning_effort": "high",
             "model_routing_enabled": True,
             **{
                 f"default_agent_routing_{tier}_{field}": value
                 for tier in ("fast", "balanced", "performance")
                 for field, value in (
-                    ("model", TestModels.GOOGLE),
+                    ("model", TestModels.FIREWORKS),
                     ("reasoning_effort", "high"),
                 )
             },
@@ -422,7 +446,7 @@ async def test_admin_model_changes_only_affect_new_threads(legacy_thread: bool) 
     assert {
         choice.model_id
         for choice in (fresh_models.main, fresh_models.subagent, *fresh_models.routes.values())
-    } == {TestModels.GOOGLE}
+    } == {TestModels.FIREWORKS}
 
 
 @pytest.mark.parametrize(
@@ -732,6 +756,36 @@ async def test_explicit_breakout_model_survives_startup_and_followup(
         assert prepare._requested_models is None
 
 
+async def test_slack_model_pin_attributes_followups_until_reset_to_auto() -> None:
+    config = _base_config()
+    config["configurable"].update(
+        source="slack",
+        model_selection="explicit",
+        model_selection_changed=True,
+        agent_model_id=TestModels.PERFORMANCE,
+        agent_effort="high",
+    )
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock) as store:
+        await _agent_catalog(config)
+    snapshot = cast(dict[str, object], store.call_args.args[2])
+
+    followup = _base_config()
+    followup["configurable"].update(source="slack")
+    carried = await _agent_catalog(followup, thread_settings=snapshot)
+    assert _main_model(carried).model_id == TestModels.PERFORMANCE
+    assert cast(AgentTurnSettings, carried["turn"]).explicit_model is True
+
+    reset = _base_config()
+    reset["configurable"].update(
+        source="dashboard", model_selection="auto", model_selection_changed=True
+    )
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock) as store:
+        await _agent_catalog(reset, thread_settings=snapshot)
+    snapshot = cast(dict[str, object], store.call_args.args[2])
+    after_reset = await _agent_catalog(followup, thread_settings=snapshot)
+    assert cast(AgentTurnSettings, after_reset["turn"]).explicit_model is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["dashboard", "slack"])
 async def test_requested_model_survives_auto_followups_but_explicit_selection_wins(
@@ -861,6 +915,124 @@ async def test_a_picked_model_is_run_and_recorded(
     followup["configurable"].update(source="dashboard", model_selection="auto")
     followup_agent = await _agent_catalog(followup, thread_settings=snapshot)
     assert _main_model(followup_agent).model_id == TestModels.ALT
+
+
+_PICKED = {"model_selection": "explicit", "agent_model_id": TestModels.ALT, "agent_effort": "high"}
+_PERSON_IN_SLACK = {
+    "source": "slack",
+    "origin": "slack",
+    "slack_thread": {"channel_id": "C1", "triggering_user_id": "U1"},
+}
+_DASHBOARD = {"source": "dashboard", "origin": "dashboard"}
+_SENT = {SENDER_USER_KEY: "user-1"}
+# A person's words reached the run, but no person sent this message: another thread's
+# relay, or Robin replaying a Slack thread to its owner.
+_RELAYED = {"human_input": True}
+
+
+@pytest.mark.parametrize(
+    ("configurable", "run_metadata", "pinned_thread", "falls_back"),
+    [
+        ({**_PERSON_IN_SLACK, **_PICKED}, _SENT, None, False),
+        ({**_DASHBOARD, **_PICKED}, _SENT, None, False),
+        # A later Slack turn names no selection; the thread's pin still holds.
+        (_PERSON_IN_SLACK, _SENT, "picker", False),
+        # Asking for a model in a message pins it as the picker does.
+        (_PERSON_IN_SLACK, _SENT, "message", False),
+        (_PERSON_IN_SLACK, _RELAYED, "message", True),
+        ({**_DASHBOARD, "model_selection": "auto"}, _SENT, None, True),
+        ({**_DASHBOARD, **_PICKED}, _RELAYED, None, True),
+        ({**_PERSON_IN_SLACK, **_PICKED}, _RELAYED, None, True),
+        (
+            {"source": "schedule", "origin": "schedule", "schedule_id": "schedule-1", **_PICKED},
+            _SENT,
+            None,
+            True,
+        ),
+        (
+            {
+                **_PERSON_IN_SLACK,
+                **_PICKED,
+                "slack_thread": {"channel_id": "C1", "triggering_bot_id": "B1"},
+            },
+            _SENT,
+            None,
+            True,
+        ),
+        ({**_PERSON_IN_SLACK, **_PICKED, "origin": "github"}, _SENT, None, True),
+    ],
+)
+async def test_only_a_person_watching_their_pinned_model_goes_without_a_fallback(
+    configurable: dict[str, object],
+    run_metadata: dict[str, object],
+    pinned_thread: str | None,
+    falls_back: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Even a person's own automation runs unwatched.
+    monkeypatch.setattr(
+        AutomationPolicy, "for_schedule", AsyncMock(return_value=AutomationPolicy(None))
+    )
+    config = _base_config()
+    config["configurable"].update(configurable)
+    config["metadata"] = dict(run_metadata)
+    stored: dict[str, object] = {}
+    if pinned_thread == "picker":
+        await index.create("thread-ctx", runtime="mda", metadata={"model_selection": "explicit"})
+    if pinned_thread is not None:
+        stored = {
+            "model_id": TestModels.ALT,
+            "effort": "high",
+            "model_routing_enabled": False,
+            "model_handoff_complete": True,
+        }
+    if pinned_thread == "message":
+        stored["requested_model"] = TestModels.ALT
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock):
+        agent = await _agent_catalog(config, thread_settings=stored)
+
+    assert _models(agent).falls_back is falls_back
+
+
+async def test_a_slack_message_on_a_pinned_model_goes_without_a_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.dispatch import CHANNEL_METADATA_KEY, prepare_durable_run
+    from openswe.threads import runtimes
+    from openswe.users import User
+
+    monkeypatch.setenv("ALLOWED_GITHUB_USERS", "octocat")
+    person = await User.sign_in("github", "1", login="octocat")
+    monkeypatch.setattr(User, "for_identity", AsyncMock(return_value=person))
+    monkeypatch.setattr(runtimes, "remote_run_context", AsyncMock(return_value={}))
+    # As ``slack.channel._prepare_run`` starts a turn: MDA's Slack channel writes the
+    # prompt only once the run has started, so the run's input holds no message yet.
+    run_config = await prepare_durable_run(
+        "agent",
+        {"configurable": {**_PERSON_IN_SLACK, **_PICKED, "thread_id": "thread-ctx"}},
+        {CHANNEL_METADATA_KEY: "slack"},
+        source="slack",
+        origin="slack",
+    )
+    started = await runtimes.MdaRuntime("http://mda.test").run_payload(
+        "thread-ctx",
+        {
+            "assistant_id": "agent",
+            "input": {"messages": []},
+            "config": run_config,
+            "metadata": run_config["metadata"],
+        },
+        thread_metadata={},
+    )
+    metadata = cast(dict[str, object], started["metadata"])
+    assert "human_input" not in metadata
+    config = _base_config()
+    config["configurable"].update(cast(dict[str, object], run_config["configurable"]))
+    config["metadata"] = metadata
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock):
+        agent = await _agent_catalog(config)
+
+    assert _models(agent).falls_back is False
 
 
 @pytest.mark.parametrize("reply_thread_ts", ["", "123.456"])

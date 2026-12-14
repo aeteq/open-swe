@@ -111,7 +111,7 @@ async def manage_baby_sit(
             "error": "GitHub App installation is unavailable for this repository",
         }
     source_installation_id = installation_id
-    if cfg.github_issue and cfg.repo:
+    if (cfg.github_issue is not None or cfg.pr_number is not None) and cfg.repo:
         source_installation_id = await get_github_app_installation_id_for_repo(
             cfg.repo.owner, cfg.repo.name
         )
@@ -133,6 +133,7 @@ async def manage_baby_sit(
         "watch_key": watch.key,
         "pr_url": watch.pr_url,
         "head_sha": watch.head_sha,
-        "poll_schedule": "every 10 minutes",
+        "poll_schedule": "every 30 minutes while CI is pending or failing, hourly once green",
+        "stops_after": "3 days without a push",
         "webhook_first": True,
     }

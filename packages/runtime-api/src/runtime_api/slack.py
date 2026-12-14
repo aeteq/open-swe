@@ -125,6 +125,9 @@ class SlackMessageFacts(BaseModel):
     bot_name: str = ""
     # An untagged reply the agent answers anyway, in a thread only one person talks in.
     solo_followup: bool = False
+    # The project a message's send trace opens in, where the run it starts traces; empty
+    # for the deployment's own.
+    send_trace_project: str = ""
     # Who holds the Slack thread's conversation: MDA's channel, the backend, or nobody yet.
     conversation: Literal["mda", "backend", "new"] = "new"
 
@@ -237,7 +240,7 @@ class SlackTurnStarted(SlackTurnStart):
 
 
 class OptionClick(BaseModel):
-    """One of the agent's option buttons: its label is the person's answer."""
+    """The response carried by the agent's clicked option button."""
 
     kind: Literal["option"] = "option"
     text: str = Field(min_length=1, max_length=4000)

@@ -1,11 +1,12 @@
 """Trusted workflow and repository identity are checked before controller operations."""
 
+import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
-from typing import Literal
+from datetime import UTC, datetime, timedelta
+from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid7
 
@@ -14,15 +15,18 @@ import pytest
 
 from openswe.github.http import GitHubClient, RepoClient
 from openswe.github.merge_file import blob_oid, merge_file
+from openswe.github.metering import MeteredTransport
 from openswe.github.queue import NativeQueueSnapshot
 from openswe.github.repositories import Repository
 from openswe.merge_queue.admission import CheckSource, QueuePolicy
 from openswe.merge_queue.configuration import QueueConfiguration
 from openswe.merge_queue.controller import QueueController
+from openswe.merge_queue.diagnosis import QueueRecovery
+from openswe.merge_queue.dispatch import ConflictRemoval, ConflictRemovalResult
 from openswe.merge_queue.native import NativeQueueRuntime
 from openswe.merge_queue.recovery import RecoveryDecision, RecoveryMember, RecoveryProposal
 from openswe.merge_queue.runtime import QueueJob
-from openswe.merge_queue.store import MergeQueue
+from openswe.merge_queue.store import LeaseLost, MergeQueue
 from openswe.merge_queue.validation_contract import ValidationPolicy
 
 
@@ -77,6 +81,165 @@ def native_response(
             },
         },
     }
+
+
+@pytest.mark.parametrize("prefix", [None, 1])
+async def test_native_squash_proves_head_without_waiting_for_tail(monkeypatch, prefix):
+    response = squash_response()
+    entries = response["mergeQueue"]["entries"]["nodes"]
+    tail = entries[1]["headCommit"]["oid"]
+    attempted = set()
+
+    async def squash_includes(self, sha, *_args, **_kwargs):
+        attempted.add(sha)
+        if sha == tail:
+            await asyncio.Future()
+        return True
+
+    monkeypatch.setattr(RepoClient, "squash_includes", squash_includes)
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(200, json={"data": {"repository": response}})
+        )
+    ) as http:
+        snapshot = (
+            await GitHubClient(http)
+            .repo("acme", "widgets")
+            .native_queue("main", squash_timeout=0.1, proof_prefix=prefix)
+        )
+    assert [[p.number for p in c.members] for c in snapshot.candidates.values()] == [[1]]
+    assert len(snapshot.buildable) == 2
+    assert not any(entry.squash_disproven for entry in snapshot.buildable)
+    assert (tail in attempted) is (prefix is None)
+
+
+@pytest.mark.parametrize("state", ["ready", "paused", "expired", "applying", "unrelated"])
+async def test_native_operator_removal_forwards_without_inspecting_candidate(monkeypatch, state):
+    queue = MagicMock(
+        spec=MergeQueue,
+        id=uuid7(),
+        bound_routing_id=uuid7(),
+        paused=state == "paused",
+        mode="native",
+    )
+    monkeypatch.setattr(MergeQueue, "load", AsyncMock(return_value=queue))
+    repo = Mock(spec=RepoClient)
+    dispatch = Mock(remove_conflict=AsyncMock(return_value=None))
+    worker = NativeQueueRuntime(queue.id, 42, Mock(), dispatcher=dispatch)
+    now = datetime.now(UTC)
+    request = ConflictRemoval(
+        reason="operator",
+        evidence="Candidate construction is stalled on this entry.",
+        repository_id=42,
+        entry_id="entry-42",
+        number=42,
+        head_sha="a" * 40,
+        enqueued_at=now,
+        expires_at=now + timedelta(minutes=-1 if state == "expired" else 5),
+    )
+
+    queue.pending_native_recovery.return_value = (
+        Mock(status="applying", members=[Mock(number=42 if state == "applying" else 43)])
+        if state in {"applying", "unrelated"}
+        else None
+    )
+    payload = QueueJob(queue_id=queue.id, routing_id=queue.bound_routing_id, conflict=request)
+    if state == "applying":
+        with pytest.raises(LeaseLost, match="waiting for deferral settlement"):
+            await worker._reconcile(queue, repo, payload)
+        dispatch.remove_conflict.assert_not_awaited()
+        queue.pending_native_recovery.return_value = None
+
+    await worker._reconcile(queue, repo, payload)
+
+    receipt_only = state in {"paused", "expired"}
+    dispatch.remove_conflict.assert_awaited_once_with(
+        request.model_copy(update={"receipt_only": receipt_only})
+    )
+    assert queue.native_publication.called is not receipt_only
+    repo.native_queue.assert_not_called()
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+async def test_native_draft_entry_is_scheduled_for_removal(monkeypatch, stacked):
+    from openswe.jobs import queue as jobs
+
+    response = native_response((1, 2))
+    pull = response["mergeQueue"]["entries"]["nodes"][0]["pullRequest"]
+    pull["isDraft"] = True
+    if stacked:
+        pull.update(baseRefName="lower-pr", stack={"baseRefName": "main"})
+    queue = MagicMock(
+        spec=MergeQueue, id=uuid7(), bound_routing_id=uuid7(), paused=False, target_branch="main"
+    )
+    schedule = AsyncMock()
+    monkeypatch.setattr(jobs, "schedule", schedule)
+    worker = NativeQueueRuntime(queue.id, 42, Mock())
+
+    await worker._schedule_conflict(queue, NativeQueueSnapshot.model_validate(response), Mock())
+
+    requests = [QueueJob.model_validate(call.args[1]).conflict for call in schedule.await_args_list]
+    assert [(request.number, request.reason) for request in requests] == [(1, "draft")]
+
+
+@pytest.mark.parametrize(
+    "numbers,mergeable,main,base,expected",
+    [
+        ((2,), "CONFLICTING", "b", "b", "main"),
+        ((1, 2), "MERGEABLE", "a", "a", "queue"),
+        ((2,), "MERGEABLE", "a", "a", None),
+        ((1, 2), "UNKNOWN", "a", "a", None),
+        ((1, 2), "MERGEABLE", "b", "a", None),
+        ((), "UNKNOWN", "b", "b", None),
+    ],
+)
+async def test_native_unmergeable_notice_uses_dequeue_snapshot(
+    monkeypatch, numbers, mergeable, main, base, expected
+):
+    response = native_response(numbers, main=main * 40)
+    if numbers:
+        entry = response["mergeQueue"]["entries"]["nodes"][-1]
+        entry.update(state="UNMERGEABLE", headCommit=None)
+        entry["pullRequest"].update(mergeable=mergeable, baseRefOid=base * 40)
+    queue = MagicMock(
+        spec=MergeQueue,
+        id=uuid7(),
+        bound_routing_id=uuid7(),
+        paused=False,
+        target_branch="main",
+        mode="native",
+    )
+    monkeypatch.setattr(MergeQueue, "load", AsyncMock(return_value=queue))
+    monkeypatch.setattr(QueueRecovery, "reconcile", AsyncMock())
+    notify = AsyncMock()
+    monkeypatch.setattr(QueueRecovery, "notify_conflict", notify)
+    repo = Mock(spec=RepoClient)
+    repo.native_queue.return_value = NativeQueueSnapshot.model_validate(response)
+    member = RecoveryMember(entry_id="entry-2", number=2, head_sha=f"{2:040x}")
+    result = ConflictRemovalResult(removed=member)
+    dispatch = Mock(remove_conflict=AsyncMock(return_value=result))
+    worker = NativeQueueRuntime(queue.id, 42, Mock(), config=Mock(), dispatcher=dispatch)
+    now = datetime.now(UTC)
+    request = ConflictRemoval(
+        **member.model_dump(),
+        reason="unmergeable",
+        repository_id=42,
+        main_sha="a" * 40,
+        enqueued_at=now,
+        expires_at=now + timedelta(minutes=5),
+    )
+    payload = QueueJob(
+        queue_id=queue.id,
+        routing_id=queue.bound_routing_id,
+        conflict=request,
+        conflict_source="queue",
+    )
+
+    await worker._reconcile(queue, repo, payload)
+
+    notify.assert_awaited_once_with(
+        request, result, enqueue_event_id=None, conflict_source=expected
+    )
 
 
 @pytest.mark.parametrize("unresolved,more", [(False, False), (True, False), (False, True)])
@@ -379,9 +542,7 @@ def squash_response(numbers: tuple[int, ...] = (1, 2), main: str = "a" * 40) -> 
     ],
 )
 async def test_native_squash_candidates_need_a_content_proof(fault: str | None) -> None:
-    from openswe.github import http as github_http
 
-    github_http._squash_proofs.clear()
     response = squash_response()
     entries = response["mergeQueue"]["entries"]["nodes"]
     squashes = [entry["headCommit"]["oid"] for entry in entries]
@@ -447,7 +608,10 @@ async def test_native_squash_candidates_need_a_content_proof(fault: str | None) 
             listed.append({"name": "pr9.py", "oid": "extra", "mode": 33188})
         return {"__typename": "Tree", "entries": listed}
 
+    callers: set[str] = set()
+
     def respond(request: httpx2.Request) -> httpx2.Response:
+        callers.add(MeteredTransport.caller())
         if "/git/blobs/" in request.url.path:
             return httpx2.Response(200, content=blobs[request.url.path.rsplit("/", 1)[1]])
         if request.url.path == "/graphql":
@@ -469,10 +633,14 @@ async def test_native_squash_candidates_need_a_content_proof(fault: str | None) 
         assert "/compare/" in request.url.path
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "b" * 40}, "files": []})
 
+    # The proofs fan out into tasks; their GitHub calls still name the code that read the queue.
+    reader: dict[str, object] = {"__name__": "openswe.fake.queue"}
+    exec("async def read(repo):\n    return await repo.native_queue('main')", reader)
+    read = cast(Callable[[RepoClient], Awaitable[NativeQueueSnapshot]], reader["read"])
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http:
-        repo = GitHubClient(http).repo("acme", "widgets")
-        snapshot = await repo.native_queue("main")
+        snapshot = await read(GitHubClient(http).repo("acme", "widgets"))
 
+    assert callers == {"openswe.fake.queue.read"}
     members = [[p.number for p in c.members] for c in snapshot.candidates.values()]
     expected = {None: [[1], [1, 2]], "merged": [[1], [1, 2]], "second": [[1]]}.get(fault, [])
     assert members == expected
@@ -569,7 +737,6 @@ async def test_squash_proofs_walk_the_whole_tree(
 ) -> None:
     from openswe.github import http as github_http
 
-    github_http._squash_proofs.clear()
     file, folder = 0o100644, 0o040000
     if fault == "deep":
         monkeypatch.setattr(github_http, "_SQUASH_DIRECTORIES", 2)
@@ -597,9 +764,7 @@ async def test_squash_proofs_walk_the_whole_tree(
 @pytest.mark.parametrize("change", ["added", "emptied"])
 @pytest.mark.parametrize("correct", [True, False])
 async def test_squash_proofs_merge_directories_one_side_lacks(change: str, correct: bool) -> None:
-    from openswe.github import http as github_http
 
-    github_http._squash_proofs.clear()
     file, folder = 0o100644, 0o040000
 
     def revision(*files: str) -> dict[str, dict[str, tuple[str, int]]]:
@@ -628,9 +793,7 @@ async def test_squash_proofs_merge_directories_one_side_lacks(change: str, corre
 
 
 async def test_an_unanswerable_squash_proof_holds_only_its_own_entry() -> None:
-    from openswe.github import http as github_http
 
-    github_http._squash_proofs.clear()
     response = squash_response()
     squashes = [entry["headCommit"]["oid"] for entry in response["mergeQueue"]["entries"]["nodes"]]
 
@@ -655,9 +818,6 @@ async def test_an_unanswerable_squash_proof_holds_only_its_own_entry() -> None:
 
 
 async def test_squash_proofs_are_reused_only_by_the_same_credential() -> None:
-    from openswe.github import http as github_http
-
-    github_http._squash_proofs.clear()
     seen: list[str] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -668,45 +828,58 @@ async def test_squash_proofs_are_reused_only_by_the_same_credential() -> None:
             return httpx2.Response(200, json={"data": {"repository": trees}})
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "f" * 40}, "files": []})
 
-    for token in ("one", "one", "two"):
+    # An installation's rotated token reuses its proofs; another installation or token doesn't.
+    credentials = [
+        ("one", None),
+        ("one", None),
+        ("two", None),
+        ("ghs_first", 7),
+        ("ghs_rotated", 7),
+        ("ghs_other", 8),
+        ("ghu_person", 7),
+    ]
+    for token, installation in credentials:
         async with httpx2.AsyncClient(
             transport=httpx2.MockTransport(respond), headers={"Authorization": f"Bearer {token}"}
         ) as http:
-            repo = GitHubClient(http).repo("acme", "widgets")
+            repo = GitHubClient(http, installation_id=installation).repo("acme", "widgets")
             assert await repo.squash_includes("c" * 40, "a" * 40, "d" * 40)
 
-    assert seen == ["Bearer one"] * 2 + ["Bearer two"] * 2
+    proved_with = [
+        f"Bearer {token}" for token in ("one", "two", "ghs_first", "ghs_other", "ghu_person")
+    ]
+    assert seen == [header for header in proved_with for _ in range(2)]
 
 
 @pytest.mark.parametrize("warmup_fails", [False, True])
-async def test_reconcile_proves_squashes_before_claiming_the_queue(
-    monkeypatch, warmup_fails: bool
+async def test_only_lease_holder_warms_proofs_and_reconciles_a_fresh_snapshot(
+    monkeypatch: pytest.MonkeyPatch, warmup_fails: bool
 ) -> None:
     response = squash_response((622 if warmup_fails else 621,))
     entry = response["mergeQueue"]["entries"]["nodes"][0]
-    held = False
     queue = Mock(spec=MergeQueue, id=uuid7(), mode="native", target_branch="main")
-
-    async def claim(*args, **kwargs):
-        nonlocal held
-        held = True
-        entry["pullRequest"]["mergeable"] = "MERGEABLE"
-        return Mock()
-
-    queue.claim.side_effect = claim
+    queue.claim.side_effect = [Mock(), None]
     monkeypatch.setattr(MergeQueue, "load", AsyncMock(return_value=queue))
+    snapshot_reads = 0
+    proof_reads = 0
+    payload = QueueJob(queue_id=queue.id, routing_id=uuid7())
 
-    def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal snapshot_reads, proof_reads
         if request.url.path == "/graphql":
             data = json.loads(request.content)
             if "mergeQueue" in data["query"]:
-                if warmup_fails and not held:
-                    return httpx2.Response(200, json={"errors": [{"message": "unavailable"}]})
-                return httpx2.Response(200, json={"data": {"repository": response}})
-            assert held is warmup_fails
+                snapshot_reads += 1
+                snapshot = httpx2.Response(200, json={"data": {"repository": response}})
+                if snapshot_reads == 1:
+                    await contender.reconcile(payload)
+                    entry["pullRequest"]["mergeable"] = "MERGEABLE"
+                    if warmup_fails:
+                        return httpx2.Response(200, json={"errors": [{"message": "unavailable"}]})
+                return snapshot
             trees = {f"t{k[1:]}": None for k in data["variables"] if k.startswith("e")}
             return httpx2.Response(200, json={"data": {"repository": trees}})
-        assert held is warmup_fails
+        proof_reads += 1
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "f" * 40}, "files": []})
 
     @asynccontextmanager
@@ -715,7 +888,12 @@ async def test_reconcile_proves_squashes_before_claiming_the_queue(
             yield GitHubClient(http).repo("acme", "widgets")
 
     runtime = NativeQueueRuntime(queue.id, 42, open_repo)
-    await runtime.reconcile(QueueJob(queue_id=queue.id, routing_id=uuid7()))
+    contender = NativeQueueRuntime(queue.id, 42, open_repo)
+    await runtime.reconcile(payload)
+
+    assert snapshot_reads == 2
+    assert proof_reads == 1
+    queue.record_native_snapshot.assert_awaited_once()
     snapshot = queue.record_native_snapshot.await_args.args[0]
     assert len(snapshot.candidates) == 1
     assert snapshot.buildable[0].pull.mergeable == "MERGEABLE"
@@ -800,7 +978,6 @@ async def test_git_failures_leave_squash_proofs_to_retry(monkeypatch) -> None:
         return await merge_file(base, ours, theirs)
 
     monkeypatch.setattr(github_http, "merge_file", flaky)
-    github_http._squash_proofs.clear()
     base = b"".join(f"line {i}\n".encode() for i in range(8))
     main, head = b"main\n" + base[7:], base[:-7] + b"head\n"
     merged = await merge_file(base, main, head)

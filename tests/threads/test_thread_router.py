@@ -2,12 +2,14 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import httpx2
 import pytest
+from langgraph_sdk.errors import NotFoundError
 from managed_deepagents import CredentialStoreError
 from managed_deepagents._agent_auth import AgentAuthContext, ResolvePrincipalIdentity
 from pydantic import JsonValue
@@ -16,6 +18,8 @@ from starlette.types import Message, Receive, Scope, Send
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY
 from openswe.agent_api.runs import run_config
 from openswe.agent_api.tokens import RemoteRun, sign_runtime_token, verify_runtime_token
+from openswe.dashboard.langsmith_login import LangSmithLogin
+from openswe.tasks.schemas import ThreadMetadata
 from openswe.threads import index, proxy, router, runtimes, store
 from openswe.threads.index import Runtime, ThreadStatus
 from openswe.threads.local_writes import LocalAgentServerWriteError
@@ -48,28 +52,11 @@ AS_THE_PERSON = {
 }
 
 
-class _Http:
-    def __init__(self, threads: _Threads) -> None:
-        self._threads = threads
-
-    async def post(self, path: str, *, json: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        source = path.split("/")[2]
-        copy_id = f"{source[:-4]}copy"
-        self._threads.threads[copy_id] = {**self._threads.threads[source], "thread_id": copy_id}
-        return self._threads.threads[copy_id]
-
-
-class _Client:
-    def __init__(self, threads: _Threads) -> None:
-        self.http = _Http(threads)
-
-
 class _Threads:
     """One runtime's threads, as the router copies them."""
 
     def __init__(self, *, sealed: bool = False) -> None:
         self.threads: dict[str, dict[str, JsonValue]] = {}
-        self.client = _Client(self)
         self.reachable = True
         # The local Agent Server, which refuses every create as the sealed one does.
         self.sealed = sealed
@@ -112,6 +99,11 @@ class _Threads:
                 "updated_at": now,
             },
         )
+
+    async def copy(self, thread_id: str) -> dict[str, JsonValue]:
+        copy_id = f"{thread_id[:-4]}copy"
+        self.threads[copy_id] = {**self.threads[thread_id], "thread_id": copy_id}
+        return self.threads[copy_id]
 
     async def update(self, thread_id: str, metadata: Mapping[str, JsonValue]) -> None:
         thread = self.threads[thread_id]
@@ -176,8 +168,13 @@ class _Harness:
             ),
         )
 
+        # Whether MDA lacks the thread, as when it swept it or never got it.
+        self.lost_on_mda = False
+
         def mda_reads(request: httpx2.Request) -> httpx2.Response:
             self.read.append((request.method, request.url.path))
+            if self.lost_on_mda:
+                return httpx2.Response(404, json={"detail": "Thread not found"})
             if (request.method, request.url.path) == ("GET", f"/threads/{THREAD}"):
                 return httpx2.Response(200, json={"metadata": {"owner": CHANNEL_OWNER}})
             return httpx2.Response(200, json={})
@@ -383,6 +380,121 @@ async def test_a_run_goes_to_mda_and_marks_the_thread_busy(
     assert path == f"/threads/{THREAD}/runs" and sent["assistant_id"] == "open-swe"
     # The index has the thread, so MDA makes its copy if it swept or never got one.
     assert sent["if_not_exists"] == "create"
+
+
+async def test_a_read_of_a_thread_mda_wont_make_is_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _Harness(monkeypatch)
+    await index.create(THREAD, runtime="mda", metadata={"owner_login": "ada"})
+    harness.lost_on_mda = True
+    request = httpx.Request("POST", "http://mda.test/threads")
+    missing = NotFoundError(
+        "thread not found", response=httpx.Response(404, request=request), body=None
+    )
+    monkeypatch.setattr(
+        harness.runtimes.mda_runtime, "ensure_remote_thread", AsyncMock(side_effect=missing)
+    )
+
+    status, body = await harness.request("GET", f"/threads/{THREAD}/runs?limit=1")
+
+    assert (status, body) == (404, {"detail": f"Thread {THREAD} not found"})
+    assert harness.read == [("GET", f"/threads/{THREAD}/runs")]
+
+
+@pytest.mark.parametrize(
+    ("lost", "remembered"),
+    [
+        (False, True),
+        # As after a restart, before this process has made or seen the thread on MDA.
+        (True, False),
+        # MDA swept a thread this process made there.
+        (True, True),
+    ],
+)
+async def test_a_read_asks_mda_to_make_the_thread_only_once_it_answered_it_lacks_it(
+    monkeypatch: pytest.MonkeyPatch, lost: bool, remembered: bool
+) -> None:
+    harness = _Harness(monkeypatch)
+    await index.create(THREAD, runtime="mda", metadata={"owner_login": "ada"})
+    if not remembered:
+        harness.runtimes.mda_runtime._mda_threads.discard(THREAD)
+    harness.lost_on_mda = lost
+
+    async def make(**_: object) -> dict[str, JsonValue]:
+        harness.lost_on_mda = False
+        return {}
+
+    create = AsyncMock(side_effect=make)
+    sdk = SimpleNamespace(threads=SimpleNamespace(create=create))
+    monkeypatch.setattr(runtimes.MdaRuntime, "sdk", lambda self: sdk)
+
+    status, body = await harness.request("GET", f"/threads/{THREAD}/runs?limit=1")
+
+    assert (status, body) == (200, {})
+    assert harness.read == [("GET", f"/threads/{THREAD}/runs")] * (2 if lost else 1)
+    assert create.await_count == (1 if lost else 0)
+
+
+async def test_a_run_its_thread_may_not_start_is_forbidden(
+    monkeypatch: pytest.MonkeyPatch, secret: None
+) -> None:
+    harness = _Harness(monkeypatch)
+    await index.create(THREAD, runtime="mda", metadata={"owner_login": "ada"})
+
+    async def cancelled() -> None:
+        raise PermissionError("This worker was cancelled; create a new worker for further work")
+
+    harness.while_starting = cancelled
+    run = {"assistant_id": "agent", "input": {}, "config": {"configurable": {}}}
+
+    status, body = await harness.request("POST", f"/threads/{THREAD}/runs", run)
+
+    assert status == 403
+    assert body == {"detail": "This worker was cancelled; create a new worker for further work"}
+    assert harness.forwarded == []
+
+
+@pytest.mark.parametrize("available", [True, False])
+async def test_trace_project_uses_the_stored_owner_and_falls_back_without_the_project(
+    monkeypatch: pytest.MonkeyPatch, secret: None, available: bool
+) -> None:
+    harness = _Harness(monkeypatch)
+    await index.create(
+        THREAD, runtime="mda", metadata={"owner_type": "user", "owner_user_id": USER_ID}
+    )
+    monkeypatch.setenv("ROBIN_TRACE_PROJECT_GROUPS", "restricted:group-1,other:group-2")
+    owner = SimpleNamespace(
+        identities=[SimpleNamespace(provider="langsmith", external_id="ls-ada")]
+    )
+    monkeypatch.setattr(ThreadMetadata, "owner", AsyncMock(return_value=owner))
+    groups = AsyncMock(return_value={"group-1", "group-2"})
+    monkeypatch.setattr(LangSmithLogin, "user_group_ids", groups)
+    monkeypatch.setattr(
+        runtimes,
+        "resolve_project_id_by_name",
+        AsyncMock(return_value="project-id" if available else None),
+    )
+    status, _ = await harness.request(
+        "POST",
+        f"/threads/{THREAD}/runs",
+        {
+            "assistant_id": "agent",
+            "metadata": {"robin_trace_project": "forged", "owner_ls_group_old": True},
+            "langsmith_tracer": {"project_name": "forged"},
+        },
+    )
+    groups.assert_awaited_once_with(owner, "ls-ada")
+    # A project LangSmith doesn't have never stops the run: it traces by default.
+    assert status == 200
+    [(_, sent)] = harness.forwarded
+    assert "langsmith_tracer" not in sent
+    assert isinstance(context := sent["context"], dict)
+    assert context["__trace_project"] == ("restricted" if available else None)
+    assert isinstance(metadata := sent["metadata"], dict)
+    assert metadata["owner_ls_user_id"] == "ls-ada"
+    assert metadata.get("robin_trace_project") == ("restricted" if available else None)
+    assert "owner_ls_group_old" not in metadata
 
 
 @pytest.mark.parametrize("backend", [False, True], ids=["rest", "backend"])
@@ -926,21 +1038,19 @@ async def test_without_their_principal_a_persons_run_is_the_channels_own(
     assert _token_person(harness, SENDER_USER_KEY) == USER_ID
 
 
-async def test_a_dashboard_command_on_a_channel_thread_is_its_senders(
+async def test_a_dashboard_command_is_its_senders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ALLOWED_GITHUB_USERS", "ada")
     monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
     ada = await User.sign_in("github", "1", login="ada")
-    channel = {"channel": "linear"}
     machine = Principal(kind="bot")
 
-    assert await proxy._sender_user_id(Principal.of_login("ada"), "ada", channel) == str(ada.id)
-    # Only on a channel's thread, for a person Open SWE knows.
-    assert await proxy._sender_user_id(Principal.of_login("ada"), "ada", {}) is None
-    assert await proxy._sender_user_id(Principal.of_login("bob"), "bob", channel) is None
-    # A machine is no person: the write is the channel's own.
-    assert await proxy._sender_user_id(machine, "ada", channel) is None
+    assert await proxy._sender_user_id(Principal.of_login("ada"), "ada") == str(ada.id)
+    # Only for a person Open SWE knows.
+    assert await proxy._sender_user_id(Principal.of_login("bob"), "bob") is None
+    # A machine is no person: the write is the thread's own.
+    assert await proxy._sender_user_id(machine, "ada") is None
 
 
 @pytest.mark.parametrize(

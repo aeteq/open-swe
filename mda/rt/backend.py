@@ -15,9 +15,12 @@ its own.
 """
 
 import asyncio
+import json
 import logging
 import os
 import socket
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -204,6 +207,66 @@ def since_last_reply[T](messages: Sequence[T]) -> Sequence[T]:
     return messages
 
 
+_TOOL_SPEC_CACHE: Final[OrderedDict[str, dict[str, ToolSpec]]] = OrderedDict()
+_TOOL_SPEC_CACHE_LIMIT: Final = 32
+_SUMMARIZATION_EVENT: Final = "_summarization_event"
+
+
+def _strip_large_media(message: HumanMessage) -> HumanMessage:
+    """Drop inline base64/data-URL bytes ``prepare`` never reads, preserving block types."""
+    content = message.content
+    if not isinstance(content, list):
+        return message
+    changed = False
+    slimmed: list[str | dict[object, object]] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") in {"image", "image_url"}:
+            changed = True
+            slimmed.append({"type": "image"})
+        else:
+            slimmed.append(block)
+    return message.model_copy(update={"content": slimmed}) if changed else message
+
+
+def prepare_call[Call: RunCall](
+    request: type[Call],
+    run_id: str | None,
+    state: Mapping[str, object],
+    *,
+    graph: Graph,
+    **extra: JsonValue,
+) -> Call:
+    """A ``Prepare`` call carrying only what the backend's preparation actually reads.
+
+    Agent preparation only reads visible human messages (opening request, latest sender,
+    dynamic-context hashes, and whether an image block is present), never AI replies,
+    tool outputs, or image bytes. Sending only those avoids serializing megabytes of
+    conversation history on long threads.
+    """
+    messages = _messages(state.get("messages"))
+    held = held_state(state)
+    if graph == "agent":
+        event = state.get(_SUMMARIZATION_EVENT)
+        cutoff = event.get("cutoff_index") if isinstance(event, Mapping) else None
+        if isinstance(cutoff, int) and cutoff > 0:
+            messages = messages[cutoff:]
+        messages = [_strip_large_media(m) for m in messages if isinstance(m, HumanMessage)]
+        held = {
+            key: value
+            for key, value in held.items()
+            if key not in (_SUMMARIZATION_EVENT, VISIBLE_FROM)
+        }
+    return request.model_validate(
+        {
+            "run_id": run_id,
+            "messages": messages_to_dict(messages),
+            "state": held,
+            "namespace": list(_namespace.get()),
+            **extra,
+        }
+    )
+
+
 def run_call[Call: RunCall](
     request: type[Call], run_id: str | None, state: Mapping[str, object], **extra: JsonValue
 ) -> Call:
@@ -211,9 +274,7 @@ def run_call[Call: RunCall](
     return request.model_validate(
         {
             "run_id": run_id,
-            "messages": _json_dicts.validate_python(
-                messages_to_dict(_messages(state.get("messages")))
-            ),
+            "messages": messages_to_dict(_messages(state.get("messages"))),
             "state": held_state(state),
             "namespace": list(_namespace.get()),
             **extra,
@@ -273,11 +334,15 @@ class Run:
     """
 
     def __init__(self, context: RunContext) -> None:
+        self.graph: Graph = context.graph
         # What every run of its kind does, whatever its catalog says.
         self._kind = KINDS[context.graph]
         # Dispatch sends the catalog it planned the run with in every run's context.
         self._carried = context.catalog
         self._token = context.run_token
+        # When this attempt of the run began, which its replies carry for the backend to
+        # time a follow-up that waited behind a live run from.
+        self.started_at_ms = time.time_ns() // 1_000_000
         self._worker_grant = context.worker_grant if context.run_token is None else None
         # The run's invocation, which its usage counts its replies by; a worker learns
         # its own when it adopts a run token.
@@ -286,8 +351,8 @@ class Run:
         # The worker's own catalog, once it adopted a run token.
         self.adopted: Catalog | None = None
         # Tools its catalog leaves out that it called, as the backend resolved each with
-        # the run's grant, by the name it called it by; None for no such tool.
-        self.backend_tools: dict[str, ToolSpec | None] = {}
+        # the run's grant, by the name it called it by.
+        self.backend_tools: dict[str, ToolSpec] = {}
         self.backend = OpenSweBackend(self)
         # What the run tells the backend happened, until the backend takes it.
         self.outbox = Outbox(self.backend)
@@ -295,8 +360,10 @@ class Run:
         self.trace = TurnTrace()
         # The route the run's model calls take, once the run starts; its subagents follow it.
         self.route: str | None = None
+        self.requested: bool | None = None
         # Jev's answers about the run's request, for its trace, once the classifier ran.
         self.classified: dict[str, str] = {}
+        self.wakeup_calls: set[str] = set()
         self._locals: dict[object, object] = {}
         self._adopting = asyncio.Lock()
 
@@ -313,6 +380,27 @@ class Run:
             and isinstance(result.artifact, Mapping)
             and result.artifact.get("exit_code", 0) != 0,
         )
+        if (
+            (outer := reported_call()) is not None
+            and namespace() == [outer]
+            and outer != report.tool_call_id
+            and (reply := self.catalog.loop.reply) is not None
+            and reply.is_wakeup(report.name, report.arguments)
+            and not self._tool_failed(result)
+        ):
+            self.wakeup_calls.add(outer)
+
+    @staticmethod
+    def _tool_failed(result: ToolMessage) -> bool:
+        if result.status == "error":
+            return True
+        if not isinstance(result.content, str):
+            return False
+        try:
+            payload = json.loads(result.content)
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and payload.get("success") is False
 
     def local[T](self, key: object, make: Callable[[], T]) -> T:
         """Keep a lazily created value for this run alone."""
@@ -346,8 +434,36 @@ class Run:
         catalog = self.catalog
         if not catalog.needs_tool_specs or self._token is None:
             return
+        digest = catalog.tool_set
+        cached = _TOOL_SPEC_CACHE.get(digest) if digest is not None else None
+        if (
+            digest is not None
+            and cached is not None
+            and all(name in cached for name in catalog.tool_names)
+        ):
+            grants = catalog.tool_grants
+            disabled = frozenset(catalog.disabled)
+            if all(name in disabled or name in grants for name in catalog.tool_names):
+                _TOOL_SPEC_CACHE.move_to_end(digest)
+                restored = [
+                    cached[name].model_copy(update={"grant": grants.get(name)})
+                    for name in catalog.tool_names
+                ]
+                updated = catalog.model_copy(update={"operations": restored})
+                if self.adopted is not None:
+                    self.adopted = updated
+                else:
+                    self._planned = updated
+                return
         names = ToolNames(run_id=run_id, names=catalog.tool_names)
         listed = await call(self.backend, TOOL_SPECS, names)
+        if digest:
+            entry = _TOOL_SPEC_CACHE.setdefault(digest, {})
+            for spec in listed.tools:
+                entry[spec.name] = spec.model_copy(update={"grant": None})
+            _TOOL_SPEC_CACHE.move_to_end(digest)
+            while len(_TOOL_SPEC_CACHE) > _TOOL_SPEC_CACHE_LIMIT:
+                _TOOL_SPEC_CACHE.popitem(last=False)
         updated = catalog.model_copy(update={"operations": listed.tools})
         if self.adopted is not None:
             self.adopted = updated
@@ -439,9 +555,13 @@ class Run:
 
     def grant(self, name: str) -> str | None:
         """The grant to call operation ``name`` with: an adopted worker's own, not its coordinator's."""
-        resolved = (tool for tool in self.backend_tools.values() if tool is not None)
         own = next(
-            (tool for tool in (*self.catalog.operations, *resolved) if tool.name == name), None
+            (
+                tool
+                for tool in (*self.catalog.operations, *self.backend_tools.values())
+                if tool.name == name
+            ),
+            None,
         )
         return None if own is None else own.grant
 
@@ -485,9 +605,7 @@ class RunContext(BaseModel):
     origin: str | None = None
     owner_ls_user_id: str | None = None
     visibility: str | None = None
-    owner_group_stamps: dict[str, JsonValue] = Field(
-        default_factory=dict, alias="__owner_group_stamps"
-    )
+    trace_project: str | None = Field(default=None, alias="__trace_project")
     # JSON, not Catalog: the gRPC runtime serializes only the context's top level.
     catalog: dict[str, JsonValue] | None = Field(default=None, alias="__catalog")
     # The trace a run nests in. Named so the backend's empty values reach configurable:

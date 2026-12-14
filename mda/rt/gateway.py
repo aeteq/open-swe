@@ -15,26 +15,26 @@ run's credential and current model route.
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from typing import Final
 
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.language_models import BaseChatModel
-from runtime_api.catalog import ROUTES, kept_route
 from runtime_api.endpoint import call
 from runtime_api.gateway_auth import GatewayBearer
 from runtime_api.loop import GATEWAY_CREDENTIAL, GatewayCredential
 from runtime_api.models import GatewayModelRoute, gateway_api_key
 from runtime_api.operations import RunRequest
 
-from rt.backend import BackendCallError, Run, RunLocal, current_run
+from rt.backend import STATE_KEY, BackendCallError, Run, RunLocal, current_run
 
 logger = logging.getLogger(__name__)
 
-# The backend refreshes a person's token once it has two minutes left, so one kept for a
-# minute is never sent expired.
+# The backend refreshes a person's token once it has two minutes left. A credential is
+# read again once it is a minute old; until it is 90 seconds old a model call keeps using
+# it while the read runs, so no token sent is ever expired.
 _KEEP_SECONDS: Final = 60.0
+_STALE_SECONDS: Final = 90.0
 
 
 class GatewaySignInRequired(RuntimeError):
@@ -42,25 +42,63 @@ class GatewaySignInRequired(RuntimeError):
 
 
 class _KeptCredential:
-    """One run's gateway credential, asked of the backend at most once a minute."""
+    """One run's gateway credential, asked of the backend at most once a minute, off the
+    model call's path while the one kept is still safe to send."""
 
     def __init__(self) -> None:
         self._credential: GatewayCredential | None = None
         self._fetched_at = 0.0
         self._lock = asyncio.Lock()
         self._ahead: asyncio.Task[GatewayCredential] | None = None
+        self._refreshing: asyncio.Task[GatewayCredential] | None = None
 
     async def get(self, run: Run) -> GatewayCredential:
         clock = asyncio.get_running_loop()
         async with self._lock:
-            if self._credential is None or clock.time() - self._fetched_at >= _KEEP_SECONDS:
-                self._credential = await call(run.backend, GATEWAY_CREDENTIAL, RunRequest())
-                self._fetched_at = clock.time()
-                logger.info(
-                    "Read the run's gateway credential",
-                    extra={"gateway_credential": self._credential.kind},
-                )
-            return self._credential
+            kept = self._credential
+            age = clock.time() - self._fetched_at
+            if kept is not None and age < _KEEP_SECONDS:
+                return kept
+            # A lapsed login waits for the backend's answer, so signing in again takes
+            # effect on the next call.
+            if kept is not None and kept.unavailable is None and age < _STALE_SECONDS:
+                self._refresh(run)
+                return kept
+            # Too old to send: wait on the read already under way rather than race it, and
+            # read again only if it failed.
+            if (refreshing := self._refreshing) is not None and not refreshing.done():
+                try:
+                    return await asyncio.shield(refreshing)
+                except BackendCallError:
+                    pass
+            return await self._read(run)
+
+    async def _read(self, run: Run) -> GatewayCredential:
+        # Its age counts from the asking, an upper bound on how long the backend's token
+        # has been out.
+        asked_at = asyncio.get_running_loop().time()
+        credential = await call(run.backend, GATEWAY_CREDENTIAL, RunRequest())
+        # A read asked before the one kept answers its caller but does not replace it.
+        if asked_at >= self._fetched_at:
+            self._credential = credential
+            self._fetched_at = asked_at
+            logger.info(
+                "Read the run's gateway credential",
+                extra={"gateway_credential": credential.kind},
+            )
+        return credential
+
+    def _refresh(self, run: Run) -> None:
+        """Read it again in the background, once at a time; a failure leaves the kept one
+        until it is too old to send, when a call reads it itself."""
+        if self._refreshing is None or self._refreshing.done():
+            self._refreshing = asyncio.create_task(self._read(run))
+            self._refreshing.add_done_callback(self._log_refresh_failure)
+
+    @staticmethod
+    def _log_refresh_failure(read: asyncio.Task[GatewayCredential]) -> None:
+        if not read.cancelled() and (error := read.exception()) is not None:
+            logger.warning("Could not refresh the run's gateway credential", exc_info=error)
 
     def read_ahead(self, run: Run) -> None:
         """Start asking for it, once: whoever asks next waits on this read, not their own."""
@@ -78,6 +116,22 @@ class _KeptCredential:
             )
 
 
+def model_requested(state: object) -> bool | None:
+    """Whether the run's checkpointed state says the person named a model; None if it
+    holds no choice, as a subagent's own state does not."""
+    held = state.get(STATE_KEY) if isinstance(state, Mapping) else None
+    if not isinstance(held, Mapping):
+        return None
+    requested = held.get("requested_model")
+    return isinstance(requested, str) and bool(requested)
+
+
+def _requested(request: ModelRequest, run: Run) -> bool | None:
+    """Whether the person named a model, or None if the choice is unknown."""
+    found = model_requested(request.state)
+    return run.requested if found is None else found
+
+
 class RunGateway:
     """The gateway credential of the run in progress."""
 
@@ -93,22 +147,20 @@ class RunGateway:
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
         *,
         run: Run,
-        routed_model: BaseChatModel | str | None,
     ) -> ModelResponse:
-        """Attribute only the routed model call, not fixed-model work or fallbacks."""
-        route: GatewayModelRoute = "default"
-        if routed_model is not None and request.model is routed_model:
-            rules = run.catalog.loop
-            models = run.catalog.models
-            selected = kept_route(run.route)
-            if (
-                rules.routing is not None
-                and rules.routing.mode == "auto"
-                and selected in ROUTES
-                and models is not None
-                and selected in models.routes
-            ):
-                route = "auto"
+        """Attribute the call to Auto when Auto chose its model.
+
+        Every model a routed run calls is Robin's choice, tier fallbacks and retries on
+        another provider included, unless the person asked for one by name.
+        """
+        routing = run.catalog.loop.routing
+        route: GatewayModelRoute = (
+            "auto"
+            if routing is not None
+            and routing.mode in ("auto", "fast")
+            and _requested(request, run) is False
+            else "default"
+        )
         token = self._route.set(route)
         try:
             return await handler(request)

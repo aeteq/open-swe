@@ -32,7 +32,7 @@ WORKSPACE_MODEL = TestModels.ANTHROPIC_ALT
 MODEL = TestModels.pick(
     effort="max",
     without_effort="none",
-    exclude=frozenset({WORKSPACE_MODEL, TestModels.GOOGLE, TestModels.PERFORMANCE}),
+    exclude=frozenset({WORKSPACE_MODEL, TestModels.FIREWORKS, TestModels.PERFORMANCE}),
 )
 COORDINATOR = str(uuid4())
 OWNER = "owner"
@@ -294,6 +294,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     client.runs.list = AsyncMock(side_effect=list_runs)
     client.runs.cancel_many = AsyncMock(side_effect=cancel_many)
     monkeypatch.setattr(service, "langgraph_client", lambda: client)
+    serve_threads_from(monkeypatch, client.threads.get)
     monkeypatch.setattr(presentation, "langgraph_client", lambda: client)
     monkeypatch.setattr(event_matches, "dispatch_client", lambda: client)
     monkeypatch.setattr(task_messages, "dispatch_client", lambda: client)
@@ -854,6 +855,14 @@ async def test_coordinator_settles_once_every_worker_report_has_reached_it(
     actor = service.Actor(COORDINATOR, OWNER)
     assert (await activity.CoordinatorActivity.of(COORDINATOR)).settled
 
+    wakeup = {"kind": "thread_wakeup", "thread_id": COORDINATOR}
+    await queue.schedule(
+        "wake_thread", {}, due_at=datetime.now(UTC) + timedelta(minutes=5), metadata=wakeup
+    )
+    assert not (await activity.CoordinatorActivity.of(COORDINATOR)).settled
+    await queue.cancel_matching(wakeup)
+    assert (await activity.CoordinatorActivity.of(COORDINATOR)).settled
+
     worker_id = str((await launch(actor, "call", "Implement"))["worker_thread_id"])
     run_id = str(uuid4())
     run: dict[str, object] = {"thread_id": worker_id, "run_id": run_id, "status": "running"}
@@ -897,6 +906,83 @@ async def test_coordinator_settles_once_every_worker_report_has_reached_it(
         stuck: ("failed", "The worker did not start within 5 minutes."),
     }
     assert current.settled
+
+
+@pytest.mark.usefixtures("registry_db")
+@pytest.mark.parametrize("dispatch_before_queue_read", [False, True])
+async def test_coordinator_stays_open_when_a_finishing_run_schedules_a_wakeup(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch, dispatch_before_queue_read: bool
+) -> None:
+    from openswe.tasks import activity
+
+    monkeypatch.setattr(activity, "langgraph_client", lambda: client)
+    serve_threads_from(monkeypatch, client.threads.get)
+    run_id = str(uuid4())
+    wake_run_id = str(uuid4())
+    wakeup = {"kind": "thread_wakeup", "thread_id": COORDINATOR}
+    run = {"thread_id": COORDINATOR, "run_id": run_id, "status": "running"}
+    client.created_runs.append(run)
+    list_runs = client.runs.list.side_effect
+    find = queue.find
+
+    async def finish_run(thread_id: str, *, limit: int, offset: int) -> list[dict[str, object]]:
+        if run["status"] == "running":
+            await queue.schedule("thread_wakeup", {}, due_at=datetime.now(UTC), metadata=wakeup)
+            run["status"] = "success"
+        return await list_runs(thread_id, limit=limit, offset=offset)
+
+    async def find_after_dispatch(
+        metadata: Mapping[str, JsonValue], *, limit: int
+    ) -> list[queue.Job]:
+        if await find(metadata, limit=limit):
+            client.created_runs.append(
+                {"thread_id": COORDINATOR, "run_id": wake_run_id, "status": "pending"}
+            )
+            await queue.cancel_matching(wakeup)
+        return await find(metadata, limit=limit)
+
+    client.runs.list.side_effect = finish_run
+    if dispatch_before_queue_read:
+        monkeypatch.setattr(queue, "find", find_after_dispatch)
+
+    current = await activity.CoordinatorActivity.of(COORDINATOR, after=run_id)
+    assert not current.settled
+    if dispatch_before_queue_read:
+        assert current.runs == [wake_run_id]
+        assert current.running
+    else:
+        assert current.wakeup_pending
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_stopping_an_idle_coordinator_cancels_its_queued_wakeups(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openswe.tasks import activity
+    from openswe.tasks.routes import api_cancel_thread_workers
+    from openswe.threads.principals import STARTED_BY_ID, Principal
+
+    monkeypatch.setattr(activity, "langgraph_client", lambda: client)
+    client.metadata[COORDINATOR][STARTED_BY_ID] = "bot:workspace"
+    serve_threads_from(monkeypatch, client.threads.get)
+    due_at = datetime.now(UTC) + timedelta(minutes=5)
+    wakeup = {"kind": "thread_wakeup", "thread_id": COORDINATOR}
+    other_wakeup = {"kind": "thread_wakeup", "thread_id": str(uuid4())}
+    await queue.schedule("thread_wakeup", {}, due_at=due_at, metadata=wakeup)
+    await queue.schedule("thread_wakeup", {}, due_at=due_at, metadata=other_wakeup)
+
+    with pytest.raises(HTTPException, match="thread not found"):
+        await api_cancel_thread_workers(
+            COORDINATOR, Principal(kind="bot", started_by_id="bot:other")
+        )
+    assert not (await activity.CoordinatorActivity.of(COORDINATOR)).settled
+
+    stopped = await api_cancel_thread_workers(
+        COORDINATOR, Principal(kind="bot", started_by_id="bot:workspace")
+    )
+    assert stopped.settled
+    assert not await queue.find(wakeup)
+    assert await queue.find(other_wakeup)
 
 
 @pytest.mark.usefixtures("registry_db")
@@ -994,6 +1080,7 @@ async def test_async_subagent_becomes_one_ordinary_worker_of_its_coordinators_ta
 ) -> None:
     from openswe.agent_api.client import MDA_GRAPH_METADATA_KEY, MDA_WORKER_GRAPH_ID
     from openswe.tasks.events import worker_finished
+    from openswe.threads.index import MDA_TENANT_KEY
 
     actor = service.Actor(COORDINATOR, OWNER)
     monkeypatch.setattr(service, "model_choice", AsyncMock(return_value=(MODEL, "low")))
@@ -1006,7 +1093,13 @@ async def test_async_subagent_becomes_one_ordinary_worker_of_its_coordinators_ta
 
     async def mda_thread(thread_id: str) -> dict[str, object] | None:
         parent = launched.get(thread_id)
-        return {"metadata": {"subagent_name": "general-purpose", "parent_thread_id": parent}}
+        return {
+            "metadata": {
+                "subagent_name": "general-purpose",
+                "parent_thread_id": parent,
+                "ls_mda_tenant_id": "ws-robin",
+            }
+        }
 
     runtimes = MagicMock()
     runtimes.mda.get = AsyncMock(side_effect=mda_thread)
@@ -1040,6 +1133,8 @@ async def test_async_subagent_becomes_one_ordinary_worker_of_its_coordinators_ta
     assert metadata["sandbox_id"] == "shared-sandbox"
     assert metadata["owner_login"] == OWNER
     assert metadata[MDA_GRAPH_METADATA_KEY] == MDA_WORKER_GRAPH_ID
+    # Written in the tenant MDA launched the thread in, which may not be Robin's default.
+    assert metadata[MDA_TENANT_KEY] == "ws-robin"
     # MDA started the assignment; Open SWE queued nothing to start it again.
     assert client.created_runs == []
     assert await TaskMessage.owed(worker) == []

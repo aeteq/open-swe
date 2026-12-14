@@ -46,6 +46,7 @@ from langchain_core.tracers.run_collector import RunCollectorCallbackHandler
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from langgraph_sdk.errors import (
@@ -74,18 +75,27 @@ from rt.backend import (
     RunContext,
     held_state,
 )
+from rt.context_window import RoutedContextOverflowError
 from rt.file_tools import FileToolsMiddleware
 from rt.gateway import RUN_GATEWAY
 from rt.git_evidence import TurnGit, turn_git
 from rt.kinds import KINDS
 from rt.loop import RunLoop
 from rt.managed_sandbox import OpenedSandbox
-from rt.middleware import BackendRunMiddleware, RunState, RuntimeToolsMiddleware
+from rt.middleware import (
+    BackendRunMiddleware,
+    ReportRepliesMiddleware,
+    RunState,
+    RuntimeToolsMiddleware,
+    SummaryFailures,
+    with_summary_failures,
+)
 from rt.model_calls import MODEL_OUTAGE_MESSAGE, model_call_guards
 from rt.routing import Route, RouteClassifier
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
+from rt.sandbox_script import SandboxScript
 from rt.tools import STATE_KEY, called, operation_tool
-from rt.tracing import RootAgentTraceMiddleware, TurnTrace
+from rt.tracing import RootAgentTraceMiddleware, TurnTrace, keep_span_bookkeeping_on_the_loop
 from runtime_api.catalog import (
     JOINED_TASK_CONTEXT,
     Catalog,
@@ -105,8 +115,13 @@ from runtime_api.connections import ConnectionRef
 from runtime_api.endpoint import Delivery, Endpoint, call
 from runtime_api.loop import (
     GATEWAY_CREDENTIAL,
+    MODEL_FALLBACK_KEY,
     MODEL_RESULT,
+    MODEL_SELECTION_KEY,
     PREPARE,
+    REPLY_MODEL_ID_KEY,
+    RUN_ATTEMPT_KEY,
+    RUN_STARTED_AT_KEY,
     Done,
     GatewayCredential,
     Inbox,
@@ -641,6 +656,234 @@ async def test_a_run_the_phase_ends_leaves_the_inbox_queued(
     assert "queued-1" not in [message.id for message in result["messages"]]
 
 
+def _looking_graph(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: OpenSweBackend,
+    look: Callable[[], Awaitable[str]],
+    *,
+    before: Sequence[AgentMiddleware] = (),
+    steps: int = 1,
+) -> CompiledStateGraph:
+    """An agent whose model calls ``look`` ``steps`` times, then answers "done"."""
+
+    @tool
+    async def look_around() -> str:
+        """Look around."""
+        return await look()
+
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", lambda self, *args, **kwargs: self)
+    replies = [
+        AIMessage(content="", tool_calls=[ToolCall(name="look_around", args={}, id=f"c{n}")])
+        for n in range(steps)
+    ]
+    return create_agent(
+        model=GenericFakeChatModel(messages=iter([*replies, AIMessage(content="done")])),
+        tools=[look_around],
+        middleware=cast(list[AgentMiddleware], [*before, BackendRunMiddleware(backend)]),
+    )
+
+
+def _queue_answering(
+    queued: list[int], follow_up: BaseMessage, received: list[InboxReceipt]
+) -> Callable[[str, dict[str, JsonValue]], Awaitable[BaseModel]]:
+    """A backend whose inbox hands out ``follow_up`` for what is queued and not yet received."""
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        if name == "inbox":
+            read = InboxRead.model_validate(body)
+            taken = {*read.received.queued, *(n for r in received for n in r.items.queued)}
+            owed = [seq for seq in queued if seq not in taken]
+            if not owed:
+                return Inbox()
+            return Inbox.model_validate(
+                {"messages": messages_to_dict([follow_up]), "items": {"queued": owed}}
+            )
+        if name == "inbox_received":
+            received.append(InboxReceipt.model_validate(body))
+        return PhaseResult()
+
+    return phase
+
+
+@pytest.mark.parametrize("read_ahead_stale", [False, True])
+async def test_a_follow_up_queued_mid_turn_reaches_the_next_model_call(
+    monkeypatch: pytest.MonkeyPatch, read_ahead_stale: bool
+) -> None:
+    """Queued while a tool runs, a follow-up is read before the model call after it, whether
+    that call takes the read started as the tool finished or reads again."""
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    monkeypatch.setattr("rt.outbox.DRAIN_SECONDS", 0.05)
+    if read_ahead_stale:
+        monkeypatch.setattr("rt.middleware._INBOX_AHEAD_SECONDS", -1.0)
+    backend = _run_backend(invocation_id="invocation-1", catalog=Catalog(inbox=_INBOX))
+    follow_up = HumanMessage(content="Also check the docs", id="queued-7")
+    queued: list[int] = []
+    received: list[InboxReceipt] = []
+    _answering(monkeypatch, backend, _queue_answering(queued, follow_up, received))
+
+    async def look() -> str:
+        queued.append(7)
+        return "seen"
+
+    graph = _looking_graph(monkeypatch, backend, look)
+    result = await graph.ainvoke({"messages": [("user", "hello")]})
+
+    ids = [message.id for message in result["messages"]]
+    kinds = [type(message).__name__ for message in result["messages"]]
+    # The tool's result, then the follow-up, then the model's answer to both.
+    assert kinds[2:] == ["ToolMessage", "HumanMessage", "AIMessage"]
+    assert ids[3] == "queued-7"
+    assert ids.count("queued-7") == 1
+
+
+async def test_a_follow_up_queued_after_the_read_ahead_reaches_a_later_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queued after the read started as the tools finished, a follow-up is not lost: the
+    model call after the next one answers it."""
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    monkeypatch.setattr("rt.outbox.DRAIN_SECONDS", 0.05)
+    backend = _run_backend(invocation_id="invocation-1", catalog=Catalog(inbox=_INBOX))
+    follow_up = HumanMessage(content="Also check the docs", id="queued-7")
+    queued: list[int] = []
+    received: list[InboxReceipt] = []
+    answer = _queue_answering(queued, follow_up, received)
+    first_read_ahead = asyncio.Event()
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        read = await answer(name, body)
+        if name == "inbox" and not first_read_ahead.is_set() and looked:
+            # Queued once the read started as the first tool finished has answered.
+            first_read_ahead.set()
+            queued.append(7)
+        return read
+
+    looked: list[bool] = []
+
+    async def look() -> str:
+        looked.append(True)
+        return "seen"
+
+    _answering(monkeypatch, backend, phase)
+    graph = _looking_graph(monkeypatch, backend, look, steps=2)
+    result = await graph.ainvoke({"messages": [("user", "hello")]})
+
+    kinds = [type(message).__name__ for message in result["messages"]]
+    ids = [message.id for message in result["messages"]]
+    assert kinds == [
+        "HumanMessage",
+        "AIMessage",
+        "ToolMessage",
+        "AIMessage",
+        "ToolMessage",
+        "HumanMessage",
+        "AIMessage",
+    ]
+    assert ids[5] == "queued-7"
+    assert [receipt.items.queued for receipt in received] == [[7]]
+
+
+async def test_an_empty_inbox_is_read_before_the_next_step_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing queued: the next model call's read started as the tool finished, so the
+    step does not wait for it after it starts."""
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    backend = _run_backend(invocation_id="invocation-1", catalog=Catalog(inbox=_INBOX))
+    calls: list[str] = []
+    second_read = asyncio.Event()
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        calls.append(name)
+        if name == "inbox" and calls.count("inbox") == 2:
+            second_read.set()
+        return Inbox() if name == "inbox" else PhaseResult()
+
+    class StepStarts(AgentMiddleware):
+        """Runs before the backend's hook, and holds each later step until the inbox is read."""
+
+        def __init__(self) -> None:
+            self.steps = 0
+
+        async def abefore_model(self, state: object, runtime: object) -> None:
+            self.steps += 1
+            if self.steps > 1:
+                await asyncio.wait_for(second_read.wait(), 5)
+
+    async def look() -> str:
+        return "seen"
+
+    _answering(monkeypatch, backend, phase)
+    graph = _looking_graph(monkeypatch, backend, look, before=[StepStarts()])
+    result = await graph.ainvoke({"messages": [("user", "hello")]})
+
+    assert result["messages"][-1].content == "done"
+    # One read for each model call, and nothing to receive.
+    assert calls.count("inbox") == 2
+    assert "inbox_received" not in calls
+
+
+async def test_a_run_resumed_at_its_tools_reads_ahead_with_its_checkpointed_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run picked up at its tools node, after a drain or an interrupt, holds the receipts its
+    checkpoint carries before it reads the inbox ahead, so the read does not get them again."""
+    from rt.outbox import OUTBOX_KEY
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    never = asyncio.Event()
+
+    async def untaken(path: str, body: dict[str, JsonValue], **kwargs: object) -> JsonValue:
+        await never.wait()
+        return PhaseResult().model_dump(mode="json")
+
+    # The earlier process answered queued item 7, and the backend never took its receipt.
+    down = _run_backend(invocation_id="invocation-1", catalog=Catalog(inbox=_INBOX))
+    monkeypatch.setattr(down, "post", untaken)
+    down.outbox.received(InboxReceipt(run_id="run-1", items=InboxItems(queued=[7])))
+    saved = down.outbox.carried({"messages": []})
+    assert saved is not None
+
+    up = _run_backend(invocation_id="invocation-1", catalog=Catalog(inbox=_INBOX))
+    reads: list[InboxRead] = []
+    read = asyncio.Event()
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        if name == "inbox":
+            reads.append(InboxRead.model_validate(body))
+            read.set()
+            return Inbox()
+        await never.wait()
+        return PhaseResult()
+
+    _answering(monkeypatch, up, phase)
+    runtime = ToolRuntime(
+        state={"messages": []},
+        context=None,
+        config={},
+        stream_writer=lambda event: None,
+        tool_call_id="call-1",
+        store=None,
+    )
+    request = ToolCallRequest(
+        tool_call={"name": "look_around", "args": {}, "id": "call-1", "type": "tool_call"},
+        tool=None,
+        state={"messages": [], OUTBOX_KEY: saved},
+        runtime=runtime,
+    )
+    looked = AsyncMock(return_value=ToolMessage(content="seen", tool_call_id="call-1"))
+
+    await BackendRunMiddleware(up).awrap_tool_call(request, looked)
+    await asyncio.wait_for(read.wait(), 5)
+    never.set()
+
+    assert [read.received.queued for read in reads] == [[7]]
+
+
 async def test_a_moved_scout_stops_before_another_model_or_tool_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -706,7 +949,6 @@ async def test_reports_the_backend_never_took_go_out_first_from_the_runs_checkpo
 ) -> None:
     """A run whose reports the backend never took keeps them in its checkpoint: the next
     process on the thread sends them, under the same keys, before its own."""
-    from rt.middleware import ReportRepliesMiddleware
     from rt.outbox import OUTBOX_KEY
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
@@ -1010,8 +1252,8 @@ async def test_an_openai_model_caches_the_prompt_every_thread_shares(
     monkeypatch: pytest.MonkeyPatch, model: str, marked: list[str]
 ) -> None:
     """GPT-5.6 and later cache only up to a breakpoint, and the implicit one ends the
-    request, which no other thread's request starts with: the shared prompt and the
-    execution instructions each end in an explicit one. Earlier models reject the field."""
+    request. Without skills, the shared prefix and execution instructions each end in
+    an explicit breakpoint. Earlier models reject the field."""
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
     named = _PayloadOpenAI(
@@ -1091,20 +1333,29 @@ async def test_a_stalled_model_call_goes_to_the_fallback_model(
         fallback=ModelSpec(model_id="anthropic:claude-sonnet-5-5", kwargs={}),
     )
     backend = _run_backend(invocation_id="invocation-1", catalog=_models(model))
-    _answering(monkeypatch, backend, _preparing(rendered_system_prompt="You are Open SWE."))
+    _answering(monkeypatch, backend, _preparing(**{MODEL_SELECTION_KEY: "explicit"}))
     middleware = cast(
         list[AgentMiddleware],
         [
             BackendRunMiddleware(backend),
             *model_call_guards(timeout_seconds=1.0),
+            ReportRepliesMiddleware(backend),
         ],
     )
     graph = create_agent(model=FakeListChatModel(responses=["unused"]), middleware=middleware)
 
-    result = await graph.ainvoke({"messages": [HumanMessage("hi")]})
+    # Agent Server started the run again, as it does one a deploy drained.
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage("hi")]}, {"metadata": {"run_attempt": 2}}
+    )
 
-    assert result["messages"][-1].content == "done"
+    reply = result["messages"][-1]
+    assert reply.content == "done"
     assert fallback.sent
+    assert reply.response_metadata[REPLY_MODEL_ID_KEY] == "anthropic:claude-sonnet-5-5"
+    assert reply.response_metadata[MODEL_SELECTION_KEY] == "explicit"
+    assert reply.response_metadata[RUN_ATTEMPT_KEY] == 2
+    assert reply.response_metadata[RUN_STARTED_AT_KEY] == backend.run.started_at_ms
 
 
 async def test_a_run_whose_login_lapsed_answers_why_even_without_a_fallback(
@@ -1202,7 +1453,11 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
         model=FakeListChatModel(responses=["unused"]),
         middleware=cast(
             list[AgentMiddleware],
-            [BackendRunMiddleware(backend), *model_call_guards(timeout_seconds=1.0)],
+            [
+                BackendRunMiddleware(backend),
+                ReportRepliesMiddleware(backend),
+                *model_call_guards(timeout_seconds=1.0),
+            ],
         ),
     )
     message = (
@@ -1222,7 +1477,22 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
     created = {call.kwargs["id"]: call.kwargs for call in client.create_run.call_args_list}
     root_id = next(run_id for run_id, run in created.items() if not run.get("parent_run_id"))
     expected = {"primary": primary, "route": routed, "vision": vision, "fallback": fallback}
-    assert _run_metadata(patches[root_id])["model"] == expected[selection].model_id
+    root_metadata = _run_metadata(patches[root_id])
+    assert root_metadata["model"] == expected[selection].model_id
+    assert (
+        result["messages"][-1].response_metadata[REPLY_MODEL_ID_KEY] == expected[selection].model_id
+    )
+    # Only a reply the fallback gave says so, on the reply and the turn's trace.
+    reply_fallback = result["messages"][-1].response_metadata.get(MODEL_FALLBACK_KEY)
+    if selection == "fallback":
+        assert reply_fallback == {"planned": routed.model_id, "answered": fallback.model_id}
+        assert "model_fallback" in cast(list[str], patches[root_id]["tags"])
+        assert root_metadata["model_fallback"] is True
+        assert root_metadata["planned_model"] == routed.model_id
+        assert root_metadata["answered_model"] == fallback.model_id
+    else:
+        assert reply_fallback is None
+        assert "model_fallback" not in root_metadata
     llms = [run_id for run_id, run in created.items() if run["run_type"] == "llm"]
     assert len(llms) == (2 if selection == "fallback" else 1)
     expected_calls = (
@@ -1498,6 +1768,52 @@ async def test_sandbox_tools_ask_the_guards_first(
     in_sandbox.assert_awaited_once()
 
 
+async def test_a_turn_checkpoints_its_final_checkout_without_a_trace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    backend = _run_backend(invocation_id="turn")
+    _answering(monkeypatch, backend, _preparing())
+    branch = "main"
+
+    async def fingerprint(*args: object, **kwargs: object) -> dict[str, JsonValue]:
+        return {"repos": {"repo": {"repo": "org/actual", "branch": branch}}}
+
+    monkeypatch.setattr(SandboxScript, "run", fingerprint)
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", lambda self, *args, **kwargs: self)
+
+    @tool
+    async def checkout() -> str:
+        """Switch to the feature branch."""
+        nonlocal branch
+        git = turn_git(backend.run)
+        git.start(LocalShellBackend(virtual_mode=False), str(tmp_path))
+        await git.changing()
+        branch = "feature"
+        git.changed(1)
+        return branch
+
+    graph = create_agent(
+        tools=[checkout],
+        model=GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(content="", tool_calls=[ToolCall(name="checkout", args={}, id="c1")]),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+        middleware=[BackendRunMiddleware(backend)],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "git-checkpoint"}}
+    with tracing_context(enabled=False):
+        await graph.ainvoke({"messages": [("user", "switch branches")]}, config)
+    saved = await graph.aget_state(config)
+    assert saved.values["open_swe_git"] == {"repo": "org/actual", "branch": "feature"}
+
+
 @pytest.mark.parametrize("classified_ahead", [True, False])
 @pytest.mark.parametrize("launched_worker", [False, True])
 @pytest.mark.parametrize("next_trace_available", [True, False])
@@ -1623,6 +1939,8 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
         "jev_shadowed": True,
         "model_route": "default",
     }
+    # The thread's next turns carry what this one's work named, should theirs name nothing.
+    assert saved.values["open_swe_git"] == {"repo": "org/actual", "branch": "Exact/PR-head"}
     assert "ls_git_repo" not in parent.metadata
     assert "feature_flags" not in parent.metadata
     created = {call.kwargs["id"]: call.kwargs for call in client.create_run.call_args_list}
@@ -1817,6 +2135,16 @@ def test_labeled_calls_skip_their_parent_steps_own_tags() -> None:
     assert metadata["ls_git_repo"] == "org/repo"
 
 
+@pytest.mark.parametrize(("fallback", "tagged"), [("openai:gpt", "openai:gpt"), (None, "none")])
+def test_a_turn_is_tagged_with_its_backup_model(fallback: str | None, tagged: str) -> None:
+    trace = TurnTrace()
+    trace.root = RunTree(name="turn", run_type="chain")
+
+    trace.record_configured_fallback(fallback)
+
+    assert trace.root.metadata["fallback_model"] == tagged
+
+
 async def test_a_resumed_runs_calls_are_labeled_without_its_root() -> None:
     client = MagicMock(spec=Client)
     trace = TurnTrace()
@@ -1952,8 +2280,9 @@ async def test_optional_trace_failures_do_not_change_successful_turn_output(
     if failure == "lookup":
         monkeypatch.setattr(TurnTrace, "current_root", staticmethod(unavailable_trace))
     if failure == "fingerprint":
-        # The run's end never waits for the turn's last fingerprint.
+        # The run's end waits for the turn's last fingerprint no longer than it allows.
         monkeypatch.setattr(TurnGit, "metadata", stuck_fingerprint)
+        monkeypatch.setattr(TurnGit, "FINISH_WAIT", 0.05)
     if failure == "label":
         monkeypatch.setattr("rt.tracing.get_tracing_context", unavailable_trace)
 
@@ -1999,6 +2328,138 @@ async def test_optional_trace_failures_do_not_change_successful_turn_output(
         )
     assert result["messages"][-1].content == "done"
     assert export_failed == (failure == "export")
+
+
+async def test_a_turn_without_git_work_carries_the_pair_a_late_scan_gave_the_last_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    backend = _run_backend(
+        invocation_id="turn",
+        catalog=Catalog(inbox=_INBOX, trace_metadata={"ls_git_repo": "org/configured"}),
+    )
+    metadata = TurnGit.metadata
+    scanned = [PullRequestHead(repo="org/actual", branch="feature")]
+
+    async def late_scan(self: TurnGit) -> dict[str, JsonValue]:
+        # The scan a tool's change started lands only after the turn's final reply.
+        if scanned:
+            await asyncio.sleep(0.05)
+            self.found_pull_requests([scanned.pop()], 1)
+        return await metadata(self)
+
+    monkeypatch.setattr(TurnGit, "metadata", late_scan)
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        return Inbox() if name == "inbox" else PhaseResult()
+
+    _answering(monkeypatch, backend, phase)
+    client = MagicMock(spec=Client)
+    # Each run's labels as last sent: the trace's reconciled ones, once it has ended.
+    labeled: dict[object, Mapping[str, object]] = {}
+
+    def update(run_id: object, **kwargs: object) -> None:
+        labeled[run_id] = _run_metadata(kwargs)
+
+    client.update_run.side_effect = update
+    graph = create_agent(
+        model=FakeListChatModel(responses=["done", "noted"]),
+        middleware=[BackendRunMiddleware(backend)],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {
+        "configurable": {"thread_id": "carry"},
+        "callbacks": [LangChainTracer(client=client, project_name="test")],
+        "metadata": {"invocation_id": "turn"},
+    }
+    pairs: list[set[tuple[object, object]]] = []
+    for message in ["work", "background task finished"]:
+        labeled.clear()
+        with tracing_context(enabled=True):
+            await graph.ainvoke({"messages": [("user", message)]}, config)
+        await backend.run.trace.ended()
+        pairs.append(
+            {
+                (sent["ls_git_repo"], sent.get("ls_git_branch"))
+                for sent in labeled.values()
+                if "ls_git_repo" in sent
+            }
+        )
+
+    assert pairs == [{("org/actual", "feature")}, {("org/actual", "feature")}]
+    saved = await graph.aget_state(config)
+    assert saved.values["open_swe_git"] == {"repo": "org/actual", "branch": "feature"}
+
+
+async def test_a_turn_with_no_git_evidence_names_no_repo_until_one_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    # An agent run's catalog names who the work is credited to, never a repo.
+    backend = _run_backend(
+        invocation_id="turn",
+        catalog=Catalog(inbox=_INBOX, trace_metadata={"ls_repo_provider": "github"}),
+    )
+    metadata = TurnGit.metadata
+    found: list[PullRequestHead] = []
+
+    async def opened(self: TurnGit) -> dict[str, JsonValue]:
+        self.found_pull_requests(found, 1)
+        return await metadata(self)
+
+    monkeypatch.setattr(TurnGit, "metadata", opened)
+
+    async def phase(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        return Inbox() if name == "inbox" else PhaseResult()
+
+    _answering(monkeypatch, backend, phase)
+    client = MagicMock(spec=Client)
+    labeled: dict[object, Mapping[str, object]] = {}
+
+    def update(run_id: object, **kwargs: object) -> None:
+        labeled[run_id] = _run_metadata(kwargs)
+
+    client.update_run.side_effect = update
+    graph = create_agent(
+        model=FakeListChatModel(responses=["hi", "done", "noted"]),
+        middleware=[BackendRunMiddleware(backend)],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {
+        "configurable": {"thread_id": "no-guess"},
+        "callbacks": [LangChainTracer(client=client, project_name="test")],
+        "metadata": {"invocation_id": "turn"},
+    }
+    turns: list[tuple[set[object], set[tuple[object, object]]]] = []
+    for message, heads in [
+        ("hello", []),
+        ("open a pull request", [PullRequestHead(repo="org/actual", branch="feature")]),
+        ("thanks", []),
+    ]:
+        found[:] = heads
+        labeled.clear()
+        with tracing_context(enabled=True):
+            await graph.ainvoke({"messages": [("user", message)]}, config)
+        await backend.run.trace.ended()
+        turns.append(
+            (
+                {sent.get("ls_repo_provider") for sent in labeled.values()},
+                {
+                    (sent["ls_git_repo"], sent.get("ls_git_branch"))
+                    for sent in labeled.values()
+                    if "ls_git_repo" in sent
+                },
+            )
+        )
+
+    assert turns == [
+        ({"github"}, set()),
+        ({"github"}, {("org/actual", "feature")}),
+        # The thread's latest git work still labels a follow-up without any.
+        ({"github"}, {("org/actual", "feature")}),
+    ]
 
 
 async def test_an_operation_code_mode_calls_is_reported_under_its_eval_call(
@@ -2156,6 +2617,18 @@ async def test_a_command_the_guards_refuse_is_recorded_with_their_reason(
             "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
             300,
         ),
+        (
+            "P=$(pgrep -f pytest | head -1); timeout 280 tail --pid=$P -f /dev/null; cat /tmp/t1.log",
+            300,
+        ),
+        ("watch cat /tmp/t2.log", 300),
+        ("(pytest > /tmp/t2.log 2>&1 &); sleep 120; cat /tmp/t2.log", 300),
+        ("tail -fn50 /tmp/test.log", 300),
+        ("cat > follow.sh <<'EOF'\ntail -f test.log\nEOF\ntail -f real.log", 300),
+        ("cat > settings.env <<'EOF' \\\n  && tail -f server.log\nPORT=3000\nEOF", 300),
+        ("timeout 60 tail -f server.log | grep -m1 ready", 300),
+        ("timeout 0 tail -f server.log", 300),
+        ("timeout --foreground 10 bash -c 'tail -f server.log | grep -m1 ready'", 300),
     ],
 )
 async def test_a_foreground_command_past_the_limit_is_sent_to_the_background(
@@ -2224,6 +2697,13 @@ async def test_a_foreground_command_past_the_limit_is_sent_to_the_background(
         "sleep 58 2>&1; tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
         "tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log > '/tmp/a b' 2>&1",
         "timeout -k 5 285 tail -n 10 /tmp/open-swe-background-tasks/cmd-1/output.log",
+        "tail -n 50 /tmp/t2.log",
+        "tail -n50 /tmp/test.log",
+        "for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 1; done",
+        "cat > follow.sh <<'EOF'\ntail -f test.log\nEOF",
+        "timeout 10 tail -f server.log | grep -m1 ready",
+        'timeout 30 tail -F app.log | grep -q "listening"',
+        "timeout --foreground 10 bash -c 'tail -f server.log | grep -m1 ready' >ready.log 2>&1 </dev/null & echo $!",
     ],
 )
 async def test_nonblocking_or_short_sleeps_reach_the_sandbox(
@@ -2289,6 +2769,42 @@ async def test_execute_searches_through_the_shell_where_grep_and_glob_are_exclud
             assert "Use grep tool instead" not in description
         else:
             assert description == original
+
+
+async def test_the_agent_is_told_once_what_the_new_sandboxs_checkout_refresh_did(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from deepagents.backends.protocol import SandboxBackendProtocol
+    from rt.backend import subagent_of
+    from rt.sandbox_setup import sandbox_setup
+    from runtime_api.sandbox_setup import GitIdentity
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    backend = _run_backend()
+    files = FileToolsMiddleware(backend, 300)
+    sandbox = MagicMock(spec=SandboxBackendProtocol)
+    sandbox.aexecute = AsyncMock(
+        side_effect=[
+            MagicMock(exit_code=0, output=""),
+            MagicMock(exit_code=0, output="org/repo: skipped, uncommitted changes\n"),
+        ]
+    )
+    setup = sandbox_setup(backend.run)
+    setup.start(sandbox, GitIdentity(name="Test", email="test@example.com"), refresh=["org/repo"])
+
+    await setup.done()
+    # A subagent's model call leaves the report for the agent's.
+    with subagent_of("task-1"):
+        assert await files.checkout_refresh_before_model({"messages": []}) is None
+    update = await files.checkout_refresh_before_model({"messages": []})
+
+    assert update is not None
+    messages = update["messages"]
+    assert isinstance(messages, list)
+    [note] = messages
+    assert '<dynamic-context kind="run" id="checkout-refresh">' in note.text
+    assert "org/repo: skipped, uncommitted changes" in note.text
+    assert await files.checkout_refresh_before_model({"messages": [note]}) is None
 
 
 @pytest.mark.parametrize(
@@ -2872,6 +3388,7 @@ async def _launch_worker(
     launch_args: Mapping[str, str] | None = None,
     offered: list[object] | None = None,
     resolves_models: bool = True,
+    trace_project: str | None = None,
 ) -> tuple[list[ToolMessage], list[tuple[str, dict[str, object]]], Mapping[str, object]]:
     """Run a coordinator that launches a worker through deepagents' ``start_async_task``;
     registering it answers with ``task_context``. Unless the backend predates picks
@@ -2963,7 +3480,7 @@ async def _launch_worker(
             "origin": "github",
             "owner_ls_user_id": "original-owner",
             "visibility": "private",
-            "__owner_group_stamps": {"owner_ls_group_eng": True, "owner_ls_group_other": "true"},
+            "__trace_project": trace_project,
         },
     )
     # Open SWE's task messages report the worker; deepagents does not poll it too.
@@ -2972,6 +3489,21 @@ async def _launch_worker(
     if offered is not None:
         offered.extend(model.offered)
     return messages, calls, held
+
+
+@pytest.mark.parametrize("trace_project", ["restricted", None])
+async def test_a_worker_traces_where_its_coordinator_does(
+    monkeypatch: pytest.MonkeyPatch, trace_project: str | None
+) -> None:
+    client = MagicMock()
+    client.threads.create = AsyncMock(return_value={"thread_id": "worker-thread"})
+    client.runs.create = AsyncMock(return_value={"run_id": "worker-run"})
+
+    await _launch_worker(monkeypatch, client, trace_project=trace_project)
+
+    assert client.runs.create.await_args is not None
+    context = client.runs.create.await_args.kwargs["context"]
+    assert context.get("__trace_project") == trace_project
 
 
 @pytest.mark.parametrize("planned_sandbox_id", [None, "coordinator-sandbox"])
@@ -3019,7 +3551,6 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
         "origin": "github",
         "owner_ls_user_id": "original-owner",
         "visibility": "private",
-        "__owner_group_stamps": {"owner_ls_group_eng": True},
     }
     worker = Run(RunContext.model_validate(launch["context"]))
     with pytest.raises(BackendCallError, match="This run has no sandbox"):
@@ -3080,7 +3611,7 @@ async def test_a_coordinator_picks_the_model_its_worker_runs_on(
     worker_model_id = next(
         m["id"]
         for m in SUPPORTED_MODELS
-        if m["id"].startswith("google_genai:") and not m.get("hidden", False)
+        if m["id"].startswith("fireworks:") and not m.get("hidden", False)
     )
     coordinator_model = ModelSpec(model_id=coordinator_model_id, kwargs={})
     catalog = COORDINATOR_CATALOG.model_copy(
@@ -3538,38 +4069,121 @@ def _reporting_backend(
     return backend
 
 
-async def test_a_model_call_that_fails_the_run_reports_why_before_it_raises(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("routed_overflow", [False, True], ids=["provider", "before-send"])
+async def test_a_model_call_reports_provider_errors_but_not_local_overflow(
+    monkeypatch: pytest.MonkeyPatch, routed_overflow: bool
 ) -> None:
     from langchain.agents.middleware.types import ModelRequest
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     model = FakeListChatModel(responses=["done"])
     monkeypatch.setattr("rt.middleware.build_model", lambda *args, **kwargs: model)
-    body: dict[str, object] = {"error": {"code": "context_length_exceeded"}}
-    request = httpx2.Request("POST", "https://api.openai.com/v1/responses")
-    error = openai.BadRequestError(
-        "too long", response=httpx2.Response(400, request=request, json=body), body=body
-    )
+    error: Exception
+    if routed_overflow:
+        error = RoutedContextOverflowError("too long")
+    else:
+        body: dict[str, object] = {"error": {"code": "context_length_exceeded"}}
+        request = httpx2.Request("POST", "https://api.openai.com/v1/responses")
+        error = openai.BadRequestError(
+            "too long", response=httpx2.Response(400, request=request, json=body), body=body
+        )
     reported: list[tuple[str, dict[str, JsonValue]]] = []
     middleware = BackendRunMiddleware(_reporting_backend(monkeypatch, reported))
 
-    with pytest.raises(openai.BadRequestError) as caught:
+    with pytest.raises(type(error)) as caught:
         await middleware.awrap_model_call(
             ModelRequest(model=model, messages=[], state=_planned_with_fallback()),
             AsyncMock(side_effect=error),
         )
 
     assert caught.value is error
-    # Taken by the backend before the run fails, so the completion webhook finds it.
-    assert reported == [
-        (
-            "model_failed",
-            ModelFailed(
-                run_id="run-1", code="context_too_long", error_type="BadRequestError"
-            ).model_dump(mode="json"),
+    assert reported == (
+        [] if routed_overflow else [_model_failed("context_too_long", "BadRequestError")]
+    )
+
+
+class _SummaryModel(FakeListChatModel):
+    errors: list[Exception] = []
+
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: object,
+    ) -> ChatResult:
+        raise self.errors.pop(0) if len(self.errors) > 1 else self.errors[0]
+
+
+def _cyber_block() -> openai.APIError:
+    flagged = "This content was flagged for possible cybersecurity risk."
+    return openai.APIError(
+        flagged,
+        request=httpx2.Request("POST", "https://api.openai.com/v1/responses"),
+        body={"message": flagged},
+    )
+
+
+def _model_failed(code: str, error_type: str) -> tuple[str, dict[str, JsonValue]]:
+    failed = ModelFailed(run_id="run-1", code=code, error_type=error_type)
+    return ("model_failed", failed.model_dump(mode="json"))
+
+
+async def test_a_blocked_conversation_summary_reports_why_before_it_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware import SummarizationMiddleware
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    reported: list[tuple[str, dict[str, JsonValue]]] = []
+    backend = _reporting_backend(monkeypatch, reported)
+    model = _SummaryModel(responses=[], errors=[_cyber_block()]).model_copy(
+        update={"callbacks": [SummaryFailures(backend)]}
+    )
+
+    # A call of the agent's own fails the run through its middleware, which reports it.
+    with pytest.raises(openai.APIError):
+        await model.ainvoke("hello")
+    assert reported == []
+
+    # deepagents summarizes with the graph's model, outside the run's model calls. Its
+    # retries fail alike and are reported once.
+    with pytest.raises(openai.APIError):
+        await SummarizationMiddleware(model=model)._acreate_summary([HumanMessage("hi")])
+    assert reported == [_model_failed("model_refused", "APIError")]
+
+
+async def test_a_summary_retried_after_an_overflow_reports_only_the_error_that_ends_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware import SummarizationMiddleware
+    from langchain_core.exceptions import ContextOverflowError
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    reported: list[tuple[str, dict[str, JsonValue]]] = []
+    backend = _reporting_backend(monkeypatch, reported)
+    errors: list[Exception] = [ContextOverflowError("too long"), _cyber_block()]
+    model = _SummaryModel(responses=[], errors=errors).model_copy(
+        update={"callbacks": [SummaryFailures(backend)]}
+    )
+
+    # The summarizer recovers from the overflow with less of the conversation, so only
+    # the block that follows fails the run.
+    with pytest.raises(openai.APIError):
+        await SummarizationMiddleware(model=model)._acreate_summary(
+            [HumanMessage("hi"), AIMessage("hello"), HumanMessage("again"), AIMessage("yes")]
         )
-    ]
+    assert reported == [_model_failed("model_refused", "APIError")]
+
+
+def test_the_graphs_model_reports_failed_summaries_without_changing_the_shared_model() -> None:
+    model = FakeListChatModel(responses=["done"])
+
+    reporting = with_summary_failures(model)
+
+    assert model.callbacks is None
+    assert isinstance(reporting.callbacks, list)
+    assert [type(callback) for callback in reporting.callbacks] == [SummaryFailures]
 
 
 async def test_a_model_call_paused_for_a_connection_reports_no_failure(
@@ -3615,14 +4229,37 @@ async def test_a_lasting_provider_outage_ends_the_run_with_a_message(
     assert reported == []
 
 
+@pytest.mark.parametrize("on_the_loop", [False, True])
 @pytest.mark.parametrize("managed", [False, True])
 async def test_backend_calls_carry_the_running_spans_trace_without_its_metadata(
     monkeypatch: pytest.MonkeyPatch,
     managed: bool,
+    on_the_loop: bool,
 ) -> None:
-    """Backend hooks retain their trace position without copying payloads or metadata."""
+    """Backend hooks retain their trace position without copying payloads or metadata,
+    whether their spans are opened on the loop or in the default executor."""
+    from langsmith._internal import _aiter
+    from langsmith._runtime_overrides import RuntimeOverrides
     from managed_deepagents._managed_middleware import wrap_middleware_with_managed_runtime
     from rt.run_tools import RunModelCallLimit
+
+    handed_off: list[object] = []
+    default_hand_off = _aiter._default_aio_to_thread
+
+    async def hand_off(
+        context: contextvars.Context,
+        func: Callable[..., object],
+        /,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        handed_off.append(func)
+        return await default_hand_off(context, func, *args, **kwargs)
+
+    monkeypatch.setattr(_aiter, "_default_aio_to_thread", hand_off)
+    monkeypatch.setattr("langsmith._runtime_overrides._runtime_overrides", RuntimeOverrides())
+    if on_the_loop:
+        keep_span_bookkeeping_on_the_loop()
 
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
@@ -3714,6 +4351,13 @@ async def test_backend_calls_carry_the_running_spans_trace_without_its_metadata(
     ]
     assert any(run["name"] == "RootAgentTraceMiddleware.awrap_model_call" for run in hooks)
     assert all(run["inputs"] == {} for run in hooks)
+    # Each hook's span still nests in the turn's tree.
+    opened = {run["id"] for run in created}
+    assert all(run["parent_run_id"] in opened for run in hooks)
+    assert bool(handed_off) is not on_the_loop
+    # LangSmith's other hand-offs, such as its blocking HTTP calls, still leave the loop.
+    await _aiter.aio_to_thread(contextvars.copy_context(), str)
+    assert handed_off[-1] is str
     models = [run for run in created if run["run_type"] == "llm"]
     tools = [run for run in created if run["run_type"] == "tool" and run["name"] == "look"]
     assert models and tools

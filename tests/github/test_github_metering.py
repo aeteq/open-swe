@@ -17,6 +17,12 @@ async def read():
 async def load():
     with Metered.attributed():
         return await asyncio.gather(read(), read())
+
+async def status(n):
+    return Metered.caller()
+
+async def statuses():
+    return await asyncio.gather(status(1), status(2))
 """
 
 
@@ -43,6 +49,9 @@ async def test_caller_names_robin_code_past_the_client_and_its_gathered_tasks() 
     poll = cast(Callable[[], Coroutine[object, object, list[str]]], poller["poll"])
 
     assert await poll() == ["openswe.fake.poller.poll"] * 2
+
+    statuses = cast(Callable[[], Coroutine[object, object, list[str]]], client["statuses"])
+    assert await statuses() == ["openswe.github.pull_request_status.status"] * 2
 
 
 def _records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -168,6 +177,22 @@ async def test_as_app_names_the_installation_only_for_an_installation_token(
         "run-id",
         "invocation-id",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_bare_minted_token_still_names_its_installation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    MeteredTransport.remember_installation("ghs_minted", 456)
+    transport = MeteredTransport(httpx2.MockTransport(lambda _request: httpx2.Response(200)))
+    caplog.set_level(logging.INFO, logger="openswe.github.metering")
+    async with httpx2.AsyncClient(
+        transport=transport, headers={"Authorization": "Bearer ghs_minted"}
+    ) as http:
+        await http.get("https://api.github.com/repos/acme/app/pulls")
+
+    (record,) = _records(caplog)
+    assert record.github_installation_id == 456
 
 
 @pytest.mark.asyncio

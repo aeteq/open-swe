@@ -52,7 +52,6 @@ from openswe.tools.plan_walkthrough import (
     walkthrough_split_hunks,
 )
 from openswe.tools.record_human_input import record_human_input
-from openswe.tools.suggest_task import suggest_task
 from openswe.ui_invalidations import Topic
 from openswe.walkthrough.checkout import CheckoutError, CheckoutRateLimited, PinnedCheckout
 from openswe.walkthrough.planner import PlannerUnavailableError, PlanWorkspace
@@ -147,11 +146,14 @@ class PrepareReviewScoutRunMiddleware(BasePrepareRunMiddleware):
                     extra={"pr_number": cfg.pr_number, "prep_attempt": attempt + 1},
                     exc_info=True,
                 )
+            # Each retry needs a fresh snapshot, even if the previous head check succeeded.
+            against = None
             try:
                 async with PullRequestClient.as_app(
                     cfg.repo.owner, cfg.repo.name, cfg.pr_number
                 ) as pull:
-                    if await pull.head_sha() != cfg.head_sha:
+                    head, against = await pull.checkout_refs()
+                    if head != cfg.head_sha:
                         logger.info(
                             "Review scout head is stale; nothing to plan",
                             extra={"pr_number": cfg.pr_number, "scout_head_sha": cfg.head_sha},
@@ -175,6 +177,7 @@ class PrepareReviewScoutRunMiddleware(BasePrepareRunMiddleware):
                 full_name=cfg.repo.full_name,
                 pr_number=cfg.pr_number,
                 head_sha=cfg.head_sha,
+                against=against,
             )
         except CheckoutRateLimited as exc:
             # Robin's installation is out of GitHub quota; failing would only lose this head.
@@ -309,7 +312,6 @@ def scout_tools() -> list[BaseTool]:
             walkthrough_split_hunks,
             walkthrough_move_to_other,
             record_human_input,
-            suggest_task,
         ]
     )
 
@@ -330,8 +332,8 @@ async def review_scout_catalog(config: RunnableConfig, surface: ToolSurface) -> 
     surface.subagents = [
         SurfaceSubagent(
             name=GENERAL_PURPOSE_SUBAGENT["name"],
-            description=GENERAL_PURPOSE_SUBAGENT["description"],
-            system_prompt=GENERAL_PURPOSE_SUBAGENT["system_prompt"],
+            description=prompt("review-scout/subagent-description"),
+            system_prompt=prompt("review-scout/subagent"),
             tools=(walkthrough_read.__name__,),
         )
     ]

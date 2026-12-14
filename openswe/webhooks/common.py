@@ -172,7 +172,6 @@ __all__ = [
     "DEFAULT_REPO_OWNER",
     "FEEDBACK_REACTIONS",
     "HTTPException",
-    "LANGGRAPH_URL",
     "OPEN_SWE_TAGS",
     "REVIEWER_THREAD_KIND",
     "Request",
@@ -310,7 +309,6 @@ DEFAULT_REPO_NAME = ENV.DEFAULT_REPO_NAME.get()
 SLACK_REPO_OWNER = ENV.SLACK_REPO_OWNER.get() or DEFAULT_REPO_OWNER
 SLACK_REPO_NAME = ENV.SLACK_REPO_NAME.get() or DEFAULT_REPO_NAME
 
-LANGGRAPH_URL = ENV.LANGGRAPH_URL.get()
 
 AGENT_VERSION_METADATA: dict[str, str] = (
     {"LANGSMITH_AGENT_VERSION": ENV.LANGCHAIN_REVISION_ID.require()}
@@ -552,14 +550,10 @@ async def upsert_agent_thread_metadata(
         metadata["repo_name"] = repo_config["name"]
     if title:
         metadata["title"] = title[:80]
-    # Only ever set here: the dashboard clears it when someone continues the
-    # thread on the web, and that promotion must survive later Slack events.
-    if unlisted:
-        metadata["unlisted"] = True
     if extra_metadata:
         metadata.update(extra_metadata)
 
-    langgraph_client = get_client(url=LANGGRAPH_URL)
+    langgraph_client = get_client()
     snapshot = None
     try:
         snapshot = await THREADS.get(thread_id)
@@ -664,6 +658,8 @@ async def upsert_agent_thread_metadata(
         existing_meta.get("created_at_ms") is None and not visibility_is_settled(existing_meta)
     ):
         metadata["visibility"] = visibility
+        if unlisted:
+            metadata["unlisted"] = True
         if PROVISIONAL_VISIBILITY_KEY in existing_meta:
             metadata[PROVISIONAL_VISIBILITY_KEY] = None
         metadata["owner_type"] = owner_type
@@ -860,6 +856,17 @@ class ThreadRecord:
         )
         return (model_id, effort) if model_id and effort else None
 
+    def model_selection_metadata(
+        self, pin: tuple[str, str | None] | None, *, pinning: bool
+    ) -> JsonObject | None:
+        """What a message records of the thread's model: the pin it makes, or Auto when
+        nothing was selected yet, so the web picker keeps the thread on Auto."""
+        if pinning and pin:
+            return {"model_selection": "explicit", "model": pin[0], "effort": pin[1]}
+        if pin is None and self.metadata.get("model_selection") not in {"auto", "explicit"}:
+            return {"model_selection": "auto"}
+        return None
+
     @property
     def repo(self) -> dict[str, str] | None:
         """The repository the thread works in, as its last run recorded it."""
@@ -868,7 +875,7 @@ class ThreadRecord:
 
 async def thread_exists(thread_id: str) -> bool:
     """Return whether a LangGraph thread already exists; raise when that can't be read."""
-    langgraph_client = get_client(url=LANGGRAPH_URL)
+    langgraph_client = get_client()
     try:
         await langgraph_client.threads.get(thread_id)
     except Exception as exc:
@@ -1438,7 +1445,7 @@ async def is_pr_diff_unchanged_since_last_review(
 
 async def get_thread_metadata_safe(thread_id: str) -> dict[str, Any] | None:
     """Fetch a thread's metadata; return ``None`` if the thread doesn't exist."""
-    langgraph_client = get_client(url=LANGGRAPH_URL)
+    langgraph_client = get_client()
     try:
         thread = await langgraph_client.threads.get(thread_id)
     except Exception as exc:  # noqa: BLE001
@@ -1505,7 +1512,7 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
     pr_url = pull_request.url
     new_state = pull_request.state
 
-    langgraph_client = get_client(url=LANGGRAPH_URL)
+    langgraph_client = get_client()
     stored: PullRequest | None = None
     try:
         stored = await pull_request.save(repository_private=event.repo_private)

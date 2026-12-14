@@ -20,7 +20,7 @@ from uuid import uuid4
 from langchain.tools import ToolRuntime
 from langchain_core.messages import BaseMessage, ToolMessage, messages_to_dict
 from langchain_core.tools import StructuredTool
-from langchain_quickjs import UnresolvedToolError
+from langchain_quickjs import JSON_CONTENT, UnresolvedToolError
 from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
@@ -54,7 +54,8 @@ from rt.backend import (
     reported_call,
 )
 from rt.git_evidence import turn_git
-from rt.local_tools import run_locally, runs_locally
+from rt.local_tools import LocalTool, run_locally, runs_locally
+from rt.sandbox_use import SandboxUse
 from rt.session_handoff import HeldSessions
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,7 @@ def _result(answer: OperationResult, tool_call_id: str, name: str) -> ToolMessag
         tool_call_id=tool_call_id,
         name=name,
         id=answer.message_id,
+        response_metadata={JSON_CONTENT: True} if answer.json_content else {},
     )
     if not answer.state:
         return message
@@ -348,12 +350,14 @@ def operation_tool(spec: ToolSpec, backend: OpenSweBackend) -> StructuredTool:
     async def operate(runtime: ToolRuntime, **arguments: JsonValue) -> ToolMessage | Command:
         return await run_operation(backend, spec, arguments, runtime)
 
-    return StructuredTool.from_function(
+    tool = StructuredTool.from_function(
         coroutine=operate,
         name=spec.name,
         description=spec.description,
         args_schema=spec.parameters,
     )
+    # The backend may run its operation in the sandbox; only a tool run here may skip it.
+    return SandboxUse.free(tool) if LocalTool.sandbox_free(spec) else tool
 
 
 # Any arguments: what the tool accepts is the backend's to check.

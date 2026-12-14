@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from openswe.config import ENV
 from openswe.dashboard.admin import configured_admins, is_admin
@@ -50,6 +50,18 @@ class GitHubLink:
     tokens: Mapping[str, object]
 
     @staticmethod
+    def consent_url(authorize_url: str, client_id: str, state: str) -> str:
+        """GitHub's consent page, returning ``state`` to this deployment's callback."""
+        query = urlencode(
+            {
+                "client_id": client_id,
+                "redirect_uri": f"{PublicOrigin.dashboard_api_base_url()}{GITHUB_CALLBACK_PATH}",
+                "state": state,
+            }
+        )
+        return f"{authorize_url}?{query}"
+
+    @staticmethod
     def is_sign_in() -> bool:
         """Whether GitHub is the sign-in, which holds wherever LangSmith OAuth is not configured.
 
@@ -78,14 +90,9 @@ class GitHubLink:
             handoff_port=desktop_port,
             slack_recovery=slack_recovery,
         )
-        query = urlencode(
-            {
-                "client_id": client_id,
-                "redirect_uri": f"{PublicOrigin.dashboard_api_base_url()}{GITHUB_CALLBACK_PATH}",
-                "state": state,
-            }
+        response = RedirectResponse(
+            GitHubLink.consent_url(authorize_url, client_id, state), status_code=302
         )
-        response = RedirectResponse(f"{authorize_url}?{query}", status_code=302)
         set_state_cookie(response, nonce)
         return response
 
@@ -101,7 +108,7 @@ class GitHubLink:
         await enforce_github_login_gate(account.login)
         return cls(account, email or "", tokens)
 
-    def handoff_claims(self) -> dict[str, object]:
+    def handoff_claims(self) -> dict[str, JsonValue]:
         """Claims for a desktop handoff code, whose URL a browser records: tokens stay encrypted."""
         return {
             "github": self.account.model_dump(),

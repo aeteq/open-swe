@@ -12,7 +12,7 @@ from openswe.expedited_review.readiness import PullRequestSnapshot, Readiness
 from openswe.github import http as github_http
 from openswe.github import squash_message
 from openswe.github.pull_request_status import PullRequestClient
-from openswe.human_review import lifecycle
+from openswe.human_review import lifecycle, settling
 from openswe.human_review.lifecycle import ReviewCard
 from openswe.human_review.requests import HumanReviewParticipant, HumanReviewRequest
 from openswe.users import User
@@ -72,7 +72,7 @@ class _GitHub:
     def dismiss_as_stale(self) -> None:
         self.approved.clear()
 
-    async def _assess(self, *_: object) -> Readiness:
+    async def _assess(self, _: PullRequestClient, *, fresh: bool = False) -> Readiness:
         self.readiness.snapshot.approved_review_ids = frozenset(self.approved)
         return self.readiness
 
@@ -130,7 +130,7 @@ async def _approve(approval: HumanReviewRequest, *slack_ids: str) -> HumanReview
     async with HumanReviewRequest.locked(approval.id) as (_, row):
         assert row is not None
         for slack_id in slack_ids:
-            user = await User.for_person({"id": f"slack:{slack_id}", "platform": "slack"})
+            user = await User.for_person({"id": f"slack:{slack_id}"})
             assert user is not None
             row.participants.append(HumanReviewParticipant(user_id=user.id, decision="approve"))
     return await _reload(approval)
@@ -459,3 +459,58 @@ async def test_a_dismissal_github_refused_is_retried_when_a_card_next_closes(
     assert refused.participants[0].github_review_id == 101
     assert github.dismissed == ["101", "101"]
     assert (await _reload(approval)).participants[0].github_review_id is None
+
+
+async def _unreadable(*_: object) -> dict[str, Any]:
+    raise httpx2.ConnectError("GitHub is down")
+
+
+async def test_a_close_that_cannot_read_github_retries_with_backoff(
+    github: _GitHub, open_approval: OpenApproval, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = await _reviewed(await _approved(open_approval, "U_GRACE"), github)
+    monkeypatch.setattr(PullRequestClient, "pull", _unreadable)
+    queued = AsyncMock()
+    monkeypatch.setattr(settling.queue, "coalesce", queued)
+
+    await lifecycle.close_for_pull_request("lc", "repo", 7, retries=2)
+
+    assert (await _reload(approval)).state == "open"
+    queued.assert_awaited_once()
+    assert queued.await_args is not None
+    kind, payload = queued.await_args.args
+    assert kind == settling.CLOSE_JOB
+    assert payload == {"owner": "lc", "repo": "repo", "number": 7, "retries": 3}
+
+
+async def test_a_retried_close_settles_the_card_once_github_answers(
+    github: _GitHub, open_approval: OpenApproval, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = await _reviewed(await _approved(open_approval, "U_GRACE"), github)
+    queued = AsyncMock()
+    monkeypatch.setattr(settling.queue, "coalesce", queued)
+    github.pull = {"state": "closed", "merged": True}
+
+    await lifecycle.close_for_pull_request("lc", "repo", 7, retries=3)
+    # A retry that lands after the card already closed changes nothing.
+    await lifecycle.close_for_pull_request("lc", "repo", 7, retries=4)
+
+    assert (await _reload(approval)).state == "merged"
+    queued.assert_not_awaited()
+
+
+async def test_a_close_stops_retrying_at_the_limit(
+    github: _GitHub,
+    open_approval: OpenApproval,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _reviewed(await _approved(open_approval, "U_GRACE"), github)
+    monkeypatch.setattr(PullRequestClient, "pull", _unreadable)
+    queued = AsyncMock()
+    monkeypatch.setattr(settling.queue, "coalesce", queued)
+
+    await lifecycle.close_for_pull_request("lc", "repo", 7, retries=settling._MAX_CLOSE_RETRIES)
+
+    queued.assert_not_awaited()
+    assert "Gave up settling the review card of a closed pull request" in caplog.text

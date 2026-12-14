@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import urlencode
 
 import pytest
-from fastapi import BackgroundTasks, Request
+from fastapi import BackgroundTasks, HTTPException, Request
 
 from openswe.slack import retry, workflow_approval
 from openswe.slack import routes as slack_routes
@@ -159,7 +159,10 @@ async def test_option_interaction_schedules_update_only_for_authorized_actor(
     recipient: str | None,
 ) -> None:
     payload = _option_payload()
-    actions = option_actions(["Option B"], user_id=recipient)
+    response = "Option B (K7M)" if recipient else "Option B"
+    actions = option_actions(
+        ["Option B"], user_id=recipient, responses={"Option B": response} if recipient else None
+    )
     action = actions[0]["elements"][0]
     payload["actions"][0]["value"] = action["value"]
     payload["message"]["blocks"][1]["elements"][0]["value"] = action["value"]
@@ -212,7 +215,7 @@ async def test_option_interaction_schedules_update_only_for_authorized_actor(
     )
     process.assert_awaited_once()
     request = process.await_args.args[0]
-    assert (request.user_id, request.text, request.thread_id) == ("U1", "Option B", "thread-1")
+    assert (request.user_id, request.text, request.thread_id) == ("U1", response, "thread-1")
     assert request.option_selection is True
     assert repo.await_args.kwargs["slack_user_id"] == "U1"
 
@@ -445,3 +448,177 @@ async def test_workflow_approval_requires_owner_and_authorized_card_location(
         }
     else:
         dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clicker", ["unlinked", "tokenless", "no_repo_access", "linked"])
+async def test_pr_handoff_opens_the_draft_as_a_linked_clicker_once(
+    monkeypatch: pytest.MonkeyPatch, memory_event_claims: MemoryEventClaims, clicker: str
+) -> None:
+    from openswe.slack import pr_handoff
+
+    context = SlackChannelContext(is_ext_shared=False, is_pending_ext_shared=False)
+    monkeypatch.setattr(slack_routes.common, "verify_slack_signature", lambda **_kwargs: True)
+    monkeypatch.setattr(
+        slack_routes.common, "resolve_slack_channel_context", AsyncMock(return_value=context)
+    )
+    monkeypatch.setattr(
+        slack_routes.common, "resolve_slack_thread_id", AsyncMock(return_value="thread-1")
+    )
+    monkeypatch.setattr(slack_routes.common, "get_slack_repo_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(pr_handoff, "is_listening_channel", AsyncMock(return_value=True))
+    update = AsyncMock()
+    monkeypatch.setattr(slack_routes.common, "update_slack_message", update)
+    notify = AsyncMock()
+    monkeypatch.setattr(pr_handoff, "post_slack_ephemeral_message", notify)
+    link_prompt = AsyncMock()
+    monkeypatch.setattr(slack_routes.service.common, "post_account_link_prompt", link_prompt)
+    monkeypatch.setattr(
+        SlackAuthorization,
+        "resolve",
+        AsyncMock(
+            return_value=SlackAuthorization("U2", None, None, "unlinked")
+            if clicker == "unlinked"
+            else SlackAuthorization("U2", User(), ThreadIdentity("bob"), github_available=False)
+            if clicker == "tokenless"
+            else SlackAuthorization("U2", User(), ThreadIdentity("bob"))
+        ),
+    )
+    monkeypatch.setattr(
+        pr_handoff.PrHandoff,
+        "visible_to",
+        AsyncMock(return_value=clicker != "no_repo_access"),
+    )
+    process = AsyncMock()
+    monkeypatch.setattr(slack_routes.service, "process_slack_mention", process)
+    handoff = pr_handoff.PrHandoff(
+        channel_id="C1",
+        thread_ts="1.0",
+        owner="langchain-ai",
+        repo="langchainplus",
+        head="robin/fix",
+        base="main",
+        nonce="n1",
+    )
+    blocks = handoff.blocks()
+    payload = _option_payload()
+    payload["actions"][0] = blocks[1]["elements"][0] | {"action_ts": "3.0"}
+    payload["message"]["blocks"] = blocks
+    payload["user"]["id"] = "U2"
+    payload["team"] = {"id": "T1"}
+
+    background = BackgroundTasks()
+    response = await slack_routes.slack_interactivity(_request(payload), background)
+
+    if clicker != "linked":
+        assert response.get("status") == "ignored"
+        assert not background.tasks
+        update.assert_not_awaited()
+        assert (link_prompt.await_count, notify.await_count) == (
+            (1, 0) if clicker == "unlinked" else (0, 1)
+        )
+        assert not memory_event_claims.held
+        return
+    assert response.get("status") == "accepted"
+    await background()
+    request = process.await_args.args[0]
+    assert request.user_id == "U2"
+    assert request.option_selection and request.explicit_request
+    assert request.thread_ts == "1.0" and request.team_id == "T1"
+    assert "langchain-ai/langchainplus:robin/fix" in request.text
+    assert "<@U2>" in request.turn_context
+    assert request.pr_handoff is not None
+    assert request.pr_handoff.allows(
+        owner="langchain-ai", repo="langchainplus", head="robin/fix", base="main"
+    )
+    assert not [b for b in update.await_args.kwargs["blocks"] if b.get("type") == "actions"]
+    second = await slack_routes.slack_interactivity(_request(payload), BackgroundTasks())
+    assert second.get("status") == "ignored"
+    process.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["approver", "someone_else", "forged", "unpostable", "moved", "external", "private"],
+)
+async def test_thread_reply_posts_once_verbatim_for_its_approver(
+    monkeypatch: pytest.MonkeyPatch, memory_event_claims: MemoryEventClaims, case: str
+) -> None:
+    from openswe.slack import thread_reply
+
+    monkeypatch.setenv("DASHBOARD_JWT_SECRET", "test-secret")
+    context = SlackChannelContext(is_ext_shared=False, is_pending_ext_shared=False)
+    monkeypatch.setattr(slack_routes.common, "verify_slack_signature", lambda **_kwargs: True)
+    destination_channel = SlackChannelContext(
+        is_ext_shared=case == "external",
+        is_pending_ext_shared=False,
+        is_private=case == "private",
+    )
+    monkeypatch.setattr(
+        slack_routes.common,
+        "resolve_slack_channel_context",
+        AsyncMock(
+            side_effect=lambda channel, **_: destination_channel if channel == "C9" else context
+        ),
+    )
+    approver = User(id="00000000-0000-0000-0000-000000000001")
+    clicker, login = (
+        (User(id="00000000-0000-0000-0000-000000000002"), "eve")
+        if case == "someone_else"
+        else (approver, "mdrxy")
+    )
+    monkeypatch.setattr(
+        SlackAuthorization,
+        "resolve",
+        AsyncMock(return_value=SlackAuthorization("U1", clicker, ThreadIdentity(login))),
+    )
+    location = {"channel_id": "C9", "thread_ts": "9.5" if case == "moved" else "9.0"}
+    destination = SimpleNamespace(
+        metadata={"source": "slack", "source_context": {"slack_thread": location}}
+    )
+    monkeypatch.setattr(thread_reply.THREADS, "get", AsyncMock(return_value=destination))
+    postable = AsyncMock(side_effect=HTTPException(403) if case == "unpostable" else None)
+    monkeypatch.setattr(thread_reply, "assert_thread_postable", postable)
+    monkeypatch.setattr(thread_reply, "update_slack_message", AsyncMock())
+    notify = AsyncMock()
+    monkeypatch.setattr(thread_reply, "post_slack_ephemeral_message", notify)
+    monkeypatch.setattr(slack_routes.common, "post_slack_ephemeral_message", notify)
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr(thread_reply.SlackChannel, "has_member", AsyncMock(return_value=False))
+    monkeypatch.setattr(thread_reply, "post_slack_thread_reply", post)
+    concierge = AsyncMock()
+    monkeypatch.setattr(thread_reply, "note_for_concierge", concierge)
+    reply = thread_reply.ThreadReply.new(
+        thread_reply.Destination(thread_id="thread-9", channel_id="C9", thread_ts="9.0"),
+        "Hi <@U9>, add /model:perf to **ship** it.",
+        user_id=str(approver.id),
+    )
+    if case == "forged":
+        reply = reply.model_copy(update={"text": "Something else entirely."})
+    blocks = reply.blocks("U1", None)
+    payload = _option_payload()
+    payload["actions"][0] = blocks[2]["elements"][0] | {"action_ts": "3.0"}
+    payload["message"]["blocks"] = blocks
+
+    background = BackgroundTasks()
+    response = await slack_routes.slack_interactivity(_request(payload), background)
+    await background()
+
+    if case != "approver":
+        post.assert_not_awaited()
+        notify.assert_awaited_once()
+        assert not memory_event_claims.held
+        if case == "unpostable":
+            assert postable.await_args.args[1] == "mdrxy"
+        return
+    assert response.get("status") == "accepted"
+    text = "Hi <@U9>, add /model:perf to **ship** it."
+    assert post.await_args.args == ("C9", "9.0", text)
+    posted_blocks = post.await_args.kwargs["blocks"]
+    assert posted_blocks[0] == {"type": "markdown", "text": text}
+    assert posted_blocks[-1]["block_id"] == post.await_args.kwargs["notice"].block_id
+    concierge.assert_awaited_once()
+    again = await slack_routes.slack_interactivity(_request(payload), BackgroundTasks())
+    assert again.get("status") == "ignored"
+    post.assert_awaited_once()

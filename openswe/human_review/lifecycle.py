@@ -13,6 +13,7 @@ from uuid import UUID
 
 import httpx2
 
+from openswe import baby_sit
 from openswe.dashboard.profiles import PROFILES
 from openswe.dispatch import dispatch_agent_run
 from openswe.expedited_review import card as expedited_card
@@ -31,7 +32,7 @@ from openswe.expedited_review.readiness import (
 from openswe.expedited_review.reviews import dismiss_approval
 from openswe.github.http import GitHubAppUnavailable, or_none
 from openswe.github.pull_request_status import PullRequestClient
-from openswe.github.pull_requests import PullRequestPayload
+from openswe.github.pull_requests import PullRequest, PullRequestPayload
 from openswe.github.repo_files import RepoSettings
 from openswe.github.repositories import Repository
 from openswe.human_review import card as standard_card
@@ -44,6 +45,7 @@ from openswe.human_review.requests import (
     HumanReviewRequest,
     RequestState,
 )
+from openswe.human_review.settling import CloseTarget
 from openswe.input_messages import InputMessageContext, SystemIdentity
 from openswe.prompts import prompt
 from openswe.run_config import RunConfig
@@ -207,6 +209,33 @@ class ReviewCard:
                 agent_thread_id=approval.thread_id or None,
             )
 
+    async def post_expedited_once(
+        self,
+        *,
+        title: str,
+        files: list[ChangedFile],
+        diff_image: asyncio.Future[str | None] | None = None,
+        configured_channel: str | None = None,
+    ) -> bool:
+        """Post and record the card once across nomination and recovery."""
+        if diff_image is not None:
+            await diff_image  # Don't hold the row lock while Slack processes the upload.
+        async with HumanReviewRequest.locked(self.request.id) as (_, row):
+            if row is None:
+                return False
+            self.request = row
+            if not row.unpublished:
+                return False
+            if configured_channel is not None and "expedited_review_channel" not in row.run_config:
+                row.run_config = {
+                    **row.run_config,
+                    "expedited_review_channel": configured_channel,
+                }
+            row.slack_message_ts = await self.post_expedited(
+                title=title, files=files, diff_image=diff_image
+            )
+        return True
+
     @property
     def _span_tags(self) -> dict[str, object]:
         return {"human_review.request_id": str(self.request.id)}
@@ -273,7 +302,24 @@ class ReviewCard:
         if undrafted and (current := await HumanReviewRequest.get(self.request.id)) is not None:
             self.request = current
             await self.refresh()
+        if undrafted:
+            await self._wake_baby_sit()
         return True
+
+    async def _wake_baby_sit(self) -> None:
+        """A green draft's watch rests until it's ready; tell it the card no longer waits.
+
+        Confirming in Slack after undrafting on GitHub sends no ``ready_for_review`` webhook.
+        """
+        pr = self.request.pull_request
+        try:
+            await baby_sit.wake_watch(pr.owner, pr.repo, pr.number)
+        except Exception:
+            logger.warning(
+                "Could not wake the baby-sit watch for a ready card",
+                extra={"request_id": str(self.request.id)},
+                exc_info=True,
+            )
 
     async def publish_when_ready(self) -> bool:
         """Recover an authorized post without treating GitHub readiness as permission to send."""
@@ -292,29 +338,22 @@ class ReviewCard:
                 extra={"request_id": str(self.request.id)},
             )
             return False
-        async with HumanReviewRequest.locked(self.request.id) as (_, row):
-            if row is None or not row.unpublished:
-                return True
-            pr = row.pull_request
-            settings = await RepoSettings.cached(pr.owner, pr.repo)
-            row.run_config = {
-                **row.run_config,
-                "expedited_review_channel": settings.channel_for_files(
-                    [file.filename for file in files]
-                ),
-            }
-            try:
-                row.slack_message_ts = await ReviewCard(row).post_expedited(
-                    title=row.pull_request.title, files=files
-                )
-            except SlackRequestError as exc:
-                logger.warning(
-                    "Could not publish ready expedited card",
-                    extra={"request_id": str(row.id), "slack_error": exc.code},
-                )
-                return False
-        self.request = row
-        await self.broadcast_configured()
+        pr = self.request.pull_request
+        settings = await RepoSettings.cached(pr.owner, pr.repo)
+        try:
+            posted = await self.post_expedited_once(
+                title=pr.title,
+                files=files,
+                configured_channel=settings.channel_for_files([file.filename for file in files]),
+            )
+        except SlackRequestError as exc:
+            logger.warning(
+                "Could not publish ready expedited card",
+                extra={"request_id": str(self.request.id), "slack_error": exc.code},
+            )
+            return False
+        if posted:
+            await self.broadcast_configured()
         return True
 
     async def post_standard(self) -> str:
@@ -898,11 +937,13 @@ class ReviewCard:
         if skip_on_preview("update_blocked_reactions"):
             return
         request = self.request
-        if request.kind != "posted" or not request.slack_channel_id or not request.slack_message_ts:
+        if request.kind != "posted":
             return
         await self.update_post_reactions(snapshot)
 
-    async def update_post_reactions(self, snapshot: PullRequestSnapshot | None = None) -> None:
+    async def update_post_reactions(
+        self, snapshot: PullRequestSnapshot | None = None, *, in_merge_queue: bool | None = None
+    ) -> None:
         """Positive reactions need every linked PR; any active PR can supply a blocker.
 
         The post's lock keeps reaction writes in order, so a stale update can't undo a newer one.
@@ -911,6 +952,8 @@ class ReviewCard:
             return
         request = self.request
         channel_id, message_ts = request.slack_channel_id, request.slack_message_ts
+        if not channel_id or not message_ts:
+            return
         async with HumanReviewRequest.locked_post(channel_id, message_ts) as rows:
             row = next((row for row in rows if row.id == request.id), None)
             if row is None:
@@ -922,6 +965,9 @@ class ReviewCard:
                     "posted_conflicted": snapshot.mergeable is False
                     or snapshot.mergeable_state == "dirty",
                 }
+                in_merge_queue = snapshot.in_merge_queue
+            if in_merge_queue is not None and row.state == "open":
+                row.run_config = {**row.run_config, "posted_queued": in_merge_queue}
             active = [row for row in rows if row.state == "open"]
             expected = row.run_config.get("posted_pr_urls")
             complete = not isinstance(expected, list) or set(expected) == {
@@ -931,6 +977,9 @@ class ReviewCard:
                 "warning": False,
                 "construction": any(row.run_config.get("posted_conflicted") for row in active),
                 "pencil2": any(row.run_config.get("posted_draft") for row in active),
+                "pr-queued": complete
+                and bool(active)
+                and all(row.run_config.get("posted_queued") is True for row in active),
                 "white_check_mark": False,
             }
             if complete and all(row.state == "merged" for row in rows):
@@ -1173,29 +1222,47 @@ class ReviewPicks:
         return dropped
 
 
-async def close_for_pull_request(owner: str, repo: str, number: int) -> None:
-    """Settle a PR's open card once the PR is closed on GitHub, whoever closed it.
+async def close_for_pull_request(
+    owner: str, repo: str, number: int, *, retries: int = 0, repair_state: bool = False
+) -> bool:
+    """Settle a PR's open card using its current GitHub state, not a prior observation.
 
-    Reads the PR's current state, so a late webhook cannot close a card for a reopened
-    PR. Only the card and the merged reaction change: nothing new is posted and the
-    agent is not woken.
+    A late webhook therefore cannot close a card for a reopened PR. Only the card and the
+    merged reaction change: nothing new is posted and the agent is not woken. A failed
+    read is retried with backoff, since nothing else revisits a closed PR.
+
+    The daily sweep passes ``repair_state``, having no close webhook: the stored state is
+    repaired before the request retires, and a concurrent write that prevents the repair,
+    or a failed read, leaves the request open for the next sweep instead of a retry.
     """
     request = await HumanReviewRequest.active_for(owner, repo, number)
     if request is None:
-        return
+        return False
     try:
         async with PullRequestClient.as_app(owner, repo, number) as pull:
+            read_at = datetime.now(UTC)
             payload = await or_none(pull.pull())
     except GitHubAppUnavailable:
         payload = None
     if payload is None:
         logger.warning(
             "Could not read a closed pull request to settle its review card",
-            extra={"request_id": str(request.id), "kind": request.kind},
+            extra={"request_id": str(request.id), "kind": request.kind, "retries": retries},
         )
-        return
+        if not repair_state:
+            await CloseTarget(owner, repo, number, retries).retry()
+        return False
     current = PullRequestPayload.model_validate(payload)
+    if not current.merged and current.state != "closed":
+        return False
+    if repair_state and not await PullRequest.record_state(
+        request.pull_request_id,
+        "merged" if current.merged else "closed",
+        unless_changed_since=read_at,
+    ):
+        return False
     if current.merged:
         await ReviewCard(request).mark_merged()
-    elif current.state == "closed":
+    else:
         await ReviewCard(request).mark_closed()
+    return True

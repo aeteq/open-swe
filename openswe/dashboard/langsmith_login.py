@@ -3,17 +3,19 @@
 import asyncio
 import logging
 import secrets
-from collections.abc import AsyncIterator, Mapping
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode, urlparse
+from uuid import UUID
 
 import httpx2
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openswe.config import ENV
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-LANGSMITH_AUTHORIZATION_TTL = timedelta(seconds=60)
+LANGSMITH_AUTHORIZATION_TTL = timedelta(minutes=15)
 LANGSMITH_WORKSPACE_LOGIN_SINCE = datetime(2026, 11, 12, 4, 15, 14, tzinfo=UTC)
 # The callback already registered on the LangSmith OAuth client.
 LANGSMITH_LOGIN_CALLBACK_PATH = "/dashboard/api/langsmith/callback"
@@ -48,6 +50,7 @@ LANGSMITH_STATE_COOKIE_PATH = "/dashboard/api/langsmith"
 # resending it cannot replay an authorization code.
 LANGSMITH_RATE_LIMIT_ATTEMPTS = 3
 LANGSMITH_RATE_LIMIT_MAX_WAIT = 2.0
+MAX_CACHED_USER_GROUPS = 4096
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,10 @@ class LangSmithAccount(BaseModel):
     email: str = ""
     name: str = ""
     picture: str = ""
+
+    def handoff_claims(self) -> dict[str, JsonValue]:
+        """What a renewal flow keeps: only whose grant was renewed; the tokens are stored."""
+        return {"langsmith_subject": self.sub}
 
     def require_allowed_org(self, org_id: str) -> None:
         if not org_id or self.ls_org_id != org_id:
@@ -131,6 +138,60 @@ class LangSmithOrgDiscovery:
 
 
 LANGSMITH_ORG_DISCOVERY = LangSmithOrgDiscovery()
+
+
+type UserGroupsKey = tuple[str, str, str]
+
+
+class LangSmithUserGroups:
+    """Each linked user's LangSmith group IDs, kept for ``LANGSMITH_AUTHORIZATION_TTL``.
+
+    Trace routing reads them as runs start and sends open, all from Robin's shared egress
+    IPs, so an uncached lookup per message exhausts LangSmith's per-IP rate limit. A
+    group change therefore reroutes traces only after the cached answer expires. Failed
+    lookups are not kept.
+    """
+
+    def __init__(self) -> None:
+        self.known: OrderedDict[UserGroupsKey, tuple[frozenset[str], float]] = OrderedDict()
+        self.looking_up: dict[UserGroupsKey, asyncio.Task[frozenset[str]]] = {}
+
+    async def get(
+        self, key: UserGroupsKey, lookup: Callable[[], Awaitable[frozenset[str]]]
+    ) -> frozenset[str]:
+        known = self.known.get(key)
+        if known is not None and known[1] > monotonic():
+            return known[0]
+        task = self.looking_up.get(key)
+        if task is None:
+            task = asyncio.create_task(self._remember(key, lookup))
+            self.looking_up[key] = task
+            task.add_done_callback(lambda done: self._finish(key, done))
+        # A run start and its send trace look up the same owner at once; they share one
+        # lookup, which one of them going away must not cancel.
+        return await asyncio.shield(task)
+
+    async def _remember(
+        self, key: UserGroupsKey, lookup: Callable[[], Awaitable[frozenset[str]]]
+    ) -> frozenset[str]:
+        groups = await lookup()
+        self.known[key] = (groups, monotonic() + LANGSMITH_AUTHORIZATION_TTL.total_seconds())
+        self.known.move_to_end(key)
+        while len(self.known) > MAX_CACHED_USER_GROUPS:
+            self.known.popitem(last=False)
+        return groups
+
+    def _finish(self, key: UserGroupsKey, task: asyncio.Task[frozenset[str]]) -> None:
+        if self.looking_up.get(key) is task:
+            del self.looking_up[key]
+        if not task.cancelled():
+            task.exception()
+
+    def clear(self) -> None:
+        self.known.clear()
+
+
+LANGSMITH_USER_GROUPS = LangSmithUserGroups()
 
 
 class LangSmithLogin:
@@ -239,22 +300,26 @@ class LangSmithLogin:
         *,
         redirect_uri: str,
         redirect_to: str,
-        nonce: str,
+        nonce: str | None,
         handoff_challenge: str | None,
         handoff_port: int | None,
         connect_slack: bool = False,
+        connect_challenge: str | None = None,
+        linking_user_id: str | None = None,
     ) -> str:
         endpoints = await self.metadata()
         verifier = secrets.token_urlsafe(32)
         state = issue_state(
             redirect_to=redirect_to,
-            nonce_hash=hash_state_nonce(nonce),
+            nonce_hash=hash_state_nonce(nonce) if nonce is not None else None,
             handoff_challenge=handoff_challenge,
             handoff_port=handoff_port,
             provider="langsmith",
             encrypted_code_verifier=encrypt_token(verifier),
             redirect_uri=redirect_uri,
             connect_slack=connect_slack,
+            connect_challenge=connect_challenge,
+            linking_user_id=linking_user_id,
         )
         params = {
             "response_type": "code",
@@ -274,20 +339,29 @@ class LangSmithLogin:
         self, token: str, *, userinfo_endpoint: str | None = None
     ) -> LangSmithAccount:
         await self.require_configured()
-        data = await self.request(
-            "GET", userinfo_endpoint or self.issuer + "/userinfo", token=token
+        # The organization list is fetched alongside the identity, but read only once the
+        # identity is valid, so its errors still come first.
+        listing = asyncio.ensure_future(
+            self.request("GET", self.issuer + "/orgs?skip_create=true", token=token)
         )
         try:
-            account = LangSmithAccount.model_validate(data)
-        except ValidationError as exc:
-            raise HTTPException(502, "Invalid LangSmith identity response") from exc
-        try:
-            account.require_allowed_org(self.org_id)
-        except UnauthorizedUser as exc:
-            raise HTTPException(403, "Your LangSmith organization is not authorized") from exc
-        organizations = await self.request(
-            "GET", self.issuer + "/orgs?skip_create=true", token=token
-        )
+            data = await self.request(
+                "GET", userinfo_endpoint or self.issuer + "/userinfo", token=token
+            )
+            try:
+                account = LangSmithAccount.model_validate(data)
+            except ValidationError as exc:
+                raise HTTPException(502, "Invalid LangSmith identity response") from exc
+            try:
+                account.require_allowed_org(self.org_id)
+            except UnauthorizedUser as exc:
+                raise HTTPException(403, "Your LangSmith organization is not authorized") from exc
+        except BaseException:
+            # The identity's error is the one raised; a failed listing's is dropped.
+            listing.add_done_callback(lambda task: task.cancelled() or task.exception())
+            listing.cancel()
+            raise
+        organizations = await listing
         if not isinstance(organizations, list):
             raise HTTPException(502, "Invalid LangSmith organization response")
         if not any(isinstance(org, dict) and org.get("id") == self.org_id for org in organizations):
@@ -329,6 +403,50 @@ class LangSmithLogin:
             str(tokens["access_token"]), userinfo_endpoint=endpoints["userinfo_endpoint"]
         )
         return account, tokens, endpoints["token_endpoint"], requested_at
+
+    async def keep(
+        self,
+        user: User,
+        account: LangSmithAccount,
+        tokens: dict[str, object],
+        token_endpoint: str,
+        requested_at: datetime,
+    ) -> None:
+        """Store the grant a sign-in returned as ``user``'s, and retire their lost-login warning."""
+        from openswe.notifications.service import AppNotification
+
+        key = f"user:{user.id}"
+        async with refresh_guard("langsmith_login", key):
+            await self.save(
+                key,
+                tokens,
+                token_endpoint,
+                email=account.email or None,
+                requested_at=requested_at,
+            )
+            try:
+                await AppNotification.resolve(user.id, key_prefix="langsmith-login-lost:")
+            except Exception:
+                logger.warning(
+                    "Could not retire a recovered login warning",
+                    extra={"robin_user_id": str(user.id)},
+                    exc_info=True,
+                )
+
+    async def renew(
+        self, user_id: UUID | None, state: Mapping[str, object], code: str
+    ) -> LangSmithAccount:
+        """Finish a sign-in someone started to renew their own grant; refuse another account's."""
+        from openswe.users import User
+
+        account, tokens, token_endpoint, requested_at = await self.complete(state, code)
+        user = await User.for_identity("langsmith", account.sub)
+        if user is None or user.id != user_id:
+            raise HTTPException(
+                403, "Sign in to LangSmith with the account you use Robin with, then try again"
+            )
+        await self.keep(user, account, tokens, token_endpoint, requested_at)
+        return account
 
     @staticmethod
     def tokens(data: object) -> dict[str, object]:
@@ -401,15 +519,29 @@ class LangSmithLogin:
         return (await self.authorize_session(principal, user=user)).token
 
     async def user_group_ids(self, user: User, ls_user_id: str) -> set[str]:
-        """Resolve the linked user's current workspace and organization group IDs."""
+        """The linked user's workspace and organization group IDs, as of at most
+        ``LANGSMITH_AUTHORIZATION_TTL`` ago."""
         organization_id, workspace_id = await LANGSMITH_ORG_DISCOVERY.resolve()
+        groups = await LANGSMITH_USER_GROUPS.get(
+            (str(user.id), ls_user_id, workspace_id),
+            lambda: self.fetch_user_group_ids(user, ls_user_id, organization_id, workspace_id),
+        )
+        return set(groups)
+
+    async def fetch_user_group_ids(
+        self, user: User, ls_user_id: str, organization_id: str, workspace_id: str
+    ) -> frozenset[str]:
         token = await self.authorize_user(user)
         async with httpx2.AsyncClient(
             timeout=httpx2.Timeout(5.0, connect=2.0), transport=pooled_transport()
         ) as client:
             response = await client.get(
                 ENV.LANGSMITH_ENDPOINT.get().rstrip("/") + "/auth",
-                headers={"Authorization": f"Bearer {token}", "X-Tenant-Id": workspace_id},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Tenant-Id": workspace_id,
+                    "X-User-Id": ls_user_id,
+                },
                 follow_redirects=False,
             )
             response.raise_for_status()
@@ -420,13 +552,13 @@ class LangSmithLogin:
             or data.get("tenant_id") != workspace_id
             or data.get("ls_user_id") != ls_user_id
         ):
-            return set()
+            return frozenset()
         group_ids: set[str] = set()
         for field in ("user_group_ids", "org_user_group_ids"):
             groups = data.get(field)
             if isinstance(groups, list):
                 group_ids.update(group for group in groups if isinstance(group, str))
-        return group_ids
+        return frozenset(group_ids)
 
     async def credential(self, key: str, *, session: AsyncSession | None = None) -> OAuthCredential:
         async with postgres.session(session) as session:

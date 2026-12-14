@@ -43,11 +43,14 @@ from openswe.github.sandbox_budget import PURGE_JOB as SANDBOX_GITHUB_CALL_PURGE
 from openswe.github.sandbox_budget import PURGE_SCHEDULE as SANDBOX_GITHUB_CALL_SCHEDULE
 from openswe.github.sandbox_budget import SandboxGitHubCalls
 from openswe.github.webhook import PreviewReady
+from openswe.human_review import closed_sweep
 from openswe.human_review.deadlines import SCHEDULER_TASK as HUMAN_REVIEW_DEADLINE
+from openswe.human_review.lifecycle import close_for_pull_request
+from openswe.human_review.settling import CLOSE_JOB as HUMAN_REVIEW_CLOSE
 from openswe.human_review.settling import SETTLE_JOB as HUMAN_REVIEW_SETTLE
-from openswe.human_review.settling import SettleTarget
+from openswe.human_review.settling import CloseTarget, SettleTarget
 from openswe.human_review.standard import run_deadline, settle_pull_request, settle_repository
-from openswe.jobs import queue
+from openswe.jobs import WAKE_THREAD_JOB, queue
 from openswe.jobs.cron_import import import_agent_server_crons
 from openswe.jobs.queue import Job
 from openswe.jobs.worker import WORKER, JobWorker
@@ -56,6 +59,7 @@ from openswe.mcp.cards import RESUME_JOB as MANAGED_TOOLS_CARD_RESUME
 from openswe.mcp.cards import ConnectCard, ConsentWait
 from openswe.merge_queue.controller import start_queue
 from openswe.merge_queue.diagnosis import JOB as MERGE_QUEUE_RECOVERY
+from openswe.merge_queue.diagnosis import REPAIR_JOB as MERGE_QUEUE_CONFLICT_REPAIR
 from openswe.merge_queue.diagnosis import QueueRecovery
 from openswe.merge_queue.runtime import JOB_KIND as MERGE_QUEUE_RECONCILE
 from openswe.merge_queue.runtime import reconcile_queue
@@ -71,6 +75,13 @@ from openswe.plugins.records import (
 from openswe.proactivity.heartbeat import ProactiveHeartbeat
 from openswe.review.approval_withdrawal import ApprovalWithdrawal
 from openswe.review.sandboxes import ReviewSandboxes
+from openswe.review_apps.cleanup import (
+    SWEEP_JOB as REVIEW_APP_CLOSED_SWEEP,
+)
+from openswe.review_apps.cleanup import (
+    SWEEP_SCHEDULE as REVIEW_APP_CLOSED_SWEEP_SCHEDULE,
+)
+from openswe.review_apps.cleanup import ReviewAppData
 from openswe.routing.channel_rules import JOIN_JOB as CHANNEL_RULE_JOIN
 from openswe.routing.channel_rules import KICKOFF_JOB as CHANNEL_RULE_KICKOFF
 from openswe.routing.channel_rules import RuleChannel
@@ -106,7 +117,7 @@ from openswe.threads.stalls import fail_stalled_runs
 from openswe.threads.status import RECONCILE_JOB as THREAD_STATUS_RECONCILE
 from openswe.threads.status import RECONCILE_SCHEDULE, reconcile_busy_threads
 from openswe.threads.workflow_approval import WORKER_RETRY_JOB, deliver_worker_retry
-from openswe.tools.schedule_thread_wakeup import WAKE_THREAD_JOB, run_thread_wakeup
+from openswe.tools.schedule_thread_wakeup import run_thread_wakeup
 from openswe.webhooks.event_subscriptions import EventSubscription
 
 logger = logging.getLogger(__name__)
@@ -120,6 +131,7 @@ SEGMENT_WORKER: Final = JobWorker(max_in_flight=2)
 SEGMENT_WORKER.register(SEGMENT_JOB)(SegmentDelivery.deliver)
 WORKER.register(MERGE_QUEUE_RECONCILE)(reconcile_queue)
 WORKER.register(MERGE_QUEUE_RECOVERY)(QueueRecovery.run)
+WORKER.register(MERGE_QUEUE_CONFLICT_REPAIR)(QueueRecovery.run_conflict_repair)
 WORKER.register(REQUIRED_CHECK_REFRESH)(refresh_required_checks)
 WORKER.register(GITHUB_QUOTA_SAMPLE)(InstallationQuota.sample)
 WORKER.register(GATEWAY_SPEND_SAMPLE)(SharedKeySpend.sample)
@@ -128,6 +140,7 @@ WORKER.register("event_subscription_timeout")(EventSubscription.wake_on_timeout)
 WORKER.register(ApprovalWithdrawal.JOB)(ApprovalWithdrawal.retry)
 WORKER.register(ThreadSandbox.DELETE_JOB)(ThreadSandbox.delete_job)
 WORKER.register(ReviewSandboxes.JOB)(ReviewSandboxes.run)
+WORKER.register(closed_sweep.JOB)(closed_sweep.sweep)
 WORKER.register(ReviewScoutTarget.RETRY_JOB)(ReviewScoutTarget.retry)
 WORKER.register(BlockedReview.JOB)(BlockedReview.retry)
 WORKER.register(WORKER_RETRY_JOB)(deliver_worker_retry)
@@ -286,6 +299,15 @@ async def _human_review_settle(job: Job) -> None:
         await settle_pull_request(target.owner, target.repo, target.number, retries=target.retries)
 
 
+@WORKER.register(HUMAN_REVIEW_CLOSE)
+async def _human_review_close(job: Job) -> None:
+    target = CloseTarget.from_job(job)
+    if target is not None:
+        await close_for_pull_request(
+            target.owner, target.repo, target.number, retries=target.retries
+        )
+
+
 @_sandbox_work(RECONCILE)
 async def _reconcile(_job: Job) -> object:
     return await reconcile_stale_runs()
@@ -353,6 +375,11 @@ async def _plugin_attachment_sweep(_job: Job) -> None:
     await AttachmentObjects.sweep_configured()
 
 
+@WORKER.register(REVIEW_APP_CLOSED_SWEEP)
+async def _review_app_closed_sweep(_job: Job) -> None:
+    await ReviewAppData.sweep_closed()
+
+
 @WORKER.register(WAKE_THREAD_JOB)
 async def _wake_thread(job: Job) -> None:
     if job.lapsed_lease is not None:
@@ -414,6 +441,12 @@ async def start_jobs() -> None:
         ),
         lambda: queue.schedule(
             ProactiveHeartbeat.JOB, cron=ProactiveHeartbeat.SCHEDULE, key=ProactiveHeartbeat.JOB
+        ),
+        lambda: queue.schedule(closed_sweep.JOB, cron=closed_sweep.SCHEDULE, key=closed_sweep.JOB),
+        lambda: queue.schedule(
+            REVIEW_APP_CLOSED_SWEEP,
+            cron=REVIEW_APP_CLOSED_SWEEP_SCHEDULE,
+            key=REVIEW_APP_CLOSED_SWEEP,
         ),
     ]
     for step in steps:

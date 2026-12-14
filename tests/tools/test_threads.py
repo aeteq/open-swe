@@ -10,11 +10,13 @@ from fastapi import HTTPException
 from langchain_core.messages import HumanMessage
 
 from openswe import run_config
+from openswe.dashboard.options import SUPPORTED_MODELS
 from openswe.input_messages import human_input, person_introduction
 from openswe.message_queue import QueuedMessage
 from openswe.slack import allowed_bots
 from openswe.threads.index import IndexedThread
 from openswe.utils.dashboard_handoff import dashboard_input_context
+from tests.support.models import TestModels
 
 threads_tool = importlib.import_module("openswe.tools.threads")
 slack_channels = importlib.import_module("openswe.slack.tools.channels")
@@ -307,7 +309,8 @@ async def test_list_threads_outcomes_and_pagination(
             "hasMore": offset + limit < len(records),
         }
 
-    records[0]["final_message"] = outcome
+    records[0]["finalMessage"] = outcome
+    records[4]["finalMessage"] = "Recorded when the run settled."
     records[1]["messages"] = [{"role": "assistant", "content": outcome}]
 
     seen_select: list[list[str] | None] = []
@@ -315,7 +318,7 @@ async def test_list_threads_outcomes_and_pagination(
     async def get_state(
         thread_id: str, *, select: list[str] | None = None
     ) -> dict[str, object] | None:
-        assert thread_id not in {"thread-0", "thread-1"}
+        assert thread_id not in {"thread-0", "thread-1", "thread-4"}
         seen_select.append(select)
         if thread_id == "thread-48":
             return None
@@ -356,13 +359,14 @@ async def test_list_threads_outcomes_and_pagination(
         assert collected[1]["final_message"] == outcome[:500]
         assert collected[2]["final_message"] == outcome[:500]
         assert collected[3]["final_message"] == "No eligible backports."
+        assert collected[4]["final_message"] == "Recorded when the run settled."
         assert collected[-2]["final_message"] is None
         assert collected[-1]["final_message"] is None
     else:
         assert collected[0]["plan"] == records[0]["plan"]
         assert collected[0]["pr"] == records[0]["pr"]
-        assert collected[0]["final_message"] == outcome
-        assert "final_message" not in collected[2]
+        assert collected[0]["finalMessage"] == outcome
+        assert "finalMessage" not in collected[2]
 
 
 _AUTOMATION_ID = "706242c0-edba-4ab7-a342-154c354f9946"
@@ -1311,6 +1315,8 @@ async def test_manage_thread_rechecks_admin_cancel(monkeypatch: pytest.MonkeyPat
 async def test_manage_thread_sends_to_busy_thread_like_the_dashboard(
     monkeypatch: pytest.MonkeyPatch, result: dict[str, object], mode: str
 ) -> None:
+    from openswe.slack.routed_work import RoutedWork
+
     reply = json.dumps({"id": 1, "type": "success", "result": result}).encode()
     proxy = AsyncMock(return_value=(200, reply, "application/json"))
     monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
@@ -1320,6 +1326,13 @@ async def test_manage_thread_sends_to_busy_thread_like_the_dashboard(
         AsyncMock(return_value={"id": "thread-1", "planMode": False}),
     )
     monkeypatch.setattr(threads_tool, "proxy_dashboard_thread_commands", proxy)
+    monkeypatch.setattr(threads_tool, "_config", lambda: {"configurable": {"thread_id": "origin"}})
+    handed_off: list[tuple[str, str, str | None]] = []
+
+    async def hand_off(self: RoutedWork, destination: str, run_id: str | None) -> None:
+        handed_off.append((self.thread_id, destination, run_id))
+
+    monkeypatch.setattr(RoutedWork, "hand_off", hand_off)
 
     sent = await threads_tool.manage_thread("thread-1", "send_message", message="Continue")
 
@@ -1327,6 +1340,9 @@ async def test_manage_thread_sends_to_busy_thread_like_the_dashboard(
     assert sent["mode"] == mode
     assert sent["run_id"] == result["run_id"]
     assert sent["recipient_thread_id"] == "thread-1"
+    # A steerable message may still run on its own, so its queued run owes a report.
+    assert handed_off == [("origin", "thread-1", result["run_id"])]
+    assert ("note" in sent) is (mode == "steered")
 
 
 @pytest.mark.parametrize(
@@ -1539,3 +1555,251 @@ async def test_public_worker_can_only_reply_to_its_owners_relaying_private_threa
             "status_code": 403,
         }
         proxy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("preference", "expected_model"),
+    [
+        ("anthropic:claude-opus-5-5", "anthropic:claude-opus-5-5"),
+        ("", None),
+        ("example:retired-model", None),
+    ],
+)
+async def test_start_thread_uses_personal_model_on_the_first_handed_off_run(
+    monkeypatch: pytest.MonkeyPatch,
+    preference: str,
+    expected_model: str | None,
+) -> None:
+    from openswe.dashboard.settings import Settings
+    from openswe.slack.routed_work import RoutedWork
+    from openswe.threads import runs as thread_runs
+    from openswe.threads.identity import ThreadIdentity
+    from openswe.users.preferences import UserPreferences
+
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(threads_tool, "_config", lambda: {"configurable": {"thread_id": "origin"}})
+    monkeypatch.setattr(thread_runs, "_ensure_dashboard_github_token", AsyncMock())
+    monkeypatch.setattr(
+        ThreadIdentity,
+        "user",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                typed_preferences=UserPreferences(
+                    default_thread_model=preference, default_thread_effort="medium"
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        thread_runs,
+        "get_settings",
+        AsyncMock(return_value=Settings({"model_selection_enabled": True})),
+    )
+    create = AsyncMock(return_value={"thread_id": "started", "metadata": {}})
+    monkeypatch.setattr(thread_runs, "create_dashboard_thread_record", create)
+    monkeypatch.setattr(thread_runs, "_build_dashboard_configurable", AsyncMock(return_value={}))
+    dispatch = AsyncMock(return_value={"run_id": "first-run"})
+    monkeypatch.setattr(thread_runs, "dispatch_agent_run", dispatch)
+    handed_off: list[tuple[str, str, str | None]] = []
+
+    async def hand_off(self: RoutedWork, destination: str, run_id: str | None) -> None:
+        handed_off.append((self.thread_id, destination, run_id))
+
+    monkeypatch.setattr(RoutedWork, "hand_off", hand_off)
+
+    started = await threads_tool.start_thread("Deflake", "Fix the flaky login test")
+
+    assert started["thread_id"] == "started"
+    assert handed_off == [("origin", "started", "first-run")]
+    assert create.call_args.kwargs["model_selection"] == ("explicit" if expected_model else "auto")
+    assert create.call_args.kwargs["model_id"] == expected_model
+    assert dispatch.call_args.args[2].get("agent_model_id") == expected_model
+    assert dispatch.call_args.args[2].get("agent_effort") == ("medium" if expected_model else None)
+
+
+_DEFAULT_OPTION = next(m for m in SUPPORTED_MODELS if m["id"] == TestModels.ANTHROPIC_ALT)
+
+
+@pytest.mark.parametrize(
+    ("pick", "pinned"),
+    [
+        ((TestModels.FIREWORKS, "high"), (TestModels.FIREWORKS, "high")),
+        # Not the workspace's effort for its default model, which differs here.
+        (
+            (TestModels.ANTHROPIC_ALT, None),
+            (TestModels.ANTHROPIC_ALT, _DEFAULT_OPTION["default_effort"]),
+        ),
+    ],
+    ids=["picked", "model-only"],
+)
+async def test_start_thread_runs_on_the_picked_model_from_its_first_run(
+    monkeypatch: pytest.MonkeyPatch,
+    pick: tuple[str, str | None],
+    pinned: tuple[str, str],
+) -> None:
+    from openswe.dashboard.settings import Settings
+    from openswe.slack.routed_work import RoutedWork
+    from openswe.tasks import service
+    from openswe.threads import runs as thread_runs
+    from openswe.threads.identity import ThreadIdentity
+    from openswe.users.preferences import UserPreferences
+
+    workspace_effort = next(
+        e for e in _DEFAULT_OPTION["efforts"] if e != _DEFAULT_OPTION["default_effort"]
+    )
+    settings = Settings(
+        {
+            "default_agent_model": TestModels.ANTHROPIC_ALT,
+            "default_agent_reasoning_effort": workspace_effort,
+            "model_selection_enabled": True,
+        }
+    )
+    monkeypatch.setattr(service, "get_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(thread_runs, "get_settings", AsyncMock(return_value=settings))
+    # The pick wins over the person's own default model.
+    monkeypatch.setattr(
+        ThreadIdentity,
+        "user",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                typed_preferences=UserPreferences(default_thread_model=TestModels.ANTHROPIC)
+            )
+        ),
+    )
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(threads_tool, "_config", lambda: {"configurable": {"thread_id": "origin"}})
+    monkeypatch.setattr(thread_runs, "_ensure_dashboard_github_token", AsyncMock())
+    record = AsyncMock(return_value={"thread_id": "started", "metadata": {}})
+    monkeypatch.setattr(thread_runs, "create_dashboard_thread_record", record)
+    monkeypatch.setattr(thread_runs, "_build_dashboard_configurable", AsyncMock(return_value={}))
+    dispatch = AsyncMock(return_value={"run_id": "first-run"})
+    monkeypatch.setattr(thread_runs, "dispatch_agent_run", dispatch)
+    monkeypatch.setattr(RoutedWork, "hand_off", AsyncMock())
+
+    started = await threads_tool.start_thread(
+        "Deflake", "Fix the flaky login test", model_id=pick[0], effort=pick[1]
+    )
+
+    assert started["success"] is True
+    created = record.await_args.kwargs
+    assert (created["model_id"], created["effort"]) == pinned
+    assert created["model_selection"] == "explicit"
+    assert dispatch.await_args.args[2] == {"agent_model_id": pinned[0], "agent_effort": pinned[1]}
+
+
+async def test_start_thread_refuses_an_unavailable_model_before_creating_a_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.dashboard.settings import Settings
+    from openswe.tasks import service
+    from openswe.threads import runs as thread_runs
+
+    monkeypatch.setattr(service, "get_settings", AsyncMock(return_value=Settings({})))
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    record = AsyncMock()
+    monkeypatch.setattr(thread_runs, "create_dashboard_thread_record", record)
+
+    started = await threads_tool.start_thread("Deflake", "Fix it", model_id="unsupported-model")
+
+    assert started["success"] is False
+    assert "choose one of" in started["error"]
+    record.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("detail_client")
+async def test_get_thread_compacts_html_plan_styles_scripts_and_inline_data_uris(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    css = ":root { --gray-25: #fcfcfc; }\n" + ("/* token */\n" * 4_500)
+    png_b64 = ("iVBORw0KGgo" * 3_000) + "\n" + ("AAAA" * 3_000)
+    svg_b64 = "PHN2Zz48L3N2Zz4=" * 500
+    webp_b64 = "UklGRg==" * 500
+    html_plan = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<title>Rollout Plan</title>"
+        f'<style type="text/css">{css}</style>'
+        f'<script type="module">console.log("{"x" * 1_000}");</script>'
+        "</head><body><main>"
+        "<h2>Milestone 1</h2>"
+        f'<img alt="Errors tab" src="data:image/png;base64,{png_b64}">'
+        f"<img alt='Chart' src='data:image/svg+xml;base64,{svg_b64}'>"
+        f'<div style="background:url(data:image/webp;base64,{webp_b64})"></div>'
+        "<h2>Milestone 2</h2><p>Keep literal <code>&lt;style&gt;</code> docs.</p>"
+        "</main></body></html>"
+    )
+    assert len(css) > threads_tool._MAX_INSPECTION_CONTENT_CHARS
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(
+        threads_tool,
+        "get_dashboard_thread",
+        AsyncMock(return_value={"id": "thread-1", "visibility": "public", "status": "finished"}),
+    )
+    monkeypatch.setattr(
+        threads_tool,
+        "get_plan_content",
+        AsyncMock(return_value={"status": "shared", "html": html_plan}),
+    )
+    monkeypatch.setattr(threads_tool, "list_plan_comments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(threads_tool, "get_workflow_push_approvals", AsyncMock(return_value={}))
+    monkeypatch.setattr(threads_tool, "_queued_message_count", AsyncMock(return_value=0))
+    monkeypatch.setattr(threads_tool, "_thread_cost", AsyncMock(return_value=None))
+
+    result = await threads_tool.get_thread("thread-1")
+
+    assert result["success"] is True
+    plan = result["plan"]
+    assert plan["format"] == "html"
+    assert plan["content_truncated"] is False
+    content = plan["content"]
+    assert "<title>Rollout Plan</title>" in content
+    assert "<h2>Milestone 1</h2>" in content
+    assert "<h2>Milestone 2</h2>" in content
+    assert "<code>&lt;style&gt;</code>" in content
+    assert 'alt="Errors tab"' in content
+    assert 'src="data:image/png;base64,[omitted]"' in content
+    assert "src='data:image/svg+xml;base64,[omitted]'" in content
+    assert "url(data:image/webp;base64,[omitted])" in content
+    assert "--gray-25" not in content
+    assert "console.log" not in content
+    assert "iVBORw0KGgo" not in content
+    assert "PHN2Zz4" not in content
+    assert "UklGRg==" not in content
+
+
+@pytest.mark.usefixtures("detail_client")
+async def test_get_thread_marks_large_plan_body_truncated_and_preserves_markdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threads_tool, "_actor", AsyncMock(return_value=_actor()))
+    monkeypatch.setattr(
+        threads_tool,
+        "get_dashboard_thread",
+        AsyncMock(return_value={"id": "thread-1", "visibility": "public", "status": "finished"}),
+    )
+    monkeypatch.setattr(threads_tool, "list_plan_comments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(threads_tool, "get_workflow_push_approvals", AsyncMock(return_value={}))
+    monkeypatch.setattr(threads_tool, "_queued_message_count", AsyncMock(return_value=0))
+    monkeypatch.setattr(threads_tool, "_thread_cost", AsyncMock(return_value=None))
+
+    large_body = "<p>" + ("word " * 12_000) + "</p>"
+    monkeypatch.setattr(
+        threads_tool,
+        "get_plan_content",
+        AsyncMock(
+            return_value={"status": "shared", "html": f"<html><body>{large_body}</body></html>"}
+        ),
+    )
+    html_result = await threads_tool.get_thread("thread-1")
+    assert html_result["plan"]["content_truncated"] is True
+    assert len(html_result["plan"]["content"]) == threads_tool._MAX_INSPECTION_CONTENT_CHARS
+
+    md_plan = "# Plan\n\n```html\n<style>body{}</style>\n```\n\ndata:image/png;base64,AAAA"
+    monkeypatch.setattr(
+        threads_tool,
+        "get_plan_content",
+        AsyncMock(return_value={"status": "shared", "markdown": md_plan}),
+    )
+    md_result = await threads_tool.get_thread("thread-1")
+    assert md_result["plan"]["format"] == "markdown"
+    assert md_result["plan"]["content_truncated"] is False
+    assert md_result["plan"]["content"] == md_plan

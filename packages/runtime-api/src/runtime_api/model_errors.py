@@ -36,6 +36,7 @@ _ERROR_TYPE_CODES: Final = {
     "ModelCallTimeoutError": "provider_timeout",
     "ModelRefusalError": "model_refused",
     "OpenAIRefusalError": "model_refused",
+    "MalformedToolCallError": "model_bad_tool_call",
     "GraphRecursionError": "step_limit",
     "RecursionError": "step_limit",
     "SandboxConnectionError": "sandbox_unreachable",
@@ -45,6 +46,8 @@ _ERROR_TYPE_CODES: Final = {
     # Not raised: the stalled-run sweep names it when it fails a run that went silent.
     "RunStalledError": "run_stalled",
 }
+
+_CONTEXT_OVERFLOW_SUFFIX: Final = "ContextOverflowError"
 
 # A provider's policy block of the request, raised as an error rather than answered as a
 # refusal: OpenAI fails a flagged request with a 400, or with an error event mid-stream.
@@ -69,8 +72,15 @@ def model_failure_kind(message: object) -> str | None:
 
 
 def code_for_error_type(error_type: str | None) -> str | None:
-    """Failure code for a bare exception class name."""
-    return _ERROR_TYPE_CODES.get(error_type) if error_type else None
+    """Failure code for an exception known only by its class name."""
+    if not error_type:
+        return None
+    # LangChain's ``ContextOverflowError`` or a provider's subclass of it, each named
+    # ``<Provider>ContextOverflowError``. Only a run that never recovered ends with one,
+    # such as a conversation summary still too long once the summarizer shortens it.
+    if error_type.endswith(_CONTEXT_OVERFLOW_SUFFIX):
+        return "context_too_long"
+    return _ERROR_TYPE_CODES.get(error_type)
 
 
 def classify_exception(exc: BaseException) -> str | None:

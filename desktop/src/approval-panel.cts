@@ -1,5 +1,6 @@
 import path from "node:path";
 import { type View, type WebContents, WebContentsView } from "electron";
+import { AppTabs } from "./tabs.cjs";
 
 type Decision = "deny" | "once" | "grant";
 
@@ -10,6 +11,7 @@ interface PendingApproval {
   threadTitle: string | null;
   concern: string | null;
   detail: string;
+  context: string | null;
   grantFolder: string | null;
 }
 
@@ -20,6 +22,9 @@ interface Queue {
 }
 
 const DECIDE_URL = "open-swe-approval://decide";
+/** The card reports the height its content needs here, and the panel fits it. */
+const SIZE_URL = "open-swe-approval://size";
+const CARD_HEIGHT = 200;
 
 interface PanelHost {
   webContents: Pick<WebContents, "getURL" | "getZoomFactor">;
@@ -42,6 +47,7 @@ class ApprovalPanel {
   private view: WebContentsView | null = null;
   private window: PanelHost | null = null;
   private showing: string | null = null;
+  private height = CARD_HEIGHT;
   private scoped = false;
   private scope: {
     threadId: string;
@@ -56,7 +62,14 @@ class ApprovalPanel {
     private readonly queue: Queue,
     private readonly currentWindow: () => PanelHost | null,
     private readonly displayFolder: (folder: string) => string,
+    /** Called when the request on screen changes, so threads can stop announcing it. */
+    private readonly changed: () => void = () => {},
   ) {}
+
+  /** Whether `id` is the request on screen now. */
+  isShowing(id: string): boolean {
+    return this.showing === id;
+  }
 
   setThread(threadId: unknown, bounds: unknown): boolean {
     if (typeof threadId !== "string" || !threadId || threadId.length > 256)
@@ -98,12 +111,13 @@ class ApprovalPanel {
   }
 
   /** Opens the panel on `id`, as a thread's Review button asks. */
-  review(id: string): void {
+  review(id: string): boolean {
     const request = this.queue.get(id);
-    if (!request || !this.matches(request)) return;
+    if (!request || !this.matches(request)) return false;
     this.later.delete(id);
     this.chosen = id;
     this.sync();
+    return true;
   }
 
   /** Shows the request to decide now, or hides the panel when none is waiting. */
@@ -112,12 +126,13 @@ class ApprovalPanel {
     if (!next) return this.hide();
     const window = this.currentWindow();
     if (!window || window.isDestroyed()) return this.hide();
+    if (this.showing !== next.id) this.height = CARD_HEIGHT;
     const bounds = this.bounds();
     if (!bounds) return this.hide();
     const view = this.attach(window);
     view.setBounds(bounds);
     if (this.showing === next.id) return;
-    this.showing = next.id;
+    this.show(next.id);
     const shown = {
       ...next,
       grantFolder: next.grantFolder
@@ -127,6 +142,8 @@ class ApprovalPanel {
     void view.webContents.loadFile(
       path.join(__dirname, "../src/approval-panel.html"),
       {
+        // A new query makes each request a fresh page; a new hash alone would not rerun it.
+        query: { request: next.id },
         hash: encodeURIComponent(JSON.stringify(shown)),
       },
     );
@@ -166,9 +183,23 @@ class ApprovalPanel {
       Math.floor((bounds.y + bounds.height) * zoom) - y,
       content.height - y,
     );
-    return width >= 480 && height >= 480
-      ? { x: content.x + x, y: content.y + y, width, height }
-      : null;
+    if (width < 480 || height < 480) return null;
+
+    const cardWidth = Math.min(768, width - 32);
+    const cardHeight = Math.min(this.height, height - 32);
+    return {
+      x: content.x + x + Math.floor((width - cardWidth) / 2),
+      y: content.y + y + height - cardHeight - 16,
+      width: cardWidth,
+      height: cardHeight,
+    };
+  }
+
+  private fit(view: WebContentsView, height: number): void {
+    if (!Number.isFinite(height) || height <= 0) return;
+    this.height = Math.ceil(height);
+    const bounds = this.bounds();
+    if (bounds) view.setBounds(bounds);
   }
 
   private matches(request: PendingApproval): boolean {
@@ -180,7 +211,19 @@ class ApprovalPanel {
     const window = this.currentWindow();
     if (!window || window.isDestroyed()) return false;
     try {
-      const match = new URL(window.webContents.getURL()).pathname.match(
+      const route = new URL(window.webContents.getURL());
+      if (
+        route.searchParams.get("draftFocused") === "true" ||
+        route.searchParams.get("subagent")
+      )
+        return false;
+      if (
+        (route.searchParams.has("panes") ||
+          route.searchParams.get("draft") === "true") &&
+        !this.scope
+      )
+        return false;
+      const match = AppTabs.appPath(route.pathname).match(
         /^\/agents\/([^/]+)\/?$/,
       );
       return Boolean(
@@ -221,7 +264,8 @@ class ApprovalPanel {
     view.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     view.webContents.on("will-navigate", (event, url) => {
       event.preventDefault();
-      if (!url.startsWith(`${DECIDE_URL}?`)) return;
+      const sized = url.startsWith(`${SIZE_URL}?`);
+      if (!sized && !url.startsWith(`${DECIDE_URL}?`)) return;
       const params = new URL(url).searchParams;
       const id = params.get("id") ?? "";
       const choice = params.get("choice");
@@ -233,11 +277,12 @@ class ApprovalPanel {
         !this.matches(request)
       )
         return;
+      if (sized) return this.fit(view, Number(params.get("height")));
       if (choice === "later") this.later.add(id);
       else if (choice === "deny" || choice === "once" || choice === "grant")
         this.queue.decide(id, choice);
       if (this.chosen === id) this.chosen = null;
-      this.showing = null;
+      this.show(null);
       this.sync();
     });
     window.once("closed", () => {
@@ -258,7 +303,13 @@ class ApprovalPanel {
       this.view.webContents.close();
     this.view = null;
     this.window = null;
-    this.showing = null;
+    this.show(null);
+  }
+
+  private show(id: string | null): void {
+    if (this.showing === id) return;
+    this.showing = id;
+    this.changed();
   }
 }
 

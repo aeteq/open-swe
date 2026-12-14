@@ -85,7 +85,9 @@ class PanelHarness {
         __dirname: __dirname + "/../build",
         URL,
         require: (name: string) =>
-          name === "electron" ? { WebContentsView: PanelView } : require(name),
+          name === "electron"
+            ? { WebContentsView: PanelView }
+            : require(name.replace(/^\.\//, "../build/")),
       },
     );
     const { ApprovalPanel } = module.exports as {
@@ -108,6 +110,7 @@ class PanelHarness {
         threadTitle: threadId,
         concern: null,
         detail: "echo approved",
+        context: null,
         grantFolder: null,
       },
       abort.signal,
@@ -117,7 +120,7 @@ class PanelHarness {
   }
 }
 
-test("only the mounted thread's approvals display, clipped without stealing focus", () => {
+test("only the mounted thread's approvals dock to its bottom without stealing focus", () => {
   const harness = new PanelHarness();
   harness.panel.setThread("one", null);
   harness.request("two");
@@ -129,23 +132,42 @@ test("only the mounted thread's approvals display, clipped without stealing focu
   harness.panel.setThread("one", harness.bounds);
   const view = harness.window.current();
   assert.equal(view.webContents.shown?.id, one.id);
-  assert.deepEqual({ ...view.bounds }, harness.bounds);
+  assert.deepEqual(
+    { ...view.bounds },
+    { x: 266, y: 484, width: 718, height: 200 },
+  );
+  const size = (id: string, height: number) =>
+    view.webContents.emit(
+      "will-navigate",
+      { preventDefault() {} },
+      `open-swe-approval://size?id=${id}&height=${height}`,
+    );
+  size(harness.queue.list("two")[0].id, 600);
+  size(one.id, 9999);
+  assert.deepEqual(
+    { ...view.bounds },
+    { x: 266, y: 60, width: 718, height: 624 },
+  );
+  size(one.id, 200);
   harness.panel.setThread("one", {
     ...harness.bounds,
     width: 2000,
     height: 2000,
   });
-  assert.deepEqual({ ...view.bounds }, harness.bounds);
+  assert.deepEqual(
+    { ...view.bounds },
+    { x: 266, y: 484, width: 718, height: 200 },
+  );
   harness.window.zoom = 1.25;
   harness.panel.setThread("one", {
     x: 200,
     y: 35.2,
-    width: 600,
+    width: 560,
     height: 524.8,
   });
   assert.deepEqual(
     { ...view.bounds },
-    { ...harness.bounds, y: 55, height: 645 },
+    { x: 266, y: 484, width: 668, height: 200 },
   );
   harness.panel.review(harness.queue.list("two")[0].id);
   assert.equal(view.webContents.shown?.id, one.id);
@@ -174,10 +196,10 @@ test("cached dashboards retain route-local approvals until scope registration", 
   assert.deepEqual(
     { ...harness.window.current().bounds },
     {
-      x: 0,
-      y: 44,
-      width: 1000,
-      height: 656,
+      x: 116,
+      y: 484,
+      width: 768,
+      height: 200,
     },
   );
   harness.window.zoom = 3;
@@ -190,7 +212,7 @@ test("cached dashboards retain route-local approvals until scope registration", 
   assert.equal(harness.window.current().webContents.shown?.id, request.id);
   harness.window.top = 40;
   harness.window.emit("resize");
-  assert.equal(harness.window.current().bounds?.y, 40 + 44 * 3);
+  assert.equal(harness.window.current().bounds?.y, 724);
   harness.panel.setThread("one", null);
   harness.panel.review(request.id);
   assert.equal(harness.window.views.size, 0);
@@ -200,6 +222,32 @@ test("cached dashboards retain route-local approvals until scope registration", 
   harness.window.url = "open-swe://app/agents/plugins/example";
   harness.panel.sync();
   assert.equal(harness.window.views.size, 0);
+  harness.queue.clear();
+});
+
+test("a split route only shows the focused thread's bounded approval", () => {
+  const harness = new PanelHarness();
+  harness.window.url = "robin://app/agents/one?panes=one%2Ctwo";
+  const focused = harness.request("one");
+  harness.request("two");
+  assert.equal(harness.window.views.size, 0);
+  harness.panel.setThread("two", harness.bounds);
+  assert.equal(harness.window.views.size, 0);
+  harness.panel.setThread("one", harness.bounds);
+  assert.equal(harness.window.current().webContents.shown?.id, focused.id);
+  assert.deepEqual(
+    { ...harness.window.current().bounds },
+    { x: 266, y: 484, width: 718, height: 200 },
+  );
+  harness.window.zoom = 0.8;
+  harness.panel.setThread("one", { x: 20, y: 50, width: 500, height: 650 });
+  assert.equal(harness.panel.review(focused.id), false);
+  assert.equal(harness.window.views.size, 0);
+  harness.panel.setThread("one", { x: 20, y: 50, width: 620, height: 650 });
+  assert.equal(harness.panel.review(focused.id), true);
+  assert.equal(harness.window.current().webContents.shown?.id, focused.id);
+  harness.window.url += "&draft=true&draftFocused=true";
+  assert.equal(harness.panel.review(focused.id), false);
   harness.queue.clear();
 });
 
@@ -223,10 +271,10 @@ test("tiny or cropped scopes hide the trusted panel and cannot decide", () => {
   assert.deepEqual(
     { ...harness.window.current().bounds },
     {
-      x: 0,
-      y: 44,
-      width: 1000,
-      height: 656,
+      x: 116,
+      y: 484,
+      width: 768,
+      height: 200,
     },
   );
   harness.window.zoom = 0.5;
@@ -269,12 +317,14 @@ test("exact encoded thread routes gate display; Later and expiry preserve queue 
     "/agents/thread%20name/plan",
     "/agents/settings",
     "/agents/thread%ZZname",
+    "/o/ws/robin/agents/thread%20name/plan",
   ]) {
     harness.window.url = "open-swe://app" + url;
     harness.panel.setThread("thread name", harness.bounds);
     assert.equal(harness.window.views.size, 0);
   }
-  harness.window.url = "open-swe://app/agents/thread%20name?view=chat";
+  harness.window.url =
+    "open-swe://app/o/ws/robin/agents/thread%20name?view=chat";
   harness.panel.sync();
   harness.window.current().webContents.choose(request.id, "later");
   assert.equal(harness.window.views.size, 0);

@@ -61,6 +61,7 @@ _TOOL_MODULES = {
     "request_human_review": ".request_human_review",
     "request_pr_review": "openswe.slack.tools.request_pr_review",
     "request_rollout_check": ".request_rollout_check",
+    "request_terminal_command": ".request_terminal_command",
     "recheck_pr_approval": ".recheck_pr_approval",
     "reply_to_finding_thread": ".reply_to_finding_thread",
     "resolve_finding_thread": ".resolve_finding_thread",
@@ -90,6 +91,7 @@ _TOOL_MODULES = {
     "start_thread": ".threads",
     "slack_add_reaction": "openswe.slack.tools.add_reaction",
     "slack_attach_html": "openswe.slack.tools.attach_html",
+    "slack_offer_thread_reply": "openswe.slack.tools.offer_thread_reply",
     "slack_list_channel_members": "openswe.slack.tools.channels",
     "slack_list_channels": "openswe.slack.tools.channels",
     "slack_search_channel_directory": "openswe.slack.tools.channels",
@@ -102,7 +104,6 @@ _TOOL_MODULES = {
     "slack_search": "openswe.slack.tools.search",
     "slack_breakout_thread": "openswe.slack.tools.start_new_thread",
     "submit_thread_feedback": ".submit_thread_feedback",
-    "suggest_task": ".suggest_task",
     "trigger_automation": ".automations",
     "update_automation": ".automations",
     "update_finding": ".update_finding",
@@ -162,6 +163,7 @@ __all__ = [
     "request_human_review",
     "request_pr_review",
     "request_rollout_check",
+    "request_terminal_command",
     "recheck_pr_approval",
     "reply_to_finding_thread",
     "resolve_finding_thread",
@@ -197,6 +199,7 @@ __all__ = [
     "start_thread",
     "slack_add_reaction",
     "slack_attach_html",
+    "slack_offer_thread_reply",
     "slack_list_channel_members",
     "slack_list_channels",
     "slack_search_channel_directory",
@@ -209,7 +212,6 @@ __all__ = [
     "slack_search",
     "slack_breakout_thread",
     "submit_thread_feedback",
-    "suggest_task",
     "trigger_automation",
     "update_automation",
     "update_finding",
@@ -236,6 +238,7 @@ if TYPE_CHECKING:
     )
     from openswe.slack.tools.move_thread import slack_move_thread
     from openswe.slack.tools.no_reply_needed import slack_no_reply_needed
+    from openswe.slack.tools.offer_thread_reply import slack_offer_thread_reply
     from openswe.slack.tools.read_channel_messages import slack_read_channel_messages
     from openswe.slack.tools.read_thread_messages import slack_read_thread_messages
     from openswe.slack.tools.reply import slack_reply
@@ -302,6 +305,7 @@ if TYPE_CHECKING:
         request_human_review,
     )
     from openswe.tools.request_rollout_check import request_rollout_check
+    from openswe.tools.request_terminal_command import request_terminal_command
     from openswe.tools.resolve_finding_thread import resolve_finding_thread
     from openswe.tools.review_apps import save_app_document
     from openswe.tools.save_user_instructions import save_user_instructions
@@ -312,7 +316,6 @@ if TYPE_CHECKING:
     from openswe.tools.settings import patch_settings, read_settings
     from openswe.tools.snapshotctl import snapshotctl
     from openswe.tools.submit_thread_feedback import submit_thread_feedback
-    from openswe.tools.suggest_task import suggest_task
     from openswe.tools.switch_to_performance_model import switch_to_performance_model
     from openswe.tools.threads import (
         get_thread,

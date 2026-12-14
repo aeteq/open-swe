@@ -17,7 +17,8 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from openswe.agent_api.client import MDA_RUNTIME, RUNTIME_METADATA_KEY
-from openswe.database.postgres import transaction
+from openswe.database.postgres import reads, transaction
+from openswe.database.shared_reads import SharedReads
 from openswe.github.pull_request_key import PullRequestKey
 from openswe.sandboxes.this_mac import MacSandbox
 from openswe.thread_ids import mda_successor_thread_id
@@ -33,6 +34,8 @@ SelectField = Literal[
 
 # When someone last stopped the thread, in epoch milliseconds.
 STOPPED_AT_KEY: Final = "stopped_at_ms"
+# The MDA tenant a thread was created in. Set once at creation; updates never change it.
+MDA_TENANT_KEY: Final = "mda_tenant"
 _LIVE_RUN: Final = frozenset({"pending", "running"})
 # What the index keeps of an Agent Server thread; its values are its whole conversation.
 INDEXED_FIELDS: Final[list[ThreadSelectField]] = [
@@ -74,6 +77,12 @@ _RANK: Final = f"""CAST((CASE
         extract(epoch FROM clock_timestamp() - updated_at)
         / {_RECENCY_HALF_LIFE.total_seconds()}, 64))) AS float8)"""
 
+
+# Within ``SHARED_READS.scope()`` a thread is read once and later reads share it; any
+# write to the index from within the scope forgets every shared read. A write from
+# another request forgets nothing, so a read that checks for one, such as a stop that
+# came while a run started, passes ``fresh=True``.
+SHARED_READS: Final = SharedReads("indexed_thread_reads")
 
 _status = TypeAdapter(ThreadStatus)
 
@@ -127,6 +136,12 @@ class IndexedThread(BaseModel):
         """Whether this is a This Mac thread, which ran on its owner's machine and runs no more."""
         return MacSandbox.names(self.metadata.get("sandbox_id"))
 
+    @property
+    def tenant_scoped(self) -> bool:
+        """Whether MDA scopes it to a tenant, the only way the backend's runs act as a person."""
+        tenant = self.metadata.get(MDA_TENANT_KEY)
+        return isinstance(tenant, str) and bool(tenant)
+
     @classmethod
     def from_agent_server(cls, thread: Mapping[str, object]) -> Self | None:
         """The thread as the local Agent Server keeps it; ``None`` without its timestamps."""
@@ -144,6 +159,15 @@ class IndexedThread(BaseModel):
             created_at=created_at,
             updated_at=updated_at,
         )
+
+    @staticmethod
+    def updatable(metadata: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        """``metadata`` an update may write: except backend-pinned authority fields."""
+        return {
+            key: value
+            for key, value in metadata.items()
+            if key not in {MDA_TENANT_KEY, "relayed_thread", "user_mount_scope", "user_files_owner"}
+        }
 
     async def update_if_current(
         self, metadata: Mapping[str, JsonValue], status: ThreadStatus
@@ -163,7 +187,7 @@ class IndexedThread(BaseModel):
                         {
                             "thread_id": self.thread_id,
                             "updated_at": self.updated_at,
-                            "metadata": json.dumps(dict(metadata)),
+                            "metadata": json.dumps(IndexedThread.updatable(metadata)),
                             "status": status,
                         },
                     )
@@ -171,6 +195,7 @@ class IndexedThread(BaseModel):
                 .mappings()
                 .first()
             )
+        SHARED_READS.forget()
         return None if row is None else self.from_row(row)
 
     def stopped_since(self, moment_ms: int) -> bool:
@@ -268,7 +293,14 @@ class ThreadSearch(BaseModel):
         await conn.execute(text(f"SET LOCAL statement_timeout = '{TEXT_SEARCH_TIMEOUT}'"))
         await conn.execute(text("SET LOCAL pg_trgm.word_similarity_threshold = 0.5"))
 
-    async def run(self) -> list[IndexedThread]:
+    async def run(self, *, conn: AsyncConnection | None = None) -> list[IndexedThread]:
+        """The matching threads, read in ``conn``'s transaction when given.
+
+        A text search's limits then hold for the rest of that transaction.
+        """
+        if conn is None:
+            async with transaction() as connection:
+                return await self.run(conn=connection)
         where, params = self._where()
         order = "ASC" if self.sort_order == "asc" else "DESC"
         ordering = self.sort_by
@@ -277,19 +309,18 @@ class ThreadSearch(BaseModel):
         columns, ranking = _COLUMNS, ""
         if self.text:
             columns, ranking = f"{_COLUMNS}, {_RANK} AS rank", "rank DESC, "
-        async with transaction() as conn:
-            await self._limit_text_search(conn)
-            rows = (
-                await conn.execute(
-                    text(
-                        f"SELECT {columns} FROM thread_index WHERE {where} "
-                        f"ORDER BY {ranking}{ordering} {order}, thread_id {order} "
-                        "LIMIT :limit OFFSET :offset"
-                    ),
-                    {**params, "limit": self.limit, "offset": self.offset},
-                )
-            ).mappings()
-            return [IndexedThread.from_row(row) for row in rows]
+        await self._limit_text_search(conn)
+        rows = (
+            await conn.execute(
+                text(
+                    f"SELECT {columns} FROM thread_index WHERE {where} "
+                    f"ORDER BY {ranking}{ordering} {order}, thread_id {order} "
+                    "LIMIT :limit OFFSET :offset"
+                ),
+                {**params, "limit": self.limit, "offset": self.offset},
+            )
+        ).mappings()
+        return [IndexedThread.from_row(row) for row in rows]
 
     async def count(self) -> int:
         where, params = self._where()
@@ -311,6 +342,7 @@ async def has_sandbox(sandbox_id: str) -> bool:
     return row is not None
 
 
+@SHARED_READS.forgets
 async def create(
     thread_id: str,
     *,
@@ -322,7 +354,14 @@ async def create(
     updated_at: datetime | None = None,
 ) -> IndexedThread:
     """Index a thread; with ``do_nothing`` an existing one is returned as it is."""
+    from openswe.sandboxes.user_mount import UserMount
+
     meta = dict(metadata or {})
+    meta.pop("user_mount_scope", None)
+    meta.pop("user_files_owner", None)
+    if runtime == "mda" and created_at is None:
+        if owner := await UserMount.for_new_thread(meta):
+            meta["user_files_owner"] = str(owner)
     external_sandbox_id = (
         meta.get("sandbox_id")
         if meta.get("sandbox_owner") == "external"
@@ -385,6 +424,7 @@ async def create(
     return existing
 
 
+@SHARED_READS.forgets
 async def import_newer(threads: Sequence[IndexedThread]) -> None:
     """Index threads as the Agent Server has them, except those the index has a newer copy of."""
     if not threads:
@@ -414,6 +454,7 @@ async def import_newer(threads: Sequence[IndexedThread]) -> None:
         )
 
 
+@SHARED_READS.forgets
 async def sync(thread_id: str, read: Callable[[], Awaitable[IndexedThread | None]]) -> None:
     """Index a thread as ``read`` finds it on the Agent Server now, or drop it once gone.
 
@@ -455,11 +496,24 @@ async def sync(thread_id: str, read: Callable[[], Awaitable[IndexedThread | None
 
 
 async def get(
-    thread_id: str, *, conn: AsyncConnection | None = None, for_update: bool = False
+    thread_id: str,
+    *,
+    conn: AsyncConnection | None = None,
+    for_update: bool = False,
+    fresh: bool = False,
 ) -> IndexedThread | None:
+    """The indexed thread. Within ``SHARED_READS.scope()`` a plain read is shared, unless
+    ``fresh``: one that must see what another request wrote since asks for it."""
     if conn is None:
-        async with transaction() as connection:
-            return await get(thread_id, conn=connection, for_update=for_update)
+        if for_update:
+            # A lock outlives its statement only inside a transaction.
+            async with transaction() as connection:
+                return await get(thread_id, conn=connection, for_update=True)
+        if fresh:
+            return await _read(thread_id)
+        shared = await SHARED_READS.read(thread_id, lambda: _read(thread_id))
+        # Each caller gets its own copy, so one that edits its metadata changes no other's.
+        return None if shared is None else shared.model_copy(deep=True)
     locked = " FOR UPDATE" if for_update else ""
     row = (
         (
@@ -472,6 +526,12 @@ async def get(
         .first()
     )
     return None if row is None else IndexedThread.from_row(row)
+
+
+async def _read(thread_id: str) -> IndexedThread | None:
+    # A plain read needs no transaction.
+    async with reads() as connection:
+        return await get(thread_id, conn=connection)
 
 
 async def live_thread_id(thread_id: str) -> str:
@@ -494,6 +554,7 @@ async def current_thread_id(thread_id: str) -> str:
     return thread_id
 
 
+@SHARED_READS.forgets
 async def update(
     thread_id: str, metadata: Mapping[str, JsonValue], *, unless_title_locked: bool = False
 ) -> IndexedThread | None:
@@ -513,7 +574,10 @@ async def update(
                         f"updated_at = clock_timestamp() WHERE thread_id = :thread_id {locked}"
                         f"RETURNING {_COLUMNS}"
                     ),
-                    {"thread_id": thread_id, "metadata": json.dumps(dict(metadata))},
+                    {
+                        "thread_id": thread_id,
+                        "metadata": json.dumps(IndexedThread.updatable(metadata)),
+                    },
                 )
             )
             .mappings()
@@ -524,27 +588,122 @@ async def update(
     return None if row is None else IndexedThread.from_row(row)
 
 
-async def set_status(thread_id: str, status: ThreadStatus) -> None:
+@SHARED_READS.forgets
+async def pin_user_mount(thread_id: str, scope: str, sandbox_id: str) -> IndexedThread | None:
+    """Pin one scope before granting access, even when first runs race."""
+    async with transaction() as conn:
+        result = await conn.execute(
+            text(
+                "UPDATE thread_index SET metadata = metadata || CAST(:patch AS jsonb), "
+                "updated_at = clock_timestamp() WHERE thread_id = :thread_id "
+                "AND metadata ->> 'sandbox_id' = :sandbox_id "
+                "AND metadata ->> 'visibility' = 'private' "
+                "AND (NOT (metadata ? 'user_mount_scope') OR metadata ->> 'user_mount_scope' = :scope) "
+                f"RETURNING {_COLUMNS}"
+            ),
+            {
+                "thread_id": thread_id,
+                "sandbox_id": sandbox_id,
+                "scope": scope,
+                "patch": json.dumps({"user_mount_scope": scope}),
+            },
+        )
+        row = result.mappings().first()
+    return None if row is None else IndexedThread.from_row(row)
+
+
+@SHARED_READS.forgets
+async def update_unless_newer(
+    thread_id: str, metadata: Mapping[str, JsonValue], *, stamp_key: str, stamp: datetime
+) -> bool:
+    """Merge ``metadata``, with ``stamp`` under ``stamp_key``, unless the thread already holds
+    a later stamp there; an event delivered out of order leaves the newer write in place.
+    Returns whether it was written."""
+    async with transaction() as conn:
+        result = await conn.execute(
+            text(
+                "UPDATE thread_index SET metadata = metadata || CAST(:metadata AS jsonb), "
+                "updated_at = clock_timestamp() WHERE thread_id = :thread_id "
+                "AND (metadata ->> :stamp_key IS NULL "
+                "OR CAST(metadata ->> :stamp_key AS timestamptz) <= :stamp)"
+            ),
+            {
+                "thread_id": thread_id,
+                "metadata": json.dumps(
+                    {**IndexedThread.updatable(metadata), stamp_key: stamp.isoformat()}
+                ),
+                "stamp_key": stamp_key,
+                "stamp": stamp,
+            },
+        )
+    return result.rowcount > 0
+
+
+@SHARED_READS.forgets
+async def set_status(
+    thread_id: str,
+    status: ThreadStatus,
+    *,
+    metadata: Mapping[str, JsonValue] | None = None,
+    expected_run_id: str | None = None,
+    prior_run_id: str | None = None,
+) -> None:
     """Record the thread's status; starting or stopping work makes its owner's thread lists and
-    its pull requests' pages stale."""
+    its pull requests' pages stale.
+
+    When ``expected_run_id`` is given with a non-busy status, ``metadata`` is merged only if
+    ``latest_run_id`` has not advanced past ``prior_run_id`` (or already equals
+    ``expected_run_id``), and a newer live run keeps its ``status`` untouched so a late or
+    racing completion cannot overwrite it.
+    """
+    updatable = IndexedThread.updatable(metadata) if metadata else {}
+    params: dict[str, object] = {"thread_id": thread_id, "status": status}
+    if expected_run_id is not None and status != "busy":
+        params["expected_run_id"] = expected_run_id
+        params["prior_run_id"] = prior_run_id
+        matches_run = (
+            "(metadata->>'latest_run_id' IS NOT DISTINCT FROM CAST(:prior_run_id AS text) "
+            "OR metadata->>'latest_run_id' = :expected_run_id)"
+        )
+        newer_live = (
+            f"(NOT {matches_run} AND metadata->>'latest_run_status' IN ('pending', 'running'))"
+        )
+        status_expr = f"CASE WHEN {newer_live} THEN previous.previous_status ELSE :status END"
+        if updatable:
+            params["metadata"] = json.dumps(updatable)
+            metadata_clause = (
+                f"metadata = CASE WHEN {matches_run} "
+                "THEN metadata || CAST(:metadata AS jsonb) ELSE metadata END, "
+            )
+        else:
+            metadata_clause = ""
+    else:
+        status_expr = ":status"
+        if updatable:
+            params["metadata"] = json.dumps(updatable)
+            metadata_clause = "metadata = metadata || CAST(:metadata AS jsonb), "
+        else:
+            metadata_clause = ""
     async with transaction() as conn:
         row = (
             (
                 await conn.execute(
                     text(
-                        "UPDATE thread_index SET status = :status, updated_at = clock_timestamp(), "
-                        "status_since = CASE WHEN previous_status = :status THEN status_since "
-                        "ELSE clock_timestamp() END FROM (SELECT status AS previous_status "
+                        f"UPDATE thread_index SET {metadata_clause}status = {status_expr}, "
+                        "updated_at = clock_timestamp(), "
+                        f"status_since = CASE WHEN previous.previous_status = ({status_expr}) "
+                        "THEN status_since ELSE clock_timestamp() END "
+                        "FROM (SELECT status AS previous_status "
                         "FROM thread_index WHERE thread_id = :thread_id FOR UPDATE) AS previous "
                         f"WHERE thread_id = :thread_id RETURNING {_COLUMNS}, previous_status"
                     ),
-                    {"thread_id": thread_id, "status": status},
+                    params,
                 )
             )
             .mappings()
             .first()
         )
-        if row is None or (row["previous_status"] == "busy") == (status == "busy"):
+        if row is None or (row["previous_status"] == "busy") == (row["status"] == "busy"):
             return
         thread = IndexedThread.from_row(row)
         await Topic.THREADS.run_status(conn, thread.metadata)
@@ -552,6 +711,7 @@ async def set_status(thread_id: str, status: ThreadStatus) -> None:
             await Topic.PULL_REQUESTS.invalidate(conn, key=key)
 
 
+@SHARED_READS.forgets
 async def delete(thread_id: str, *, conn: AsyncConnection | None = None) -> bool:
     """Remove the thread from the index; a supplied ``conn`` keeps it in the caller's
     transaction."""

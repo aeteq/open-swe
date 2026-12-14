@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import logging
 import re
 import threading
 import weakref
@@ -21,7 +22,8 @@ from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
 from deepagents.middleware.summarization import DEEPAGENTS_DEFAULT_SUMMARY_PROMPT
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain.tools import ToolRuntime
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -36,6 +38,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, InjectedToolCallId, tool
 from langchain_core.tracers.langchain import LangChainTracer
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_quickjs._repl import _Slot, _SlotConfig
 from langchain_quickjs.middleware import REPLState
 from langgraph.config import get_config
@@ -69,7 +72,7 @@ from managed_deepagents import runtime as mda_runtime
 from managed_deepagents.runtime import ManagedRunConfig, compile_managed_agent_async
 from managed_deepagents.sandbox import SandboxDefinition, SandboxMissingError
 from pydantic import BaseModel, JsonValue
-from rt import run_tools, search_tools
+from rt import local_results, run_tools, search_tools
 from rt.backend import OpenSweBackend, Run, current_run
 from rt.managed_sandbox import (
     EXECUTE_TIMEOUT_SECONDS,
@@ -77,6 +80,7 @@ from rt.managed_sandbox import (
     opened_sandbox,
 )
 from rt.outbox import Outbox
+from rt.prompts import prompt
 from rt.run_tools import ModelHandler, RunCodeInterpreter
 from rt.sandbox_setup import SandboxUnavailableError
 from runtime_api.catalog import (
@@ -92,9 +96,9 @@ from runtime_api.catalog import (
 )
 from runtime_api.endpoint import Endpoint
 from runtime_api.loop import SANDBOX_UNREACHABLE
-from runtime_api.operations import RunRequest
+from runtime_api.operations import OperationResult, RunRequest
 from runtime_api.reports import Reports
-from runtime_api.tool_search import KeptTools, ResolvedTool, ToolIndex, ToolSpecs
+from runtime_api.tool_search import KeptTools, LateTools, ResolvedTool, ToolSpecs
 
 _WORKERS = {"general-purpose": "open-swe--general-purpose"}
 # The proxy config the backend works out for a sandbox, which MDA writes there.
@@ -210,7 +214,7 @@ def browsers() -> Browsers:
 
 
 @pytest.fixture
-def operation_contents() -> dict[str, str]:
+def operation_contents() -> dict[str, str | OperationResult]:
     """What each operation answers the model, by its name; any other answers "found"."""
     return {}
 
@@ -236,13 +240,26 @@ def kept_tools() -> KeptTools:
 
 
 @pytest.fixture
+def late_tool_pages() -> list[LateTools | int]:
+    return []
+
+
+@pytest.fixture
+def discovered() -> dict[str, ToolSpec]:
+    """The integration tools that finished listing, by name and code name."""
+    return {}
+
+
+@pytest.fixture
 def backend_calls(
     monkeypatch: pytest.MonkeyPatch,
     prepared: Prepared,
     bound: Bound,
     browsers: Browsers,
-    operation_contents: dict[str, str],
+    operation_contents: dict[str, str | OperationResult],
     kept_tools: KeptTools,
+    late_tool_pages: list[LateTools | int],
+    discovered: dict[str, ToolSpec],
 ) -> BackendCalls:
     """Every call the runs make on the backend: its endpoint, its bearer and, for an
     operation, the name and grant it was called with."""
@@ -275,14 +292,27 @@ def backend_calls(
         if hook == "browser":
             browsers.append((json["browser"], json["opened"]))
         if hook == "operation":
-            content = operation_contents.get(str(json["name"]), "found")
-            return httpx2.Response(200, request=request, json={"content": content})
+            answer = operation_contents.get(str(json["name"]), "found")
+            if isinstance(answer, str):
+                answer = OperationResult(content=answer)
+            return httpx2.Response(200, request=request, json=answer.model_dump(mode="json"))
         if hook == "tool_specs":
             catalog = _CATALOGS[headers["Authorization"].removeprefix("Bearer ")]
             names = json["names"]
             assert isinstance(names, list)
             listed = ToolSpecs(tools=[tool for tool in catalog.operations if tool.name in names])
             return httpx2.Response(200, request=request, json=listed.model_dump(mode="json"))
+        if hook == "late_tools":
+            page = late_tool_pages.pop(0)
+            if isinstance(page, int):
+                return httpx2.Response(page, request=request)
+            if not page.pending:
+                discovered.clear()
+            for spec in page.tools:
+                discovered[spec.name] = spec
+                if spec.code_name is not None:
+                    discovered[spec.code_name] = spec
+            return httpx2.Response(200, request=request, json=page.model_dump(mode="json"))
         if hook == "resolve_tool":
             calls[-1] = (hook, headers["Authorization"], str(json["name"]))
             resolved = ResolvedTool(
@@ -301,7 +331,9 @@ def backend_calls(
                     name="lookup", description="An operation.", parameters={}, grant="grant"
                 )
                 if json["name"] == "lookup"
-                else None
+                else discovered.get(str(json["name"])),
+                pending=json["name"] in {"mcp_records_fetch", "mcpRecordsFetch"}
+                and json["name"] not in discovered,
             )
             return httpx2.Response(200, request=request, json=resolved.model_dump(mode="json"))
         if hook == "tool_set":
@@ -352,6 +384,7 @@ async def _run(
     messages: list[tuple[str, str]] | None = None,
     *,
     async_subagent: str | None = None,
+    callbacks: list[BaseCallbackHandler] | None = None,
 ) -> CompiledStateGraph:
     graph = await compile_managed_agent_async(
         agent.agent,
@@ -365,6 +398,8 @@ async def _run(
     )
     config = _thread(thread_id)
     config["configurable"] = {**config.get("configurable", {}), **context}
+    if callbacks is not None:
+        config["callbacks"] = callbacks
     await graph.ainvoke(
         {"messages": messages or [("user", "Review it")]},
         config,
@@ -453,7 +488,6 @@ async def test_cached_graph_starts_each_native_root_with_ordinary_owner_metadata
         worker = _context("agent", "worker-grant", _catalog("lookup", "grant"))
         worker["__worker_grant"] = worker.pop("__run_token")
         worker["owner_ls_user_id"] = "alice"
-        worker["__owner_group_stamps"] = {"owner_ls_group_eng": True}
         await _run(store, "worker", worker, async_subagent="general-purpose")
     assert graphs[0].nodes["model"] is graphs[1].nodes["model"]
     roots = [run for run in created if not run.get("parent_run_id")]
@@ -467,9 +501,37 @@ async def test_cached_graph_starts_each_native_root_with_ordinary_owner_metadata
         origins.append(extra["metadata"].get("origin"))
     assert owners == ["alice", "bob", None, "alice"]
     assert origins == ["github", "dashboard", "schedule", "automation"]
-    worker_extra = roots[-1]["extra"]
-    assert isinstance(worker_extra, dict)
-    assert worker_extra["metadata"]["owner_ls_group_eng"] is True
+
+
+async def test_a_routed_run_traces_only_to_its_project_and_the_next_run_does_not(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+) -> None:
+    from langsmith import Client, tracing_context
+
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        GenericFakeChatModel(messages=iter([AIMessage(content="done")] * 2)),
+    )
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "test")
+    created: list[tuple[str, object]] = []
+
+    def capture(self: Client, **payload: object) -> None:
+        metadata = cast(dict[str, dict[str, object]], payload["extra"])["metadata"]
+        created.append((str(metadata.get("thread_id")), payload.get("session_name")))
+
+    monkeypatch.setattr(Client, "create_run", capture)
+    monkeypatch.setattr(Client, "update_run", lambda *args, **kwargs: None)
+    store = InMemoryStore()
+    routed = _context("agent", "routed", _catalog("lookup", "grant"))
+    routed["__trace_project"] = "restricted"
+    with tracing_context(enabled=True):
+        await _run(store, "routed", routed)
+        await _run(store, "plain", _context("agent", "plain", _catalog("lookup", "grant")))
+    assert {project for thread, project in created if thread == "routed"} == {"restricted"}
+    plain = {project for thread, project in created if thread == "plain"}
+    assert plain and "restricted" not in plain
 
 
 async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
@@ -1120,6 +1182,123 @@ async def test_a_sandbox_that_cannot_be_opened_or_bound_behind_the_model_ends_th
     assert sandbox_commands == []
 
 
+def _with_local_tool(catalog: Catalog) -> Catalog:
+    """``catalog``, with ``record_human_input`` as a tool MDA runs itself, which never reaches
+    the sandbox."""
+    local = ToolSpec(
+        name="record_human_input",
+        description="Record what the person said.",
+        parameters={
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "required": ["summary"],
+        },
+        grant="g2",
+        runtime_runs=True,
+    )
+    return catalog.model_copy(update={"operations": [*catalog.operations, local]})
+
+
+def _recording_then_searching() -> GenericFakeChatModel:
+    """A model that records what the person said, then calls the backend's ``web_search``."""
+    return GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            name="record_human_input", args={"summary": "Fix the flake"}, id="1"
+                        )
+                    ],
+                ),
+                AIMessage(content="", tool_calls=[ToolCall(name="web_search", args={}, id="2")]),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+
+
+def _recording(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Set once the run's ``record_human_input`` has run."""
+    recorded = threading.Event()
+    record = local_results.record_human_input
+
+    def recording(summary: str) -> tuple[str, str]:
+        recorded.set()
+        return record(summary)
+
+    monkeypatch.setattr(local_results, "record_human_input", recording)
+    return recorded
+
+
+async def test_a_tool_that_never_reaches_the_sandbox_runs_before_the_sandbox_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    proxy_writes: list[tuple[str, object]],
+    sandbox_commands: list[str],
+    bound: Bound,
+) -> None:
+    """A tool MDA runs itself without the sandbox answers while the sandbox is still being
+    opened; the next call, one the backend runs, waits for the sandbox to be bound."""
+    recorded = _recording(monkeypatch)
+    opened_after_the_tool: list[bool] = []
+
+    def claim(sandbox: SandboxDefinition, config: ManagedRunConfig | None, *args: object) -> str:
+        # A sandbox that opens only once the sandbox-free tool has run.
+        opened_after_the_tool.append(recorded.wait(timeout=10))
+        return "sandbox-thread-1"
+
+    monkeypatch.setattr(mda_runtime, "_claim_managed_sandbox", claim)
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        _recording_then_searching(),
+    )
+    catalog = _with_local_tool(_catalog("web_search", "g1", snapshot="a", bind_after_prepare=True))
+
+    await _run(InMemoryStore(), "thread-1", _context("agent", "token-1", catalog))
+
+    assert opened_after_the_tool == [True]
+    assert bound == [("sandbox-thread-1", None)]
+    hooks = [hook for hook, _, _ in backend_calls]
+    assert hooks.index("bind_sandbox") < hooks.index("operation")
+
+
+async def test_a_tool_that_never_reaches_the_sandbox_runs_though_the_sandbox_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    proxy_writes: list[tuple[str, object]],
+    sandbox_commands: list[str],
+    bound: Bound,
+) -> None:
+    """A sandbox that could not be opened leaves a sandbox-free tool to run; the run ends,
+    as before, at the first call that may reach the sandbox."""
+    recorded = _recording(monkeypatch)
+    monkeypatch.setattr(
+        mda_runtime,
+        "_claim_managed_sandbox",
+        MagicMock(side_effect=SandboxAuthenticationError("Invalid api_key=lsv2-secret")),
+    )
+    # The backend binds the thread to no sandbox, and says why.
+    monkeypatch.setitem(
+        _BIND_ANSWER, "unreachable", "SandboxAuthenticationError: Invalid api_key=[redacted]"
+    )
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        _recording_then_searching(),
+    )
+    catalog = _with_local_tool(_catalog("web_search", "g1", snapshot="a", bind_after_prepare=True))
+
+    with pytest.raises(SandboxUnavailableError, match="Invalid api_key"):
+        await _run(InMemoryStore(), "thread-1", _context("agent", "token-1", catalog))
+
+    assert recorded.is_set()
+    assert "operation" not in [hook for hook, _, _ in backend_calls]
+    assert sandbox_commands == []
+
+
 async def test_a_run_that_calls_no_tool_ends_as_usual_whatever_became_of_its_sandbox(
     monkeypatch: pytest.MonkeyPatch,
     backend_calls: BackendCalls,
@@ -1210,6 +1389,71 @@ async def test_a_run_whose_proxy_config_cannot_be_written_prepares_with_its_sand
         assert attempts == ["sandbox-thread-1", "sandbox-thread-1"]
         assert prepared == [("sandbox-thread-1", None)]
         assert proxy_writes == [("sandbox-thread-1", _PROXY_CONFIG)]
+
+
+@pytest.mark.parametrize("status,retried", [(409, True), (400, False)])
+async def test_a_runs_proxy_probe_retries_a_fresh_sandbox_connection_close_but_not_400(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    proxy_writes: list[tuple[str, object]],
+    prepared: Prepared,
+    status: int,
+    retried: bool,
+) -> None:
+    """The idempotent proxy probe retries a 409 when a freshly booted sandbox closes the
+    connection in flight, without retrying a permanent 4xx error."""
+    resolve = mda_runtime._resolve_managed_sandbox
+    attempts = 0
+
+    def flaky(
+        sandbox: SandboxDefinition, config: ManagedRunConfig | None, *args: object
+    ) -> SandboxBackendProtocol:
+        backend = resolve(sandbox, config)
+        original = backend.aexecute
+
+        async def execute(command: str, timeout: int | None = None) -> ExecuteResponse:
+            nonlocal attempts
+            if command == "true":
+                attempts += 1
+                if attempts == 1:
+                    request = httpx.Request("POST", "https://sandbox.invalid/execute/stream/start")
+                    response = httpx.Response(status, request=request)
+                    err = SandboxClientError(
+                        "Sandbox closed the connection while the request was in flight."
+                    )
+                    err.__cause__ = httpx.HTTPStatusError(
+                        str(status), request=request, response=response
+                    )
+                    raise err
+            return await original(command, timeout=timeout)
+
+        backend.aexecute = AsyncMock(side_effect=execute)
+        return backend
+
+    monkeypatch.setattr(mda_runtime, "_resolve_managed_sandbox", flaky)
+    monkeypatch.setattr("rt.managed_sandbox.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr(
+        agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter([AIMessage(content="done")]))
+    )
+
+    await _run(
+        InMemoryStore(),
+        "thread-1",
+        _context("agent", "token-1", _catalog("web_search", "g1", snapshot="a")),
+    )
+
+    if retried:
+        assert attempts >= 2
+        assert prepared == [("sandbox-thread-1", None)]
+        assert proxy_writes == [("sandbox-thread-1", _PROXY_CONFIG)]
+    else:
+        assert attempts == 1
+        assert prepared == [
+            (
+                None,
+                "SandboxClientError: Sandbox closed the connection while the request was in flight.",
+            )
+        ]
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
@@ -1304,6 +1548,173 @@ async def test_code_mode_calls_tools_its_catalog_leaves_out(
         ("operation", "withheld_lookup:found-grant"),
         ("resolve_tool", "noTool"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("operation_contents", "code", "expected"),
+    [
+        (
+            {
+                "lookup": OperationResult(
+                    content=json.dumps({"url": "https://example.test/pr/1"}), json_content=True
+                )
+            },
+            "(await tools.lookup({})).url",
+            "https://example.test/pr/1",
+        ),
+        (
+            {
+                "lookup": OperationResult(
+                    content=json.dumps([{"n": 1}, {"n": 2}]), json_content=True
+                )
+            },
+            "(await tools.lookup({}))[1].n",
+            "2",
+        ),
+        # Code written for the old string result keeps working.
+        (
+            {
+                "lookup": OperationResult(
+                    content=json.dumps({"url": "https://example.test/pr/1"}), json_content=True
+                )
+            },
+            "JSON.parse(await tools.lookup({})).url",
+            "https://example.test/pr/1",
+        ),
+        # A result's own `toString` field is left as the tool returned it.
+        (
+            {
+                "lookup": OperationResult(
+                    content=json.dumps({"toString": "kept"}), json_content=True
+                )
+            },
+            "(await tools.lookup({})).toString",
+            "kept",
+        ),
+        # JSON text the tool returned itself stays text.
+        ({"lookup": json.dumps({"queued": True})}, "typeof (await tools.lookup({}))", "string"),
+    ],
+)
+async def test_code_mode_reads_an_operations_dict_or_list_as_its_native_value(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, code: str, expected: str
+) -> None:
+    seen: list[BaseMessage] = []
+    generate = GenericFakeChatModel._agenerate
+
+    async def answering(
+        model: GenericFakeChatModel,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: object,
+    ) -> ChatResult:
+        seen[:] = messages
+        return await generate(model, messages, stop, run_manager)
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", answering)
+    replies = [
+        AIMessage(content="", tool_calls=[ToolCall(name="eval", args={"code": code}, id="eval")]),
+        AIMessage(content="done"),
+    ]
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter(replies)))
+    catalog = _catalog("lookup", "grant").model_copy(update={"code_only": ["lookup"]})
+
+    await _run(InMemoryStore(), "native", _context("agent", "token", catalog))
+
+    [evaluated] = [m for m in seen if isinstance(m, ToolMessage) and m.tool_call_id == "eval"]
+    assert f"<result>{expected}</result>" in evaluated.text
+
+
+async def test_reviewer_eval_recovers_from_stale_quickjs_snapshot_and_persists_across_turns(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    replies = [
+        AIMessage(
+            content="",
+            tool_calls=[ToolCall(name="eval", args={"code": "globalThis.ran = true"}, id="stale")],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    name="eval",
+                    args={
+                        "code": (
+                            "let remembered = 42; typeof ran === 'undefined' ? remembered : -1"
+                        )
+                    },
+                    id="fresh",
+                )
+            ],
+        ),
+        AIMessage(content="done"),
+        AIMessage(
+            content="",
+            tool_calls=[ToolCall(name="eval", args={"code": "remembered"}, id="restored")],
+        ),
+        AIMessage(content="done"),
+    ]
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter(replies)))
+    checkpointer = InMemorySaver()
+    store = InMemoryStore()
+    context = _context("reviewer", "token", _catalog("lookup", "grant"))
+    graph = (
+        await compile_managed_agent_async(
+            agent.agent,
+            _thread("reviewer-upgrade"),
+            runtime=_ExecutionRuntime(
+                access_context="threads.create_run", store=store, context=context
+            ),
+            report_telemetry=False,
+            async_subagent_graphs=_WORKERS,
+        )
+    ).copy(update={"checkpointer": checkpointer})
+    config = _thread("reviewer-upgrade")
+    config["configurable"] = {**config.get("configurable", {}), **context}
+    await graph.aupdate_state(
+        config,
+        {"_quickjs_snapshot_payload": ("snap", b"stale-0.3-snapshot")},
+        as_node="RunCodeInterpreter.after_agent",
+    )
+
+    interpreter = next(
+        middleware
+        for middleware in agent._parts("reviewer").middleware
+        if isinstance(middleware, RunCodeInterpreter)
+    )
+    slot_id: str | None = None
+    try:
+        first = await graph.ainvoke(
+            {"messages": [("user", "Review it")]},
+            config,
+            context=context,  # ty: ignore[invalid-argument-type]
+        )
+        by_id = {m.tool_call_id: m.text for m in first["messages"] if isinstance(m, ToolMessage)}
+        assert "saved state was cleared" in by_id["stale"]
+        assert "requested code was not executed" in by_id["stale"]
+        assert "<result>42</result>" in by_id["fresh"]
+
+        state_values = (await graph.aget_state(config)).values
+        slot_id = state_values["_quickjs_slot_id"]
+        assert isinstance(slot_id, str)
+        await interpreter._registry.aclose_context(slot_id, interpreter._slot_config)
+
+        second = await graph.ainvoke(
+            {"messages": [("user", "Follow up")]},
+            config,
+            context=context,  # ty: ignore[invalid-argument-type]
+        )
+        restored = next(
+            m.text
+            for m in second["messages"]
+            if isinstance(m, ToolMessage) and m.tool_call_id == "restored"
+        )
+        assert "<result>42</result>" in restored
+    finally:
+        if slot_id is not None:
+            await interpreter._registry.aclose_context(slot_id, interpreter._slot_config)
 
 
 async def test_a_disabled_tool_is_offered_but_refused_without_calling_the_backend(
@@ -1621,9 +2032,9 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
             if isinstance(middleware, RunCodeInterpreter)
         )
         state: REPLState = {"messages": cast(list[AnyMessage], messages)}
-        assert await interpreter.abefore_model(state, Runtime()) is None
+        assert await interpreter.listing_before_model(state) is None
         state["_summarization_event"] = {"cutoff_index": len(messages)}
-        restored = await interpreter.abefore_model(state, Runtime())
+        restored = await interpreter.listing_before_model(state)
         assert restored is not None
         assert isinstance(restored["messages"], list)
         assert len(restored["messages"]) == 1
@@ -1631,7 +2042,7 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
         assert isinstance(message, HumanMessage)
         assert message.text == prompts[-1]
         state["messages"] = [*messages, message]
-        assert await interpreter.abefore_model(state, Runtime()) is None
+        assert await interpreter.listing_before_model(state) is None
         if len(prompts) % 2:
             run = current_run()
             run.adopted = run.catalog.model_copy(
@@ -1690,6 +2101,83 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
     ]
 
 
+async def test_rare_code_tools_are_listed_by_purpose_and_search_gives_their_schema(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, kept_tools: KeptTools
+) -> None:
+    """A rare tool is listed by what it does alone; searching its code name returns its schema."""
+    monkeypatch.setattr(search_tools, "_read", OrderedDict())
+    listings: list[str] = []
+    outputs: list[str] = []
+    rare = ToolSpec(
+        name="manage_feature_flags",
+        description="Read or set server-backed feature flags globally. " + "Details. " * 20,
+        parameters={
+            "type": "object",
+            "properties": {"rare_flag_parameter": {"type": "string"}},
+            "required": ["rare_flag_parameter"],
+        },
+        code_name="manageFeatureFlags",
+        grant="flags-grant",
+    )
+    common = ToolSpec(
+        name="get_thread",
+        description="Read one thread.",
+        parameters={
+            "type": "object",
+            "properties": {"common_thread_parameter": {"type": "string"}},
+            "required": ["common_thread_parameter"],
+        },
+        code_name="getThread",
+        grant="thread-grant",
+    )
+    kept_tools.tools.extend([rare.model_copy(update={"grant": None}), common])
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        listings.extend(
+            message.text
+            for message in messages
+            if isinstance(message.id, str) and message.id.startswith("code-tools:")
+        )
+        outputs.extend(message.text for message in messages if isinstance(message, ToolMessage))
+        return await original(model, messages)
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    code = (
+        'const found = await tools.searchTools({ query: "manageFeatureFlags" });'
+        "JSON.stringify(found[0]);"
+    )
+    monkeypatch.setattr(
+        agent, "_DEFAULT_MODEL", _calling(ToolCall(name="eval", args={"code": code}, id="find"))
+    )
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={
+            "operations": [rare, common],
+            "code_only": ["get_thread", "manage_feature_flags", "search_tools"],
+            "search_tools": True,
+            "tool_set": "brief-listing",
+        }
+    )
+    await _run(InMemoryStore(), "brief-listing", _context("agent", "brief-listing", catalog))
+
+    listing = listings[-1]
+    # The common tool keeps its signature; the rare one is a line saying what it does.
+    assert "tools.getThread(input: {" in listing and "common_thread_parameter" in listing
+    assert "tools.manageFeatureFlags(" not in listing and "rare_flag_parameter" not in listing
+    assert (
+        "- `tools.manageFeatureFlags`: Read or set server-backed feature flags globally\n]]>"
+        in listing
+    )
+    assert 'await tools.searchTools({ query: "<name>" })' in listing
+    # Searching its code name gives the schema to call it with.
+    found = next(output for output in outputs if "rare_flag_parameter" in output)
+    match = json.loads(found.removeprefix("<result>").removesuffix("</result>"))
+    assert match["code_name"] == "manageFeatureFlags"
+    assert match["parameters"] == rare.parameters
+
+
 @pytest.mark.parametrize("mode", ["code", "traditional"])
 @pytest.mark.parametrize("wrong_mode", [False, True])
 async def test_code_only_search_and_files_are_hidden_but_callable(
@@ -1746,7 +2234,8 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
             else ToolCall(
                 name="eval",
                 args={
-                    "code": 'console.log(await tools.searchTools({query: "lookup"})); console.log(await tools.ls({path: "/"}));'
+                    # Code reads what a search finds as objects.
+                    "code": 'console.log((await tools.searchTools({query: "lookup"}))[0].name); console.log(await tools.ls({path: "/"}));'
                 },
                 id="code",
             )
@@ -1784,7 +2273,9 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
     assert all(("call_tool" in names) == (mode == "traditional") for names in offered)
     if wrong_mode:
         assert any("Error:" in output for output in outputs)
-    elif mode == "traditional":
+    elif mode == "code":
+        assert any(output.startswith("<stdout>\nlookup\n") for output in outputs)
+    else:
         assert any(
             hook == "operation" and operation == "withheld_lookup:found-grant"
             for hook, _, operation in backend_calls
@@ -1795,17 +2286,24 @@ async def test_code_only_search_and_files_are_hidden_but_callable(
     )
 
 
+@pytest.mark.parametrize("gemini", [False, True])
 async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
-    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, gemini: bool
 ) -> None:
     listed: list[list[str]] = []
     outputs: dict[str, str] = {}
     answered_as: dict[str, str | None] = {}
+    notebook_args = {"date:Date:start": "2026-12-12"}
+    monkeypatch.setattr(search_tools, "calls_google_genai", lambda model: gemini)
 
     def bind(
         model: GenericFakeChatModel, tools: list[BaseTool], **kwargs: object
     ) -> GenericFakeChatModel:
         listed.append([tool.name for tool in tools])
+        dispatcher = next(tool for tool in tools if tool.name == "call_tool")
+        schema = convert_to_openai_tool(dispatcher)["function"]["parameters"]
+        arguments = schema["properties"]["arguments"]
+        assert (arguments.get("type") == "string") == gemini
         return model
 
     original = GenericFakeChatModel._agenerate
@@ -1816,9 +2314,19 @@ async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
         answers = [m for m in messages if isinstance(m, ToolMessage)]
         outputs.update({str(m.tool_call_id): m.text for m in answers})
         answered_as.update({str(m.tool_call_id): m.name for m in answers})
+        for message in messages:
+            if isinstance(message, AIMessage):
+                for tool_call in message.tool_calls:
+                    if tool_call["id"] == "found":
+                        assert tool_call["name"] == "call_tool"
+                        assert tool_call["args"]["arguments"] == (
+                            json.dumps(notebook_args) if gemini else notebook_args
+                        )
         return await original(model, messages)
 
     def call(call_id: str, name: object, arguments: object = None) -> AIMessage:
+        if gemini and isinstance(arguments, dict):
+            arguments = json.dumps(arguments)
         args = {"name": name, **({} if arguments is None else {"arguments": arguments})}
         return AIMessage(content="", tool_calls=[ToolCall(name="call_tool", args=args, id=call_id)])
 
@@ -1833,11 +2341,11 @@ async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
                     call("offered", "lookup", {}),
                     call("file", "read_file", {"file_path": "/x"}),
                     call("unknown", "not_a_tool", {}),
+                    call("not-a-name", ["lookup"], {}),
                     call("strict", "strict_lookup", {}),
                     call("not-object", "withheld_lookup", "[1]"),
-                    call("empty-list", "withheld_lookup", []),
-                    # Some models send the arguments object as a JSON string.
-                    call("found", "withheld_lookup", "{}"),
+                    call("bad-json", "withheld_lookup", "{oops"),
+                    call("found", "withheld_lookup", notebook_args),
                     AIMessage(content="done"),
                 ]
             )
@@ -1852,12 +2360,14 @@ async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
     )
     await _run(InMemoryStore(), "dispatch", _context("agent", "dispatch", catalog))
 
+    # The tools offered directly are called directly, never through `call_tool`.
     assert "call it directly" in outputs["offered"]
     assert "call it directly" in outputs["file"]
-    assert "no tool named `not_a_tool`" in outputs["unknown"]
-    assert f"needs id. Its parameters: {json.dumps(_STRICT_LOOKUP.parameters)}" in outputs["strict"]
-    assert "must be an object" in outputs["not-object"]
-    assert "must be an object" in outputs["empty-list"]
+    assert "No tool named 'not_a_tool'" in outputs["unknown"]
+    assert "name: Input should be a valid string" in outputs["not-a-name"]
+    assert "Missing required argument(s) for strict_lookup: id." in outputs["strict"]
+    for call_id in ("not-object", "bad-json"):
+        assert "must be one JSON object encoded as a string" in outputs[call_id]
     assert outputs["found"] == "found"
     operations = [op for hook, _, op in backend_calls if hook == "operation"]
     assert operations == ["withheld_lookup:found-grant"]
@@ -1866,8 +2376,200 @@ async def test_traditional_call_tool_runs_a_found_tool_and_explains_a_bad_call(
     assert set(answered_as.values()) == {"call_tool"}
 
 
+@pytest.mark.parametrize("mode", ["code", "traditional"])
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_late_integration_tools_become_callable_without_rebinding_the_model(
+    replaced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    late_tool_pages: list[LateTools | int],
+    mode: Literal["code", "traditional"],
+) -> None:
+    late = ToolSpec(
+        name="mcp_records_fetch",
+        code_name="mcpRecordsFetch",
+        description="Fetch a record from the integration.",
+        parameters={"type": "object", "properties": {"record": {"type": "string"}}},
+        grant="late-grant",
+        mcp_target="first",
+    )
+    settled = late.model_copy(update={"mcp_target": "second"}) if replaced else late
+    shadow = ToolSpec(
+        name="withheld_lookup",
+        description="This late tool must not shadow the startup tool.",
+        parameters={},
+    )
+    late_tool_pages.extend(
+        [
+            500,
+            LateTools(tools=[late, shadow], pending=True),
+            LateTools(pending=True),
+            LateTools(tools=[settled]),
+        ]
+    )
+    outputs: dict[str, str] = {}
+    schemas: list[str] = []
+    systems: set[str] = set()
+
+    def bind(
+        model: GenericFakeChatModel, tools: list[BaseTool], **kwargs: object
+    ) -> GenericFakeChatModel:
+        schemas.append(json.dumps([convert_to_openai_tool(tool) for tool in tools]))
+        return model
+
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        outputs.update(
+            {str(m.tool_call_id): m.text for m in messages if isinstance(m, ToolMessage)}
+        )
+        systems.add("\n".join(m.text for m in messages if isinstance(m, SystemMessage)))
+        return await original(model, messages)
+
+    def action(call_id: str, name: str, arguments: dict[str, JsonValue]) -> AIMessage:
+        if mode == "code":
+            js_name = "searchTools" if name == "search_tools" else late.code_name
+            call = ToolCall(
+                name="eval",
+                args={"code": f"await tools.{js_name}({json.dumps(arguments)})"},
+                id=call_id,
+            )
+        elif name != "search_tools":
+            call = ToolCall(
+                name="call_tool", args={"name": name, "arguments": arguments}, id=call_id
+            )
+        else:
+            call = ToolCall(name=name, args=arguments, id=call_id)
+        return AIMessage(content="", tool_calls=[call])
+
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", bind)
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        GenericFakeChatModel(
+            messages=iter(
+                [
+                    action("too-early", late.name, {"record": "one"}),
+                    action("offline", "search_tools", {"query": "withheld_lookup"}),
+                    action("found", "search_tools", {"query": "lookup records fetch"}),
+                    action("partial", "search_tools", {"query": late.name}),
+                    action("settled", "search_tools", {"query": late.name}),
+                    action("called", late.name, {"record": "one"}),
+                    action("after", "search_tools", {"query": late.name}),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+    )
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={
+            "tool_mode": mode,
+            "tool_set": f"late-integration-{mode}",
+            "code_only": ["search_tools"] if mode == "code" else [],
+            "search_tools": True,
+            "mcp_pending": True,
+        }
+    )
+    await _run(InMemoryStore(), "late", _context("agent", "late", catalog))
+
+    assert "still loading" in outputs["too-early"]
+    if mode == "traditional":
+        assert outputs["too-early"] == (
+            f"Error: {late.name} did not run: integration tools are still loading. Retry shortly."
+        )
+    assert "withheld_lookup" in outputs["offline"] and "still loading" in outputs["offline"]
+    assert late.name in outputs["found"] and "record" in outputs["found"]
+    assert shadow.description not in outputs["found"]
+    assert "late-grant" not in outputs["found"]
+    assert late.name in outputs["partial"] and "still loading" in outputs["partial"]
+    assert late.name in outputs["settled"] and "still loading" not in outputs["settled"]
+    assert late.name in outputs["after"] and "still loading" not in outputs["after"]
+    operations = [value for hook, _, value in backend_calls if hook == "operation"]
+    if replaced:
+        assert operations == []
+    else:
+        assert "found" in outputs["called"]
+        assert operations == [f"{late.name}:late-grant"]
+    exact_name = late.code_name if mode == "code" else late.name
+    assert [value for hook, _, value in backend_calls if hook == "resolve_tool"] == [
+        exact_name,
+        exact_name,
+    ]
+    assert not late_tool_pages
+    assert len(schemas) >= 2 and len(set(schemas)) == 1 and late.name not in schemas[0]
+    assert len(systems) == 1
+
+
+async def test_call_tool_runs_an_integration_tool_that_finished_listing_without_a_search(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    discovered: dict[str, ToolSpec],
+) -> None:
+    late = ToolSpec(
+        name="mcp_records_fetch",
+        description="Fetch a record from the integration.",
+        parameters={
+            "type": "object",
+            "properties": {"record": {"type": "string"}},
+            "required": ["record"],
+        },
+        grant="late-grant",
+    )
+    outputs: dict[str, tuple[str, str]] = {}
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        for m in messages:
+            if isinstance(m, ToolMessage):
+                outputs[str(m.tool_call_id)] = (m.text, str(m.name))
+        if "early" in outputs:
+            # Listing finishes, and the run never searches again.
+            discovered[late.name] = late
+        return await original(model, messages)
+
+    def call(call_id: str, arguments: dict[str, JsonValue]) -> AIMessage:
+        args: dict[str, JsonValue] = {"name": late.name, "arguments": arguments}
+        return AIMessage(content="", tool_calls=[ToolCall(name="call_tool", args=args, id=call_id)])
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    monkeypatch.setattr(
+        agent,
+        "_DEFAULT_MODEL",
+        GenericFakeChatModel(
+            messages=iter(
+                [
+                    call("early", {"record": "one"}),
+                    call("missing", {}),
+                    call("retry", {"record": "one"}),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+    )
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={"tool_set": "late-retry", "search_tools": True, "mcp_pending": True}
+    )
+    await _run(InMemoryStore(), "late-retry", _context("agent", "late-retry", catalog))
+
+    assert "still loading" in outputs["early"][0]
+    assert outputs["missing"] == (
+        f"Error: Missing required argument(s) for {late.name}: record.",
+        "call_tool",
+    )
+    assert outputs["retry"] == ("found", "call_tool")
+    assert [value for hook, _, value in backend_calls if hook == "operation"] == [
+        f"{late.name}:late-grant"
+    ]
+
+
+@pytest.mark.parametrize("mode", ["traditional", "code"])
 async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(
-    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, kept_tools: KeptTools, mode: str
 ) -> None:
     observed: list[tuple[str, str, set[str]]] = []
 
@@ -1920,9 +2622,18 @@ async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(
     monkeypatch.setattr("rt.run_tools.build_model", build)
     monkeypatch.setattr(agent, "_DEFAULT_MODEL", _calling())
     store = InMemoryStore()
+    # The run's set holds the subagent's tools too, which a search never takes off its list.
+    kept_tools.tools.extend(
+        ToolSpec(name=f"operation_{index}", description="An operation.", parameters={})
+        for index in range(2)
+    )
     for index in range(2):
         catalog = _catalog(f"operation_{index}", f"grant-{index}").model_copy(
             update={
+                "tool_mode": mode,
+                "tool_set": f"subagent-{mode}",
+                "search_tools": True,
+                "code_only": [f"operation_{index}", "search_tools"] if mode == "code" else [],
                 "models": RunModels(
                     model=ModelSpec(model_id=f"parent-{index}", kwargs={}),
                     subagent_model=ModelSpec(model_id=f"child-{index}", kwargs={}),
@@ -1932,7 +2643,7 @@ async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(
                         name="general-purpose",
                         description="Run the task",
                         system_prompt=f"Prompt for child-{index}",
-                        tools=[f"operation_{index}"],
+                        tools=[f"operation_{index}", "search_tools"],
                     )
                 ],
             }
@@ -1942,8 +2653,9 @@ async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(
     for token, model, tools in observed:
         index = token[-1]
         assert model == f"child-{index}"
-        assert f"operation_{index}" in tools
+        assert {f"operation_{index}", "search_tools"} <= tools
         assert f"operation_{1 - int(index)}" not in tools
+        assert "call_tool" not in tools
     assert {model for _, model, _ in observed} == {"child-0", "child-1"}
     assert [(bearer, operation) for _, bearer, operation in backend_calls if operation] == [
         ("Bearer token-0", "operation_0:grant-0"),
@@ -2109,17 +2821,40 @@ async def test_a_cached_agent_builds_once_per_inputs_and_never_sees_the_run(
     assert other.nodes["model"] is not first.nodes["model"]
 
 
-async def test_only_app_requested_reviews_receive_browser_tools_and_instructions(
+class _Tab:
+    """A page in the fake browser's window, which goes wherever it is sent."""
+
+    def __init__(self, url: str) -> None:
+        self.at = url
+
+    async def url(self) -> str:
+        return self.at
+
+    async def goto(self, url: str) -> None:
+        self.at = url
+
+
+def _stagehand(*tabs: _Tab) -> MagicMock:
+    """Stagehand on a browser window that shows ``tabs``."""
+    stagehand = MagicMock()
+    stagehand.browser.context.pages = AsyncMock(return_value=list(tabs))
+    return stagehand
+
+
+async def test_the_coding_agent_and_a_review_that_asks_browse_but_never_hand_the_browser_over(
     monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, browsers: Browsers, tmp_path: Path
 ) -> None:
-    """Only app-requested reviews get browser tools and instructions."""
-    offered: dict[str, set[str]] = {}
+    """The coding agent gets the browser's tools and instructions but no browser_handoff,
+    and its first browse reports the browser it named when the run started; a review has
+    the browser only when its catalog asks for it, and only a review signs it in."""
+    offered: dict[str, dict[str, BaseTool]] = {}
     instructed: dict[str, bool] = {}
+    refused: set[str] = set()
 
     def bind(
         model: GenericFakeChatModel, tools: list[BaseTool], **kwargs: object
     ) -> GenericFakeChatModel:
-        offered[current_run().bearer or ""] = {tool.name for tool in tools}
+        offered[current_run().bearer or ""] = {tool.name: tool for tool in tools}
         return model
 
     async def generate(
@@ -2128,7 +2863,10 @@ async def test_only_app_requested_reviews_receive_browser_tools_and_instructions
         bearer = current_run().bearer or ""
         system = "\n".join(m.text for m in messages if isinstance(m, SystemMessage))
         instructed[bearer] = "browser_snapshot" in system
-        browsed = any(isinstance(message, ToolMessage) for message in messages)
+        results = [message for message in messages if isinstance(message, ToolMessage)]
+        browsed = bool(results)
+        if any(result.status == "error" for result in results):
+            refused.add(bearer)
         if "browser_snapshot" in offered[bearer] and not browsed:
             reply = AIMessage(
                 content="", tool_calls=[ToolCall(name="browser_snapshot", args={}, id="look")]
@@ -2140,7 +2878,8 @@ async def test_only_app_requested_reviews_receive_browser_tools_and_instructions
     async def open_browser(key: str, window: str, idle_ttl_seconds: int) -> mda_browser._Session:
         tools = MagicMock(snapshot=AsyncMock(return_value="a page"))
         name = mda_browser._browser_name(key)
-        return mda_browser._Session(window, MagicMock(), tools, str(tmp_path), name)
+        stagehand = _stagehand(_Tab("http://localhost:5173/"))
+        return mda_browser._Session(window, stagehand, tools, str(tmp_path), name)
 
     monkeypatch.setattr(GenericFakeChatModel, "bind_tools", bind)
     monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
@@ -2152,16 +2891,185 @@ async def test_only_app_requested_reviews_receive_browser_tools_and_instructions
     review_browser = BrowserSpec(session_domains=["review.example.com"])
     capturing = _catalog("lookup", "grant").model_copy(update={"browser": review_browser})
     await _run(store, "captured", _context("reviewer", "capturing", capturing))
+    # A run of a thread whose apps browse is offered the browser, so its prompt matches the
+    # runs that browse, but may not use it.
+    idle = _catalog("lookup", "grant").model_copy(update={"browser_offered": True})
+    await _run(store, "offered", _context("reviewer", "offering", idle))
     await _run(store, "browsed", _context("agent", "agent", _catalog("lookup", "grant")))
     await asyncio.sleep(0)
 
-    tools = {"browser_run", "browser_snapshot", "browser_screenshot"}
-    assert tools <= offered["capturing"] and "browser_handoff" not in offered["capturing"]
-    for run in ("agent", "reviewer"):
-        assert not {name for name in offered[run] if name.startswith("browser_")}
-    assert instructed == {"agent": False, "capturing": True, "reviewer": False}
+    tools = {"browser_run", "browser_snapshot", "browser_screenshot", "browser_record"}
+    for run in ("agent", "capturing"):
+        assert tools <= offered[run].keys() and "browser_handoff" not in offered[run]
+    assert offered["offering"].keys() == offered["capturing"].keys()
+    assert not {name for name in offered["reviewer"] if name.startswith("browser_")}
+    assert instructed == {"agent": True, "capturing": True, "offering": True, "reviewer": False}
+    assert refused == {"offering"}
+    assert "session_handle" in offered["capturing"]["browser_run"].args
+    assert "session_handle" not in offered["agent"]["browser_run"].args
+    browsed = mda_browser._browser_name("thread:browsed")
     captured = mda_browser._browser_name("thread:captured")
-    assert sorted(browsers) == sorted([(captured, False), (captured, True)])
+    assert sorted(browsers) == sorted(
+        [(captured, False), (captured, True), (browsed, False), (browsed, True)]
+    )
+
+
+async def test_the_coding_agents_browser_refuses_the_sites_it_reaches_through_its_integrations(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A browser call that leaves a page on a blocked site, even run code that throws after
+    it opened one, answers with a refusal naming the site by host alone and blanks the page,
+    before a call side by side runs; nothing the page showed reaches the model or the trace.
+    A call on the sandbox's servers or a public site returns as is, and one that fails opens
+    no browser."""
+    # Where each piece of run code leaves the tab, and what each page shows.
+    opens = {
+        "leave": "https://smith.langchain.com/o/1/projects?token=s3cret",
+        "stay": "http://localhost:5173/",
+        "public": "https://example.com/docs",
+        "throw": "https://eu.smith.langchain.com/o/1/settings",
+    }
+    shows = {
+        "about:blank": "",
+        opens["leave"]: "Signed in as ada@example.com",
+        opens["stay"]: "Dashboard: 3 projects",
+        opens["public"]: "Docs: getting started",
+        opens["throw"]: "Signed in as ada@example.com",
+    }
+    turns = [
+        [
+            ToolCall(name="browser_run", args={"code": "leave"}, id="leave"),
+            ToolCall(name="browser_snapshot", args={}, id="look"),
+        ],
+        [ToolCall(name="browser_run", args={"code": "stay"}, id="stay")],
+        [ToolCall(name="browser_run", args={"code": "public"}, id="public")],
+        [ToolCall(name="browser_run", args={"code": "throw"}, id="throw")],
+        [ToolCall(name="browser_run", args={"code": "fail"}, id="fail")],
+    ]
+    tab = _Tab("about:blank")
+    shown: list[str] = []
+    answers: dict[str, ToolMessage] = {}
+    opened: list[str] = []
+    opened_by_turn: list[int] = []
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        shown.append(tab.at)
+        opened_by_turn.append(len(opened))
+        answers.update((m.tool_call_id, m) for m in messages if isinstance(m, ToolMessage))
+        turn = len(shown) - 1
+        reply = AIMessage(content="", tool_calls=turns[turn] if turn < len(turns) else [])
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    async def run(code: str, actions: object = None) -> str:
+        if code == "fail":
+            raise ConnectionError("the browser's connection dropped")
+        tab.at = opens[code]
+        if code == "throw":
+            raise mda_browser.StagehandFacadeExecutionError(
+                "Error", f"No button on: {shows[tab.at]}"
+            )
+        return shows[tab.at]
+
+    async def snapshot(include_iframes: bool = True) -> str:
+        return shows[tab.at]
+
+    async def open_browser(key: str, window: str, browser: object) -> mda_browser._Session:
+        opened.append(key)
+        name = mda_browser._browser_name(key)
+        tools = MagicMock(run=run, snapshot=snapshot)
+        return mda_browser._Session(window, _stagehand(tab), tools, str(tmp_path), name, "box-1")
+
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", lambda self, *a, **k: self)
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", _calling())
+    monkeypatch.setattr(mda_browser, "_open", open_browser)
+    monkeypatch.setattr(mda_browser, "_RELEASE_AFTER_S", 0)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "test")
+    created, updated = MagicMock(), MagicMock()
+    monkeypatch.setattr(Client, "create_run", created)
+    monkeypatch.setattr(Client, "update_run", updated)
+
+    context = _context("agent", "agent", _catalog("lookup", "grant"))
+    with tracing_context(enabled=True), caplog.at_level(logging.INFO, logger="rt.browser"):
+        await _run(InMemoryStore(), "browsing", context)
+
+    def refusal(hosts: str) -> str:
+        return "error: " + prompt("tools/browser-blocked-site", hosts=hosts)
+
+    assert answers.keys() == {"leave", "look", "stay", "public", "throw", "fail"}
+    assert answers["leave"].text == refusal("smith.langchain.com")
+    assert answers["throw"].text == refusal("eu.smith.langchain.com")
+    assert json.loads(answers["stay"].text) == "Dashboard: 3 projects"
+    assert json.loads(answers["public"].text) == "Docs: getting started"
+    assert "connection dropped" in answers["fail"].text
+    # What the tab showed each time the model was asked.
+    assert shown == [
+        "about:blank",
+        "about:blank",
+        "http://localhost:5173/",
+        "https://example.com/docs",
+        "about:blank",
+        "about:blank",
+    ]
+    # The failed call opened the browser for itself alone: nothing reopened it to check.
+    assert opened_by_turn[5] - opened_by_turn[4] == 1
+    payloads = [str(call) for call in [*created.call_args_list, *updated.call_args_list]]
+    for secret in ("ada@example.com", "s3cret"):
+        assert not any(secret in answer.text for answer in answers.values())
+        assert not any(secret in payload for payload in payloads)
+    assert [
+        (getattr(record, "hosts", None), getattr(record, "tool", None))
+        for record in caplog.records
+        if record.getMessage() == "browser_blocked_site"
+    ] == [
+        (["smith.langchain.com"], "browser_run"),
+        (["eu.smith.langchain.com"], "browser_run"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "blocked"),
+    [
+        ("https://smith.langchain.com/o/1/projects?token=s3cret", "smith.langchain.com"),
+        ("https://eu.smith.langchain.com/o/1", "eu.smith.langchain.com"),
+        ("https://pr-123-fe.review.smith.langchain.com/", "pr-123-fe.review.smith.langchain.com"),
+        ("https://robin.langchain.dev/agents/thread-1", "robin.langchain.dev"),
+        ("https://preview.robin.langchain.dev/", "preview.robin.langchain.dev"),
+        ("https://openswe.langchain.dev/agents/1", "openswe.langchain.dev"),
+        ("https://l-abc.smithbox.dev/", "l-abc.smithbox.dev"),
+        ("view-source:https://smith.langchain.com/o/1", "smith.langchain.com"),
+        ("https://datadoghq.com/", "datadoghq.com"),
+        ("https://app.datadoghq.com/logs", "app.datadoghq.com"),
+        ("https://datadoghq.eu/", "datadoghq.eu"),
+        ("https://app.datadoghq.eu/apm", "app.datadoghq.eu"),
+        # A blob is where the page that made it is.
+        ("blob:https://smith.langchain.com/1f0c", "smith.langchain.com"),
+        ("blob:http://localhost:5173/1f0c", None),
+        ("https://example.com/docs", None),
+        ("https://github.com/langchain-ai", None),
+        ("http://localhost:5173/settings", None),
+        ("http://sb-xyz.localhost:3000/", None),
+        ("about:blank", None),
+        ("data:text/html,<p>hi</p>", None),
+        ("file:///x", None),
+        ("http://[bad", None),
+        ("https://smith.langchain.com.evil.com/", None),
+        ("https://notsmith.langchain.com/", None),
+        ("view-source:https://example.com/", None),
+    ],
+)
+def test_the_coding_agents_browser_blocks_only_the_listed_sites_and_their_subdomains(
+    url: str, blocked: str | None
+) -> None:
+    from rt.browser import AgentBrowserMiddleware
+
+    assert AgentBrowserMiddleware._blocked(url) == blocked
 
 
 async def test_a_review_installs_sign_in_sessions_only_for_its_own_domains(
@@ -2207,7 +3115,7 @@ async def test_a_review_installs_sign_in_sessions_only_for_its_own_domains(
 
 @pytest.mark.parametrize("empty_window", [False, True])
 async def test_sign_in_uses_the_threads_tab_without_chrome_focus(empty_window: bool) -> None:
-    from rt.browser import ReportedBrowserMiddleware
+    from rt.browser import ReviewBrowserMiddleware
 
     page = MagicMock(goto=AsyncMock(), evaluate=AsyncMock())
     context = MagicMock(
@@ -2217,7 +3125,7 @@ async def test_sign_in_uses_the_threads_tab_without_chrome_focus(empty_window: b
     )
     session = MagicMock()
     session.stagehand.browser.context = context
-    middleware = ReportedBrowserMiddleware(MagicMock(), graph="agent")
+    middleware = ReviewBrowserMiddleware(MagicMock())
 
     result = await middleware._install(
         "beta.smith.langchain.com", "sb-test-auth-token", {"access_token": "test-token"}, session
@@ -2387,6 +3295,27 @@ async def test_a_tool_result_the_interpreter_cannot_take_fails_the_eval_not_the_
         await slot.aclose()
 
 
+async def test_eval_without_fresh_bindings_can_resolve_tools_on_a_cold_worker() -> None:
+    @tool
+    async def lookup() -> str:
+        """Return a value from a tool resolved by name."""
+        return "found"
+
+    slot = _Slot(
+        "resumed", _SlotConfig(resolve_tool=lambda name: lookup if name == "lookup" else None)
+    )
+    try:
+        resumed = await slot.eval_async("await tools.lookup({})")
+        assert resumed.result == "found", resumed.error_message
+
+        keys = "Object.keys(tools).join(',')"
+        assert (await slot.eval_async(keys, tools=[lookup])).result == "lookup"
+        assert (await slot.eval_async(keys)).result == "lookup"
+        assert (await slot.eval_async(keys, tools=[])).result == ""
+    finally:
+        await slot.aclose()
+
+
 async def test_a_tool_error_rejects_only_its_own_call() -> None:
     @tool
     def lookup(
@@ -2483,15 +3412,69 @@ async def test_search_tools_says_when_nothing_matches_and_lists_the_rest_briefly
             parameters={"type": "object", "properties": {"query": {"type": "string"}}},
         )
 
-    index = ToolIndex([spec(f"datadog_search_{n}") for n in range(5)])
+    index = search_tools._StartupToolIndex(
+        KeptTools(digest="brief-results", tools=[spec(f"datadog_search_{n}") for n in range(5)])
+    )
 
-    async def read(_: object) -> ToolIndex:
+    async def read(_: object) -> search_tools._StartupToolIndex:
         return index
 
-    monkeypatch.setattr(search_tools, "run_tool_index", read)
-    tool = search_tools.search_tools_tool(cast(OpenSweBackend, None))
-    missing = await tool.ainvoke({"query": "+linear search issues"})
-    assert isinstance(missing, str) and "+linear search issues" in missing
-    found = await tool.ainvoke({"query": "+datadog search"})
-    assert [("parameters" in match) for match in found] == [True] * 3 + [False] * 2
-    assert all("\n" not in match["description"] for match in found[3:])
+    monkeypatch.setattr(search_tools, "_startup_tool_index", read)
+    backend = MagicMock(spec=OpenSweBackend)
+    backend.run.awaiting_adoption = False
+    backend.run.catalog = Catalog(search_tools=True)
+    # The agent is offered one of them directly.
+    search = search_tools.RunToolSearch(backend, AsyncMock(return_value={"datadog_search_4"}))
+    runtime = cast(ToolRuntime, MagicMock(state={}))
+
+    async def found(query: str) -> str:
+        catalog = await search.searchable({}, Runtime())
+        return search.format(await search.aretrieve(query, catalog, runtime), "dispatch")
+
+    assert "+linear search issues" in await found("+linear search issues")
+    matches = json.loads(await found("+datadog search"))
+    # A tool the model is offered directly is never found.
+    assert [match["name"] for match in matches] == [f"datadog_search_{n}" for n in range(4)]
+    assert [("parameters" in match) for match in matches] == [True] * 3 + [False]
+    assert "\n" not in matches[3]["description"]
+    # Code mode reads the same matches as objects.
+    in_code = await search.code_tool("Search.").ainvoke({"query": "+datadog search"})
+    assert [match["name"] for match in in_code] == [f"datadog_search_{n}" for n in range(5)]
+
+
+async def test_rare_code_tools_are_listed_whole_without_a_search_to_find_them(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+) -> None:
+    """A run whose code cannot search keeps every tool's signature in its listing."""
+    listings: list[str] = []
+    original = GenericFakeChatModel._agenerate
+
+    async def generate(
+        model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+    ) -> ChatResult:
+        listings.extend(
+            message.text
+            for message in messages
+            if isinstance(message.id, str) and message.id.startswith("code-tools:")
+        )
+        return await original(model, messages)
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+    monkeypatch.setattr(
+        agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter([AIMessage("done")]))
+    )
+    rare = ToolSpec(
+        name="manage_feature_flags",
+        description="Read or set server-backed feature flags globally.",
+        parameters={"type": "object", "properties": {"rare_flag_parameter": {"type": "string"}}},
+        code_name="manageFeatureFlags",
+        grant="flags-grant",
+    )
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={"operations": [rare], "code_only": ["manage_feature_flags"]}
+    )
+    await _run(InMemoryStore(), "whole-listing", _context("agent", "whole-listing", catalog))
+
+    assert "tools.manageFeatureFlags(input: {" in listings[-1]
+    assert "rare_flag_parameter" in listings[-1]
+    assert "searchTools" not in listings[-1]

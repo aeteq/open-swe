@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import random
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from copy import copy
@@ -17,6 +18,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.callbacks.manager import AsyncCallbackManager
+from langchain_core.exceptions import ModelError
 from langchain_core.messages import AIMessageChunk
 from langchain_core.runnables.config import ensure_config, patch_config, var_child_runnable_config
 from langgraph.config import get_stream_writer
@@ -111,6 +113,119 @@ class ModelOutput(AsyncCallbackHandler):
             var_child_runnable_config.reset(token)
 
 
+def _delivered(chunk: object) -> str:
+    """What a streamed chunk carried: ``text``, ``reasoning``, ``tool_call`` or ``empty``.
+
+    A Responses API event langchain-openai passes on without output (``created``,
+    ``in_progress``, an empty content part or summary part) is ``empty``.
+    """
+    message = getattr(chunk, "message", None)
+    if not isinstance(message, AIMessageChunk):
+        return "empty"
+    if message.tool_call_chunks:
+        return "tool_call"
+    if message.text:
+        return "text"
+    blocks = message.content if isinstance(message.content, list) else []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "reasoning":
+            continue
+        # A ``responses/v1`` summary delta, or a standard reasoning block.
+        summary = block.get("summary")
+        parts = summary if isinstance(summary, list) else []
+        if block.get("reasoning") or any(isinstance(p, dict) and p.get("text") for p in parts):
+            return "reasoning"
+    return "empty"
+
+
+class ModelProgress(AsyncCallbackHandler):
+    """When a streaming model call last delivered output, and what its callbacks carried.
+
+    Text, reasoning summaries and tool-call chunks are output; chunks without any are
+    counted but are not. ``on_output`` runs at the first chunk of any kind, the stream's
+    start, and after every chunk with output. The integration hands this only chunks it
+    made something of: raw provider events it drops never reach a callback.
+    """
+
+    def __init__(self, on_output: Callable[[], None]) -> None:
+        self._on_output = on_output
+        self._clock = asyncio.get_running_loop().time
+        self._started = self._clock()
+        self._last_chunk: float | None = None
+        self._last_output: float | None = None
+        self.seen: Counter[str] = Counter()
+
+    @property
+    def delivered(self) -> bool:
+        """Whether the call has streamed any output yet."""
+        return self._last_output is not None
+
+    async def on_chat_model_start(
+        self, serialized: object, messages: object, **kwargs: object
+    ) -> None:
+        self.seen["start"] += 1
+
+    async def on_llm_new_token(self, token: object, **kwargs: object) -> None:
+        kind = _delivered(kwargs.get("chunk"))
+        self.seen[kind] += 1
+        now = self._clock()
+        first = self._last_chunk is None
+        self._last_chunk = now
+        if kind != "empty":
+            self._last_output = now
+        if first or kind != "empty":
+            self._on_output()
+
+    async def on_llm_end(self, response: object, **kwargs: object) -> None:
+        self.seen["end"] += 1
+
+    async def on_llm_error(self, error: BaseException, **kwargs: object) -> None:
+        self.seen["error"] += 1
+
+    def report(self) -> dict[str, object]:
+        """Callbacks seen by kind, and seconds since the attempt started, its last chunk and
+        its last output (``None`` when there was none)."""
+        now = self._clock()
+
+        def since(moment: float | None) -> float | None:
+            return None if moment is None else round(now - moment, 1)
+
+        return {
+            "callbacks": dict(self.seen),
+            "seconds_elapsed": since(self._started),
+            "seconds_since_chunk": since(self._last_chunk),
+            "seconds_since_output": since(self._last_output),
+        }
+
+    def summary(self) -> str:
+        """``report()`` as one line of counts and timings in a fixed order, e.g.
+        ``elapsed=150.0s since_chunk=0.1s since_output=0.4s callbacks=empty:5,text:12``."""
+        report = self.report()
+
+        def seconds(key: str) -> str:
+            value = report[key]
+            return "none" if value is None else f"{value}s"
+
+        callbacks = ",".join(f"{kind}:{self.seen[kind]}" for kind in sorted(self.seen))
+        return (
+            f"elapsed={seconds('seconds_elapsed')} since_chunk={seconds('seconds_since_chunk')}"
+            f" since_output={seconds('seconds_since_output')} callbacks={callbacks or 'none'}"
+        )
+
+
+@contextmanager
+def watching(handler: BaseCallbackHandler) -> Iterator[None]:
+    """Hand ``handler`` the callbacks of the model calls made inside this block."""
+    config = ensure_config()
+    callbacks = AsyncCallbackManager.configure(config.get("callbacks"))
+    callbacks.add_handler(handler, inherit=True)
+    token = var_child_runnable_config.set(patch_config(config, callbacks=callbacks))
+    try:
+        yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
 def _status(error: Exception) -> int | None:
     code = getattr(error, "status_code", None)
     if not isinstance(code, int):
@@ -125,6 +240,10 @@ def _transient(error: Exception) -> bool:
         return False
     if (status := _status(error)) is not None:
         return status in (408, 409, 429) or 500 <= status < 600
+    # A ModelError carries no status when nothing failed at the HTTP layer, such as a
+    # stream that ended without a finish signal; it says itself whether to retry.
+    if isinstance(error, ModelError):
+        return error.is_retryable
     # The integrations re-raise the SDK's error as a subclass of their own module.
     return isinstance(error, TimeoutError | httpx.TransportError | httpx2.TransportError) or any(
         cls.__module__.split(".")[0] in {"openai", "anthropic", "fireworks"}

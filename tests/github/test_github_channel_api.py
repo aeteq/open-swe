@@ -426,6 +426,28 @@ async def test_an_installation_change_drops_the_cached_repository_listings(
     forget.assert_awaited_once()
     forget_installations.assert_awaited_once()
 
+    # Someone leaving a team changes what they reach, not where each repository is.
+    team_change: dict[str, JsonValue] = {
+        "action": "removed",
+        "scope": "team",
+        "member": {"id": 4, "login": "bob"},
+        "team": {"id": 5, "slug": "core"},
+        "organization": {"id": 3, "login": "acme"},
+        "installation": {"id": 1},
+        "sender": {"id": 2, "login": "ada", "type": "User"},
+    }
+    delivered = await deliver_as_mda(
+        app,
+        "membership",
+        team_change,
+        secret=SERVICE_SECRET,
+        delivery_id="delivery-2",
+        thread_id=THREAD,
+    )
+    assert delivered.work == ("forget_cached_repos",)
+    assert forget.await_count == 2
+    forget_installations.assert_awaited_once()
+
 
 @pytest.mark.parametrize(
     ("event", "payload"),
@@ -637,6 +659,7 @@ async def test_automation_rules_name_each_automations_events_on_the_repository(
     record = {
         "id": "00000000-0000-4000-8000-0000000000a1",
         "prompt": "Triage it",
+        "updated_at": "2026-01-01T00:00:00+00:00",
         "triggers": [
             {"kind": "github", "config": {"repo": "Acme/API", "events": ["issues.opened"]}},
             # Another repository's trigger configures its own events.
@@ -676,8 +699,8 @@ async def test_automation_rules_name_each_automations_events_on_the_repository(
 
     rules.assert_awaited_once_with("acme/api")
     assert answer.author_registered is True
-    assert [(rule.id, rule.prompt, rule.events) for rule in answer.automations] == [
-        (record["id"], "Triage it", ["issues.opened"])
+    assert [(rule.id, rule.prompt, rule.events, rule.revision) for rule in answer.automations] == [
+        (record["id"], "Triage it", ["issues.opened"], record["updated_at"])
     ]
 
 

@@ -117,6 +117,7 @@ Receipt/dispatch failures, unsigned 5xx responses and transport errors remain un
 An accepted request is not successful validation: Robin independently verifies GitHub runs, jobs and artifacts.
 Failed delivery can consume an attempt without starting a run; discovery and the saved deadline handle that case.
 A 409 rejection is receipt-less, so when Robin's fresh read shows main moved or GitHub rebuilt the candidate, Robin discards the attempt and validates the new candidate without spending budget.
+GitHub dispatches on `main`, not a commit, so main can still move after the gateway's check; once a fresh read confirms main moved, Robin cancels a run that started on a newer main and refunds its attempt, since it tested nothing; the attempt stays as a superseded record so its checks are cleaned up like any other.
 
 ## Human controls
 
@@ -146,12 +147,24 @@ A failed validation binds one durable MDA/Slack thread to its sequence.
 The dashboard investigation is private to its configured operator; outcome notices are posted to the configured Slack channel.
 The minute reconciler recovers missed job deliveries; keyed jobs deliver changes and scheduled investigations to the same owner.
 The `merge-queue-recovery` skill uses read tools for diagnosis and guarded tools for exact-PR deferral, policy-enabled workflow exceptions, retries, and rare escalation.
+Conflict repair defaults to on for the `langchain-ai/langchainplus` queue when recovery is configured, and off for other queues.
+An explicit `recovery.repair_conflicts` value overrides the default.
+Set it to `true` to authorize automated pushes and normal requeueing under the configured operator, or `false` to disable repair.
+The operator must have those GitHub permissions; the queue controller's read-only credential cannot be used for either write.
+Robin starts a private, repository-scoped repair thread only for an exact, confirmed conflict or unmergeable removal by the configured dispatch bot.
+It correlates the exact enqueue event observed before the dequeue with the latest removal instead of matching timestamps.
+It skips changed heads, manual removals and other removal reasons (including failed validation deferrals).
+The repair agent only pushes an unambiguous conflict resolution.
+It waits for checks and required review on the verified head before normal queue entry, without bypassing any branch protections.
+Ambiguous repairs and blocked requeues are left for the operator.
+Robin replies to the original Slack notice with the verified PR status, at the end of the two-hour repair window.
+
 For a confirmed pre-existing flake in a quarantine-aware LangChainPlus job, the recovery agent can quarantine the exact tracked test in Homebase before requesting a retry.
 The quarantine is shared with CI, not limited to the batch.
 Quarantine alone does not waive required checks: the new run fetches a fresh quarantine snapshot and requires passing validation or a separately recorded workflow exception before landing.
-The bound recovery tool uses Robin's bot credential for dev Homebase, not the operator's Engineering kit.
+The bound recovery tool uses Robin's bot credential for production Homebase, not the operator's Engineering kit.
 It checks the current failed candidate and both retry budgets before writing.
-Set the workflow quarantine endpoint to dev Homebase and verify in a controlled queue run that a retry picks up only the intended new identity.
+Set the workflow quarantine endpoint to production Homebase and verify in a controlled queue run that a retry picks up only the intended new identity.
 
 For an approved retry whose candidate, base and queue members are unchanged, the controller reopens the failed attempt once and asks the gateway to rerun the failed suite in the same GitHub run.
 The gateway accepts it only for its own failed service-validation dispatch when every failed job belongs to one suite, and reruns that suite's trusted setup job.

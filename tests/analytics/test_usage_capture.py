@@ -7,7 +7,13 @@ import pytest
 from sqlalchemy import text
 
 from openswe.analytics import directory, emitter, identity, ingestion
-from openswe.analytics.events import EventName, RunCanceledPayload, RunFailedPayload
+from openswe.analytics.events import (
+    EntryPoint,
+    EventName,
+    RunCanceledPayload,
+    RunFailedPayload,
+)
+from openswe.routing.channel_rules import KICKOFF_SOURCE
 from tests.analytics.helpers import DAY, event
 
 
@@ -254,3 +260,23 @@ async def test_reused_login_never_merges_durable_identities(analytics_db):
         assert rows[owner]["github_login"] is None
         assert rows[owner]["identity_kind"] == "immutable"
         assert rows[successor]["identity_kind"] == "immutable"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("github", EntryPoint.GITHUB),
+        ("github_push", EntryPoint.GITHUB),
+        ("GitHub_Review_Reply", EntryPoint.GITHUB),
+        ("web", EntryPoint.DASHBOARD),
+        ("incidents_agent", EntryPoint.SLACK),
+        ("review_chat", EntryPoint.UNKNOWN),
+        (None, EntryPoint.UNKNOWN),
+    ],
+)
+def test_entry_point_maps_run_sources(source, expected):
+    assert emitter.entry_point(source) == expected
+
+
+def test_incident_kickoff_source_has_an_entry_point():
+    assert emitter.entry_point(KICKOFF_SOURCE) == EntryPoint.SLACK

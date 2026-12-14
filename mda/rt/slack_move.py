@@ -19,11 +19,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import Final
 
-from langchain.agents.middleware.types import AgentMiddleware, AgentState, hook_config
+from langchain.agents.middleware.types import AgentMiddleware, AgentState
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_quickjs import JSON_CONTENT
 from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -78,9 +79,7 @@ class SlackMoveMiddleware(AgentMiddleware):
         destination = args.get("destination", args.get("channel_id"))
         if not isinstance(destination, str) or not _DESTINATION.fullmatch(destination):
             refused = {"success": False, "error": "destination must be a Slack channel ID"}
-            return ToolMessage(
-                content=json.dumps(refused), tool_call_id=call_["id"] or "", name=MOVE_TOOL
-            )
+            return self._answer(refused, call_["id"])
         result = await self._move(
             request.runtime,
             message=message if isinstance(message, str) else "",
@@ -89,8 +88,16 @@ class SlackMoveMiddleware(AgentMiddleware):
         if result is None:
             # A thread the backend holds: the backend's tool moves it, as before.
             return await handler(request)
+        return self._answer(result, call_["id"])
+
+    @staticmethod
+    def _answer(result: Mapping[str, object], tool_call_id: str | None) -> ToolMessage:
+        """The move's ``result`` as the tool's, which code mode reads as an object."""
         return ToolMessage(
-            content=json.dumps(result), tool_call_id=call_["id"] or "", name=MOVE_TOOL
+            content=json.dumps(result),
+            tool_call_id=tool_call_id or "",
+            name=MOVE_TOOL,
+            response_metadata={JSON_CONTENT: True},
         )
 
     def code_tool(self, tool: BaseTool) -> StructuredTool:
@@ -117,8 +124,9 @@ class SlackMoveMiddleware(AgentMiddleware):
             args_schema=convert_to_openai_tool(tool)["function"]["parameters"],
         )
 
-    @hook_config(can_jump_to=["end"])
-    async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict[str, object] | None:
+    async def breakout_before_model(
+        self, state: AgentState, runtime: Runtime
+    ) -> dict[str, object] | None:
         messages = state["messages"]
         last = messages[-1] if messages else None
         marker = (

@@ -31,6 +31,7 @@ from langgraph_sdk import get_client
 from langgraph_sdk.client import LangGraphClient
 from langgraph_sdk.schema import Run
 from pydantic import BaseModel, ConfigDict, JsonValue
+from runtime_api.stream import SERVER_STREAM_MODES
 
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY
 from openswe.config import ENV
@@ -145,17 +146,6 @@ def channel_of(metadata: Mapping[str, object] | None) -> str | None:
     """The MDA channel ``metadata`` (a run's or a thread's) names, whatever the provider."""
     channel = (metadata or {}).get(CHANNEL_METADATA_KEY)
     return channel if isinstance(channel, str) and channel else None
-
-
-# The modes ``@langchain/react`` 2.0's thread view starts its own runs in, which it
-# joins every run in, whoever started it: a join carries only the run's own modes.
-SERVER_STREAM_MODES: Final[tuple[str, ...]] = (
-    "updates",
-    "messages-tuple",
-    "custom",
-    "tools",
-    "lifecycle",
-)
 
 
 @dataclass(frozen=True)
@@ -278,28 +268,49 @@ _COMPLETION_WEBHOOK_BASE = ENV.COMPLETION_WEBHOOK_URL.optional() or "/webhooks/r
 _RUN_COMPLETE_SECRET = ENV.RUN_COMPLETE_WEBHOOK_SECRET.optional()
 
 
-def _is_loopback_webhook(url: str) -> bool:
-    """Whether a webhook URL is relative or points at localhost (platform-rejected)."""
-    parsed = urlparse(url)
+def _is_loopback_host(url: str | None) -> bool:
+    """Whether ``url`` is absolute and names this machine."""
+    parsed = urlparse(url or "")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return True  # relative / schemeless
+        return False
     return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
 
 
-def _resolve_completion_webhook_url(base: str, secret: str | None) -> str | None:
+def _is_loopback_webhook(url: str, *, runtime_url: str | None) -> bool:
+    """Whether the runtime at ``runtime_url`` refuses a webhook to ``url``.
+
+    The platform refuses a relative or localhost webhook. ``mda dev`` takes a localhost
+    one (its build allows loopback webhooks): a runtime on this machine reaches a
+    backend on this machine.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return True  # relative / schemeless
+    return _is_loopback_host(url) and not _is_loopback_host(runtime_url)
+
+
+def _resolve_completion_webhook_url(
+    base: str, secret: str | None, *, runtime_url: str | None = None
+) -> str | None:
     """Resolve the completion webhook URL, or None to attach no webhook.
 
     Degrades to None (with a warning) for a relative/loopback URL rather than
     letting a rejected webhook poison every ``runs.create``.
     """
     if not secret:
-        return None
-    if _is_loopback_webhook(base):
         logger.warning(
-            "RUN_COMPLETE_WEBHOOK_SECRET is set but COMPLETION_WEBHOOK_URL (%r) is relative "
-            "or loopback; the platform rejects such webhooks, so run-completion replies are "
-            "disabled. Set COMPLETION_WEBHOOK_URL to the deployment's absolute https URL "
-            "ending in /webhooks/run-complete to enable them.",
+            "RUN_COMPLETE_WEBHOOK_SECRET is unset, so runs get no run-complete webhook: a "
+            "thread reads as running until the thread_status_reconcile job, once a minute, "
+            "finds it busy for over a minute."
+        )
+        return None
+    if _is_loopback_webhook(base, runtime_url=runtime_url):
+        logger.warning(
+            "RUN_COMPLETE_WEBHOOK_SECRET is set but COMPLETION_WEBHOOK_URL (%r) is relative, "
+            "or loopback while MDA_RUNTIME_URL is not; the platform rejects such webhooks, so "
+            "run-completion replies are disabled. Set COMPLETION_WEBHOOK_URL to the "
+            "deployment's absolute https URL ending in /webhooks/run-complete to enable them "
+            "(a localhost one only reaches a local `mda dev`).",
             base,
         )
         return None
@@ -309,16 +320,12 @@ def _resolve_completion_webhook_url(base: str, secret: str | None) -> str | None
 
 
 COMPLETION_WEBHOOK_URL: str | None = _resolve_completion_webhook_url(
-    _COMPLETION_WEBHOOK_BASE, _RUN_COMPLETE_SECRET
+    _COMPLETION_WEBHOOK_BASE, _RUN_COMPLETE_SECRET, runtime_url=ENV.MDA_RUNTIME_URL.optional()
 )
 
 
-def _langgraph_url() -> str:
-    return ENV.LANGGRAPH_URL.get()
-
-
 def dispatch_client() -> LangGraphClient:
-    return get_client(url=_langgraph_url())
+    return get_client()
 
 
 def _slack_conversation_type(source: str, config: LangGraphRunConfig | None) -> str | None:
@@ -466,6 +473,7 @@ async def prepare_durable_run(
     source: str,
     origin: str | None = None,
     as_sender: bool = False,
+    on_behalf_of: UUID | None = None,
     system_billing: bool = False,
 ) -> LangGraphRunConfig:
     """The config and metadata a durable run starts with, wherever it is created.
@@ -474,11 +482,12 @@ async def prepare_durable_run(
     ``origin`` overrides an execution source inherited from another turn.
     Reviews are attributed to the PR author but call models on Robin's key; other runs are
     attributed to the config's person unless the server opts into system billing.
-    A run acts as the config's person (``ACTING_USER_KEY``) only when they started it:
-    ``as_sender`` for a message they
-    sent from the dashboard, and a channel's own run, which MDA starts as its verified
-    sender. Any other run, such as a wakeup, an event match or a task message, acts as
-    no one, whoever it is attributed to.
+    A run acts as the config's person (``ACTING_USER_KEY``) only when they started it or
+    set it up to run for them: ``as_sender`` for a message they sent from the dashboard,
+    a channel's own run, which MDA starts as its verified sender, and ``on_behalf_of``
+    naming that same person for background work of their own, such as their personal
+    automation or proactive check-in. Any other run, such as a wakeup, an event match or
+    a task message, acts as no one, whoever it is attributed to.
     """
     recorded = RunMetadata.of_run(assistant_id, config)
     run_metadata = {
@@ -492,6 +501,15 @@ async def prepare_durable_run(
     if execution_user_id is not None and (as_sender or channel_of(run_metadata) is not None):
         run_metadata[ACTING_USER_KEY] = execution_user_id
         run_metadata[SENDER_USER_KEY] = execution_user_id
+    elif on_behalf_of is not None:
+        # No message of theirs started it, so its model calls don't spend as their sender.
+        if execution_user_id == str(on_behalf_of):
+            run_metadata[ACTING_USER_KEY] = execution_user_id
+        else:
+            logger.warning(
+                "Run on a person's behalf is attributed to someone else; it acts as no one",
+                extra={"on_behalf_of": str(on_behalf_of)},
+            )
     billing = (
         await recorded.billing_metadata() or {"billing_bucket": "system"}
         if assistant_id in _PULL_REQUEST_GRAPHS
@@ -516,7 +534,8 @@ async def prepare_durable_run(
     run_config = prepare_run_config(config, run_metadata, source=source, origin=origin)
     if execution_user_id is None and not system_billing:
         configurable = run_config["configurable"]
-        if isinstance(configurable, dict):
+        # Without GitHub, user_id is the thread's only identity; the run still acts as no one.
+        if isinstance(configurable, dict) and not RunConfig.unlinked(configurable):
             configurable.pop("user_id", None)
     return run_config
 
@@ -538,6 +557,7 @@ async def create_durable_run(
     source_context: SourceContext | None = None,
     origin: str | None = None,
     as_sender: bool = False,
+    on_behalf_of: UUID | None = None,
     system_billing: bool = False,
     run_format: RunFormat = SERVER_STREAM,
 ) -> Run:
@@ -547,7 +567,8 @@ async def create_durable_run(
     means the caller already created and titled the thread. Agent and reviewer
     threads run on Managed Deep Agents; the request goes here regardless and
     ``openswe.threads.router`` routes it. ``as_sender`` is for a run the person it is
-    attributed to started themselves (``prepare_durable_run``).
+    attributed to started themselves, ``on_behalf_of`` for one they set up to run for
+    them (``prepare_durable_run``).
     """
     client = client or dispatch_client()
     if thread_title is not None:
@@ -559,6 +580,7 @@ async def create_durable_run(
         source=source,
         origin=origin,
         as_sender=as_sender,
+        on_behalf_of=on_behalf_of,
         system_billing=system_billing,
     )
     recorded = RunMetadata.of_run(assistant_id, config)
@@ -614,6 +636,7 @@ async def dispatch_agent_run(
     source_context: SourceContext | None = None,
     origin: str | None = None,
     as_sender: bool = False,
+    on_behalf_of: UUID | None = None,
     system_billing: bool = False,
     run_format: RunFormat = SERVER_STREAM,
 ) -> Run:
@@ -621,7 +644,8 @@ async def dispatch_agent_run(
 
     Routes every Slack / Linear / GitHub / dashboard trigger through one
     contract. ``source`` is for logging/metadata only; ``assistant_id`` selects
-    the graph (``"agent"`` or ``"reviewer"``); ``as_sender`` as ``create_durable_run``.
+    the graph (``"agent"`` or ``"reviewer"``); ``as_sender`` and ``on_behalf_of`` as
+    ``create_durable_run``.
     """
     if input is not None and any(
         value is not None for value in (content, context, channels, systems)
@@ -654,6 +678,7 @@ async def dispatch_agent_run(
         source_context=source_context,
         origin=origin,
         as_sender=as_sender,
+        on_behalf_of=on_behalf_of,
         system_billing=system_billing,
         run_format=run_format,
     )

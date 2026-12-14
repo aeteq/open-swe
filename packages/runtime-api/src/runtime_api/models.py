@@ -10,9 +10,11 @@ model, never from what the other side sends.
 """
 
 import os
+import threading
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, Unpack, cast
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
@@ -43,8 +45,12 @@ from runtime_api.model_catalog import (
 from runtime_api.model_catalog import (
     DEFAULT_THREAD_TITLE_MODEL as DEFAULT_THREAD_TITLE_MODEL,
 )
+from runtime_api.model_catalog import DISABLED_MODEL_PREFIXES
 from runtime_api.model_catalog import (
     FABLE_MODEL_IDS as FABLE_MODEL_IDS,
+)
+from runtime_api.model_catalog import (
+    MODEL_PROVIDERS as MODEL_PROVIDERS,
 )
 from runtime_api.model_catalog import (
     PROVIDER_FALLBACK_MODELS as PROVIDER_FALLBACK_MODELS,
@@ -60,9 +66,6 @@ from runtime_api.model_catalog import (
 )
 from runtime_api.model_catalog import (
     _option as _option,
-)
-from runtime_api.model_catalog import (
-    fallback_model_id_for as fallback_model_id_for,
 )
 from runtime_api.model_catalog import (
     model_context_window as model_context_window,
@@ -298,16 +301,15 @@ GatewayModelRoute = Literal["auto", "default"]
 # matches the SDK's own path handling: the OpenAI SDK appends
 # ``/chat/completions`` to a ``/v1`` base, Fireworks appends
 # ``/v1/chat/completions`` to a bare provider host, Anthropic appends
-# ``/v1/messages`` to a bare host, and google-genai appends
-# ``/<api_version>/models/...`` to a bare host. Vertex (``google_vertexai``, which
-# uses service-account auth rather than a bearer key) and any other provider are
-# rejected rather than called directly.
+# ``/v1/messages`` to a bare host, and google-genai (with ``vertexai=True``)
+# appends ``/<api_version>/publishers/google/models/...`` to ``/vertex``. Any
+# unlisted provider is rejected rather than called directly.
 _GATEWAY_PROVIDER_PATHS: Final[Mapping[str, str]] = {
     "openai": "/openai/v1",
     "anthropic": "/anthropic",
     "baseten": "/baseten/v1",
     "fireworks": "/fireworks",
-    "google_genai": "/gemini",
+    "google_genai": "/vertex",
     "xai": "/xai/v1",
 }
 
@@ -336,6 +338,15 @@ def gateway_base_url() -> str:
     return (_env("LANGSMITH_GATEWAY_BASE_URL") or DEFAULT_GATEWAY_BASE_URL).rstrip("/")
 
 
+_GOOGLE_ENV_LOCK: Final = threading.Lock()
+_GOOGLE_AMBIENT_ENV: Final = (
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
 def gateway_overrides(
     model_id: str, *, bearer: GatewayBearer | None = None, timeout: float | None = None
 ) -> dict[str, object]:
@@ -348,7 +359,14 @@ def gateway_overrides(
     if bearer is not None:
         overrides = bearer.sdk_overrides(provider, base_url, timeout=timeout)
     elif api_key := gateway_api_key():
-        overrides = {"api_key": api_key}
+        if provider == "google_genai":
+            from runtime_api.gateway_auth import GatewayBearer
+
+            overrides = GatewayBearer.static(api_key).sdk_overrides(
+                provider, base_url, timeout=timeout
+            )
+        else:
+            overrides = {"api_key": api_key}
     else:
         raise ValueError("LANGSMITH_GATEWAY_API_KEY or LANGSMITH_API_KEY is required")
     overrides["base_url"] = base_url
@@ -359,7 +377,10 @@ def gateway_overrides(
         # and xAI's Responses API returns encrypted reasoning for replay.
         overrides["use_responses_api"] = True
     if provider == "google_genai":
-        overrides["api_version"] = "v1beta"
+        overrides["vertexai"] = True
+        overrides["api_version"] = "v1beta1"
+        overrides["project"] = None
+        overrides["location"] = None
         overrides["additional_headers"] = headers
     elif provider == "fireworks":
         # ChatFireworks has no client-level header option; it sends
@@ -477,8 +498,19 @@ def build_chat_model(
     ``gateway`` authenticates a gateway-routed model's every request as whoever the run
     acts for; without it the deployment's LangSmith API key does.
     """
+    if model_id.startswith(DISABLED_MODEL_PREFIXES):
+        raise ValueError("Gemini models are temporarily disabled")
     init_model_id, model_kwargs = model_init_kwargs(model_id, kwargs, gateway=gateway)
-    return init_chat_model(model=init_model_id, **cast(dict[str, Any], model_kwargs))
+    if not model_id.startswith("google_genai:"):
+        return init_chat_model(model=init_model_id, **cast(dict[str, Any], model_kwargs))
+    # ChatGoogleGenerativeAI's Vertex initializer hands off api_key through os.environ and
+    # lets ambient GOOGLE_CLOUD_* / GOOGLE_API_KEY / GEMINI_API_KEY override client auth and URLs.
+    with _GOOGLE_ENV_LOCK:
+        saved = {name: os.environ.pop(name) for name in _GOOGLE_AMBIENT_ENV if name in os.environ}
+        try:
+            return init_chat_model(model=init_model_id, **cast(dict[str, Any], model_kwargs))
+        finally:
+            os.environ.update(saved)
 
 
 def make_model(
@@ -496,48 +528,111 @@ def make_model(
 _json_object = TypeAdapter(dict[str, JsonValue])
 
 
-def fallback_spec(
-    primary_model_id: str, *, fallback_model_id: str | None = None
-) -> ModelSpec | None:
-    """The model a call on ``primary_model_id`` falls back to, if any.
+FallbackSource = Literal["setting", "env", "default"]
 
-    ``fallback_model_id`` is the deployment's choice (the backend's
-    ``LLM_FALLBACK_MODEL_ID``), which the catalog carries; without it, the other
-    provider's default.
+
+@dataclass(frozen=True)
+class FallbackModels:
+    """The model a call on each provider's models falls back to while it fails transiently.
+
+    An admin's choice for the provider wins (``None``: no fallback), then the deployment's
+    one fallback model for every provider (``LLM_FALLBACK_MODEL_ID``), then the other
+    provider's default (``PROVIDER_FALLBACK_MODELS``). A provider with none of them, such as
+    Google, has no fallback.
     """
-    model_id = fallback_model_id or fallback_model_id_for(primary_model_id)
-    if not model_id or model_id == primary_model_id:
+
+    chosen: Mapping[str, str | None] = field(default_factory=dict)
+    deployment: str | None = None
+
+    @classmethod
+    def of(cls, models: RunModels) -> Self:
+        return cls(models.fallback_models, models.fallback_model_id)
+
+    @classmethod
+    def none(cls) -> Self:
+        """No provider's models fall back."""
+        return cls(dict.fromkeys(MODEL_PROVIDERS))
+
+    @staticmethod
+    def refusal(provider: str, model_id: str | None) -> str | None:
+        """Why an admin may not make ``model_id`` (None: no fallback) the fallback of
+        ``provider``'s models.
+
+        Only another provider's model the catalog offers as a default, and one the gateway
+        routes: a fallback never takes a call off the gateway to a provider it doesn't
+        govern, such as a local or self-hosted one.
+        """
+        if provider not in MODEL_PROVIDERS:
+            return f"{provider!r} isn't a model provider; use one of {', '.join(MODEL_PROVIDERS)}"
+        if model_id is None:
+            return None
+        option = _option(model_id)
+        if option is None or option.get("hidden", False):
+            return f"{model_id!r} isn't a supported model"
+        if not option.get("can_be_default", True):
+            return f"{model_id!r} cannot be a backup model"
+        target = model_id.partition(":")[0]
+        if target == provider:
+            return f"{provider}'s backup model must come from another provider"
+        if target not in _GATEWAY_PROVIDER_PATHS:
+            return f"{model_id!r} isn't served through the LangSmith gateway"
         return None
-    kwargs: ModelKwargs = {"max_tokens": DEFAULT_LLM_MAX_TOKENS}
-    if model_id.startswith("openai:"):
-        kwargs["reasoning"] = DEFAULT_LLM_REASONING
-    return ModelSpec(
-        model_id=model_id,
-        kwargs=_json_object.validate_python(dict(kwargs)),
-        reads_images=model_supports_images(model_id),
-    )
+
+    def source(self, provider: str) -> FallbackSource:
+        """Where ``provider``'s fallback comes from."""
+        if provider in self.chosen:
+            return "setting"
+        return "env" if self.deployment else "default"
+
+    def for_provider(self, provider: str) -> str | None:
+        """The fallback of ``provider``'s models, None for none."""
+        if provider in self.chosen:
+            return self.chosen[provider]
+        return self.deployment or PROVIDER_FALLBACK_MODELS.get(provider)
+
+    def defaults(self) -> dict[str, str | None]:
+        """Each provider's fallback without an admin's choice."""
+        unchosen = FallbackModels(deployment=self.deployment)
+        return {provider: unchosen.for_provider(provider) for provider in MODEL_PROVIDERS}
+
+    def spec(self, primary_model_id: str) -> ModelSpec | None:
+        """The model a call on ``primary_model_id`` falls back to, if any."""
+        provider, sep, _ = primary_model_id.partition(":")
+        model_id = self.for_provider(provider) if sep else None
+        if (
+            not model_id
+            or model_id == primary_model_id
+            or model_id.startswith(DISABLED_MODEL_PREFIXES)
+        ):
+            return None
+        kwargs = provider_model_kwargs(model_id, None, max_tokens=DEFAULT_LLM_MAX_TOKENS)
+        return ModelSpec(
+            model_id=model_id,
+            kwargs=_json_object.validate_python(dict(kwargs)),
+            reads_images=model_supports_images(model_id),
+        )
 
 
 def model_spec(
-    model_id: str, kwargs: Mapping[str, object], *, fallback_model_id: str | None = None
+    model_id: str, kwargs: Mapping[str, object], *, fallbacks: FallbackModels | None = None
 ) -> ModelSpec:
     """``model_id`` as the runtime calls it: whether it reads images, and its fallback."""
     return ModelSpec(
         model_id=model_id,
         kwargs=_json_object.validate_python(dict(kwargs)),
         reads_images=model_supports_images(model_id),
-        fallback=fallback_spec(model_id, fallback_model_id=fallback_model_id),
+        fallback=(fallbacks or FallbackModels()).spec(model_id),
     )
 
 
 def chosen_model(
-    model_id: str, effort: object, *, fallback_model_id: str | None = None
+    model_id: str, effort: object, *, fallbacks: FallbackModels | None = None
 ) -> ModelSpec:
     """A model the run calls by id, such as one a person asked for, at ``effort``."""
     kwargs = provider_model_kwargs(
         model_id, effort if isinstance(effort, str) else None, max_tokens=DEFAULT_LLM_MAX_TOKENS
     )
-    return model_spec(model_id, kwargs, fallback_model_id=fallback_model_id)
+    return model_spec(model_id, kwargs, fallbacks=fallbacks)
 
 
 def model_for(models: RunModels, held: Mapping[str, object]) -> ModelSpec:
@@ -550,7 +645,11 @@ def model_for(models: RunModels, held: Mapping[str, object]) -> ModelSpec:
     requested = held.get("requested_model")
     if isinstance(requested, str) and requested in SUPPORTED_MODEL_IDS:
         return chosen_model(
-            requested, held.get("requested_effort"), fallback_model_id=models.fallback_model_id
+            requested,
+            held.get("requested_effort"),
+            fallbacks=FallbackModels.of(models)
+            if models.requested_falls_back
+            else FallbackModels.none(),
         )
     route = kept_route(held.get("model_route"))
     routed = models.routes.get(route) if route not in (None, "default") else None
@@ -563,6 +662,6 @@ def model_for(models: RunModels, held: Mapping[str, object]) -> ModelSpec:
         and selected != models.model.model_id
     ):
         return chosen_model(
-            selected, held.get("selected_effort"), fallback_model_id=models.fallback_model_id
+            selected, held.get("selected_effort"), fallbacks=FallbackModels.of(models)
         )
     return models.model

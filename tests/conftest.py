@@ -20,7 +20,7 @@ from langgraph_sdk.errors import NotFoundError
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openswe.dashboard import langsmith_api_keys
+from openswe.dashboard import authentication, langsmith_api_keys, langsmith_login
 from openswe.dashboard.github_link import GitHubLink
 from openswe.dashboard.langsmith_login import LangSmithAccessToken, LangSmithLogin
 from openswe.dashboard.principal import DashboardPrincipal
@@ -40,14 +40,34 @@ from openswe.utils.thread_ops import langgraph_url
 from openswe.webhooks import common as webhook_common
 from tests.sharding import pytest_collection_modifyitems as pytest_collection_modifyitems
 from tests.support.postgres import MigratedTemplate, isolated_database
+from tests.support.user_config import UserConfigIsolation
 
-# What `langgraph dev` sets for its in-memory runtime; langgraph_api.config reads them on import.
+# What `langgraph dev` sets for its in-memory runtime. The server reads them on import.
+os.environ.setdefault("LANGGRAPH_RUNTIME_EDITION", "inmem")
 os.environ.setdefault("REDIS_URI", "fake")
 os.environ.setdefault("DATABASE_URI", ":memory:")
-# The Python in-memory runtime, as `make dev` runs it; Go core would need its gRPC server.
-os.environ.setdefault("FF_INMEM_CORE", "false")
 # A test that wants the stall watchdog turns it back on.
 os.environ.setdefault("EVENT_LOOP_STALL_MS", "0")
+
+_USER_CONFIG = pytest.StashKey[UserConfigIsolation]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Before collection, so every subprocess a test or import starts inherits it."""
+    isolation = UserConfigIsolation()
+    isolation.apply()
+    config.stash[_USER_CONFIG] = isolation
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    if isolation := config.stash.get(_USER_CONFIG, None):
+        isolation.restore()
+
+
+@pytest.fixture
+def user_config(request: pytest.FixtureRequest) -> UserConfigIsolation:
+    return request.config.stash[_USER_CONFIG]
+
 
 _THREAD_MODULES: tuple[ModuleType, ...] = (access, diffs, handlers, listing, proxy, runs, summary)
 _MAX_PARAM_ID_CHARS = 40
@@ -80,7 +100,7 @@ class ThreadStoreOverClient(ThreadStore):
     through ``langgraph_client`` and the code that reads them from the store.
     """
 
-    async def get(self, thread_id: str) -> IndexedThread | None:
+    async def get(self, thread_id: str, *, fresh: bool = False) -> IndexedThread | None:
         try:
             raw = await proxy.langgraph_client().threads.get(thread_id)
         except NotFoundError:
@@ -103,7 +123,30 @@ class ThreadStoreOverClient(ThreadStore):
             updated_at=now,
         )
 
-    async def update(self, thread_id: str, metadata: Mapping[str, Any]) -> IndexedThread | None:
+    async def create(
+        self,
+        thread_id: str,
+        *,
+        title: str,
+        metadata: Mapping[str, Any],
+        if_exists: Any = "do_nothing",
+    ) -> IndexedThread:
+        client = proxy.langgraph_client()
+        created = await client.threads.create(
+            thread_id=thread_id,
+            if_exists=if_exists,
+            metadata={**dict(metadata), "title": title},
+        )
+        raw = await client.threads.get(thread_id) if hasattr(client.threads, "get") else created
+        return self.indexed(thread_id, raw if isinstance(raw, Mapping) else {"metadata": metadata})
+
+    async def update(
+        self,
+        thread_id: str,
+        metadata: Mapping[str, Any],
+        *,
+        previous: Mapping[str, object] | None = None,
+    ) -> IndexedThread | None:
         # The code under test ignores the updated thread, and some fakes cannot read one back.
         await proxy.langgraph_client().threads.update(thread_id=thread_id, metadata=dict(metadata))
         return None
@@ -500,6 +543,14 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_cached_trace_projects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test reads its threads' trace projects afresh."""
+    from openswe.threads.store import THREADS
+
+    monkeypatch.setattr(THREADS, "_trace_projects", {})
+
+
+@pytest.fixture(autouse=True)
 def _langsmith_is_the_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run upstream's tests as upstream signs in; the fork's GitHub sign-in tests opt back in."""
     monkeypatch.setattr(GitHubLink, "is_sign_in", staticmethod(lambda: False))
@@ -534,18 +585,29 @@ def _token_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-async def _reset_ttl_cache() -> AsyncIterator[None]:
+async def _reset_ttl_cache(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     """Keep the process-global caches from leaking settings, MCP catalogs and PR files between tests."""
     from langgraph_api import cache
-    from langgraph_api.feature_flags import IS_POSTGRES_OR_GRPC_BACKEND
+    from langgraph_api.utils.cache import LRUCache
+    from langsmith import utils as langsmith_utils
+
+    # The server keeps its cache in Go core, which tests don't start.
+    server_cache: LRUCache[bytes] = LRUCache(ttl=cache.MAX_CACHE_TTL.total_seconds())
+
+    async def server_cache_set(key: str, value: bytes, ttl: timedelta) -> None:
+        server_cache.set(key, value, ttl=ttl.total_seconds())
+
+    monkeypatch.setattr(cache, "_cache_get", server_cache.get)
+    monkeypatch.setattr(cache, "_cache_set", server_cache_set)
 
     async def clear() -> None:
         ttl_cache.clear()
+        # The SDK caches what it reads of LANGSMITH_TRACING, which tests set.
+        langsmith_utils.get_env_var.cache_clear()
         await CHANGED_FILES.clear()
         langsmith_api_keys.LANGSMITH_API_KEYS.clear()
-        # The postgres edition caches over gRPC and has no in-process store to clear.
-        if not IS_POSTGRES_OR_GRPC_BACKEND:
-            cache._CACHE.clear()
+        authentication.LANGSMITH_REQUEST_IDENTITIES.clear()
+        langsmith_login.LANGSMITH_USER_GROUPS.clear()
 
     await clear()
     yield
@@ -658,7 +720,7 @@ def text_only_model(monkeypatch: pytest.MonkeyPatch) -> str:
 
 @pytest.fixture
 def hidden_model(monkeypatch: pytest.MonkeyPatch) -> str:
-    """Mark ``TestModels.GOOGLE`` hidden for this test, regardless of the live catalog."""
+    """Mark ``TestModels.FIREWORKS`` hidden for this test, regardless of the live catalog."""
     from tests.support.models import TestModels
 
-    return TestModels.make_hidden(monkeypatch, TestModels.GOOGLE)
+    return TestModels.make_hidden(monkeypatch, TestModels.FIREWORKS)

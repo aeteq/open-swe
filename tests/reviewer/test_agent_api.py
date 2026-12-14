@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import JsonValue
+from runtime_api.catalog import ModelSpec
 from runtime_api.operations import OPERATION, OperationResult, RunOperation
 from runtime_api.sandbox_setup import GitIdentity
 from starlette.types import Message, Receive, Scope, Send
@@ -40,6 +41,7 @@ from openswe.run_config import RunConfig
 from openswe.sandboxes.managed import ManagedSandbox
 from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions
 from openswe.sandboxes.tool_runtime import ToolSurface
+from tests.support.models import TestModels
 
 # The thread's sandbox, as the backend plans it for every run.
 _MANAGED = ManagedSandbox(create=LangSmithCreateOptions.resolve())
@@ -235,7 +237,7 @@ async def test_an_agent_turn_is_prepared_from_its_token_and_its_start_recorded_o
     monkeypatch.setattr(agent, "load_thread_settings", AsyncMock(return_value={}))
     monkeypatch.setattr(server, "get_or_create_sandbox_backend_proxy", never_reached)
     monkeypatch.setattr(server, "get_sandbox_metadata", AsyncMock(return_value={}))
-    monkeypatch.setattr(server, "client", MagicMock(threads=MagicMock(update=updated)))
+    monkeypatch.setattr(server.THREADS, "update", updated)
     monkeypatch.setattr(server, "record_agent_invocation_usage", usage)
     monkeypatch.setattr(server, "resolve_github_token", AsyncMock(return_value=("token", None)))
     monkeypatch.setattr(server, "schedule_thread_title_generation", lambda **kwargs: None)
@@ -296,7 +298,10 @@ async def test_an_agent_turn_is_prepared_from_its_token_and_its_start_recorded_o
         },
     )
 
-    [metadata] = [call.kwargs["metadata"] for call in updated.await_args_list]
+    [metadata] = [
+        call.kwargs["metadata"] if "metadata" in call.kwargs else call.args[1]
+        for call in updated.await_args_list
+    ]
     assert metadata["model"] == "openai:gpt-6.1-sol"
     assert metadata["model_route"] == "default"
     assert usage.await_args.kwargs["model_id"] == "openai:gpt-6.1-sol"
@@ -327,9 +332,9 @@ async def test_a_run_still_opening_its_sandbox_prepares_without_it_and_binds_it_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A run that reports its sandbox behind its preparation is prepared with the thread bound
-    to none and no sandbox reached, files a Slack message brought left for its next turn;
-    reporting the sandbox binds the thread. A thread left with no sandbox is answered why, and
-    the person told only once a call needs it."""
+    to none and no sandbox reached; reporting the sandbox binds the thread and writes the files
+    a Slack message brought there. A thread left with no sandbox is answered why, and the
+    person told only once a call needs it."""
     from unittest.mock import AsyncMock, MagicMock
 
     from langchain_core.messages import messages_to_dict
@@ -347,8 +352,15 @@ async def test_a_run_still_opening_its_sandbox_prepares_without_it_and_binds_it_
     stale = MagicMock(report=AsyncMock())
     told = AsyncMock()
     pending = {"slack_files_pending": [{"url": "https://files.invalid/a", "path": "/tmp/a"}]}
+    sandbox = MagicMock(ready=AsyncMock(return_value="sandbox-backend"))
+    written = AsyncMock()
     monkeypatch.setattr(run_sandbox, "bind_mda_sandbox", bound)
     monkeypatch.setattr(run_sandbox, "post_sandbox_unreachable_notification", told)
+    monkeypatch.setattr(run_sandbox, "get_sandbox_metadata", AsyncMock(return_value=pending))
+    monkeypatch.setattr(
+        run_sandbox, "get_or_create_sandbox_backend_proxy", lambda thread_id: sandbox
+    )
+    monkeypatch.setattr(run_sandbox, "upload_files", written)
     monkeypatch.setattr(run_calls, "StaleExecutionReporter", stale)
     monkeypatch.setattr(agent, "load_thread_settings", AsyncMock(return_value={}))
     monkeypatch.setattr(server, "get_or_create_sandbox_backend_proxy", never_reached)
@@ -404,7 +416,22 @@ async def test_a_run_still_opening_its_sandbox_prepares_without_it_and_binds_it_
 
     assert answered == {"unreachable": None}
     bound.assert_awaited_once_with("thread-1", "sandbox-1", open_error=None)
+    written.assert_awaited_once()
+    assert written.await_args.args == ("thread-1", pending, "sandbox-backend")
+    assert 0 < written.await_args.kwargs["timeout"] <= run_sandbox._SLACK_FILES_SECONDS
     stale.report.assert_awaited_once()
+
+    # Files that can't be written leave the thread bound all the same.
+    written.side_effect = RuntimeError("Slack is down")
+    answered = await TokenRun.answer(
+        parts,
+        run,
+        "bind_sandbox",
+        {"run_id": "run-1", "sandbox_id": "sandbox-1"},
+    )
+    assert answered == {"unreachable": None}
+    written.side_effect = None
+    written.reset_mock()
 
     # MDA could not open a sandbox for a thread bound to none.
     bound.side_effect = SandboxUnreachableError(
@@ -419,6 +446,7 @@ async def test_a_run_still_opening_its_sandbox_prepares_without_it_and_binds_it_
 
     assert answered == {"unreachable": "SandboxClientError: HTTP 503"}
     told.assert_not_awaited()
+    written.assert_not_awaited()
 
 
 async def test_a_runs_task_context_is_worked_out_as_it_starts_and_a_cancelled_worker_refused(
@@ -452,14 +480,22 @@ async def test_a_runs_task_context_is_worked_out_as_it_starts_and_a_cancelled_wo
         assert coordination is not None
         return coordination.task_context()
 
+    # Outside a task, a thread is told how to delegate; the rules for what other task
+    # threads write wait for the run to join a task or receive a task's message.
+    fence = "<untrusted-worker-output>"
     absent = await task_context()
     assert absent.message is None
+    assert absent.instructions is not None and "start_async_task" in absent.instructions
+    assert fence not in absent.instructions
+    assert fence in str(absent.joined_instructions)
 
+    # A thread in a task, such as a worker, is told them from its run's start.
     membership.return_value = context
     joined = await task_context()
     assert str(task.id) in str(joined.message)
     assert task.title in str(joined.message)
-    assert joined.instructions != absent.instructions
+    assert fence in str(joined.instructions)
+    assert joined.joined_instructions is None
 
     # Planning a cancelled worker's run refuses to start it; its live runs are cancelled
     # with it (``tasks.service.cancel_worker``).
@@ -609,6 +645,10 @@ async def test_a_model_failure_leaves_its_code_for_the_failure_reply(
 ) -> None:
     from unittest.mock import AsyncMock
 
+    import httpx2
+    from langgraph_api.serde import json_dumpb, json_loads
+    from openai import APIError
+
     from openswe.agent_api.reviewer import ReviewerKind
     from openswe.completion import _failure_reason_code
     from openswe.threads.store import THREADS
@@ -621,15 +661,31 @@ async def test_a_model_failure_leaves_its_code_for_the_failure_reply(
         ReviewerKind(),
         RUN,
         "model_failed",
-        {"run_id": "run-1", "code": "context_too_long", "error_type": "BadRequestError"},
+        {"run_id": "run-1", "code": "model_refused", "error_type": "APIError"},
     )
 
-    assert update.await_args.args[0] == RUN.thread_id
-    # The reply trusts the record only for the exception the run failed with.
-    assert _failure_reason_code({"error": "BadRequestError"}, metadata, "run-1") == (
-        "context_too_long"
+    message = "This content was flagged for possible cybersecurity risk."
+    blocked = APIError(
+        message, request=httpx2.Request("POST", "https://provider.invalid"), body=None
     )
+    error = json_loads(json_dumpb(blocked))
+
+    assert error == {"error": "APIError", "message": "An internal error occurred"}
+    assert update.await_args.args[0] == RUN.thread_id
+    assert _failure_reason_code(error, metadata, "run-1") == "model_refused"
+    assert _failure_reason_code(error, metadata, "run-2") == "provider_unavailable"
     assert _failure_reason_code({"error": "ValueError"}, metadata, "run-1") is None
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    ["ContextOverflowError", "AnthropicContextOverflowError", "FireworksContextOverflowError"],
+)
+def test_a_summary_still_too_long_ends_the_run_as_a_context_overflow(error_type: str) -> None:
+    from openswe.completion import _failure_reason_code
+
+    # A summary the provider rejects even shortened: no model call of the run recorded it.
+    assert _failure_reason_code({"error": error_type}, {}, "run-1") == "context_too_long"
 
 
 async def test_the_runtime_runs_only_the_backends_own_tools_that_read_nothing_of_it() -> None:
@@ -645,6 +701,49 @@ async def test_the_runtime_runs_only_the_backends_own_tools_that_read_nothing_of
     specs = RunCatalog(RunKind(), RUN, surface, config).tool_set().tools
 
     assert {spec.name for spec in specs if spec.runtime_runs} == {"fetch_url"}
+
+
+@pytest.mark.parametrize("plugin", [False, True], ids=["responses-client", "plugin-chat"])
+async def test_code_mode_offers_a_clients_tool_directly_never_from_eval(plugin: bool) -> None:
+    """The client answers its tool in a later run, which a call from `eval` cannot wait for."""
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.middleware.plugin_chat import PluginChatTools
+    from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
+    from openswe.tools import fetch_url
+
+    name = "example__lookup" if plugin else "http_request"
+    spec = {"kind": "function", "name": name, "parameters": {"type": "object"}}
+    config: RunnableConfig = {
+        "configurable": (
+            {
+                "plugin_chat": {
+                    "chat_id": str(uuid.uuid4()),
+                    "plugin": "Example",
+                    "prefix": "example__",
+                    "tools": [spec],
+                }
+            }
+            if plugin
+            else {"client_tools": [spec]}
+        )
+    }
+    client = PluginChatTools.of_run(RunConfig.from_config(config), RUN.thread_id)
+    assert client is not None
+    model = ModelChoice("openai:gpt-6.1-sol", {})
+    surface = ToolSurface(
+        base_tools=[fetch_url, *client.tools],
+        models=SurfaceModels(main=model, subagent=model),
+        tool_mode="code",
+    )
+    surface.code_mode = True
+    await surface.prepare()
+
+    catalog = RunCatalog(RunKind(), RUN, surface, config).build()
+    code_names = {op.name: op.code_name for op in catalog.operations}
+
+    assert code_names[name] is None
+    assert code_names["fetch_url"] == "fetchUrl"
+    assert name not in {*catalog.code_only, *catalog.also_from_code}
 
 
 async def test_a_starting_run_describes_its_tools_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -855,13 +954,14 @@ async def test_a_runs_tool_and_shell_calls_never_plan_it_and_read_its_settings(
     missing = run.model_copy(update={"settings": RunSettings(execution="f" * 64)})
     with pytest.raises(LookupError, match="no longer available"):
         await TokenRun.answer(parts, missing, "check_shell", {"tool": "execute", "command": "ls"})
-    records = SettingsRecords("execution")
-    await records.put(
-        f"run:{digest}",
+    unread_digest = profile.model_copy(update={"instructions": "original"}).digest()
+    changed = run.model_copy(update={"settings": RunSettings(execution=unread_digest)})
+    await SettingsRecords("execution").put(
+        f"run:{unread_digest}",
         profile.model_copy(update={"instructions": "changed"}).model_dump(mode="json"),
     )
     with pytest.raises(ValueError, match="profile has changed"):
-        await TokenRun.answer(parts, run, "check_shell", {"tool": "execute", "command": "ls"})
+        await TokenRun.answer(parts, changed, "check_shell", {"tool": "execute", "command": "ls"})
 
 
 @pytest.mark.parametrize("environment", ["preview", "staging", "production"])
@@ -889,6 +989,75 @@ async def test_remote_prompts_include_deployment_context(
         for rendered in (main_context, subagent_prompt):
             assert rendered.count(f"**{environment}**") == 1
         assert subagent_prompt.endswith("subagent instructions")
+
+
+def test_every_model_a_run_starts_with_falls_back_to_its_providers_backup() -> None:
+    from runtime_api.models import PROVIDER_FALLBACK_MODELS, FallbackModels
+
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
+
+    surface = ToolSurface(
+        models=SurfaceModels(
+            main=ModelChoice(TestModels.ANTHROPIC, {}),
+            subagent=ModelChoice(TestModels.OPENAI, {}),
+            routes={"fast": ModelChoice(TestModels.FIREWORKS, {})},
+            vision=ModelChoice(TestModels.ANTHROPIC_ALT, {}),
+        )
+    )
+    chosen = {"anthropic": None, "fireworks": TestModels.OPENAI}
+    models = RunCatalog(RunKind(), RUN, surface, {}, fallbacks=FallbackModels(chosen)).models()
+
+    def fallback(spec: ModelSpec | None) -> str | None:
+        return spec.fallback.model_id if spec and spec.fallback else None
+
+    assert {
+        "main": fallback(models.model),
+        "subagent": fallback(models.subagent_model),
+        "fast": fallback(models.routes["fast"]),
+        "vision": fallback(models.vision),
+    } == {
+        "main": None,
+        "subagent": PROVIDER_FALLBACK_MODELS["openai"],
+        "fast": TestModels.OPENAI,
+        "vision": None,
+    }
+    # So a model the run picks later, such as one a person asks for, falls back alike.
+    assert (models.fallback_models, models.fallback_model_id) == (chosen, None)
+
+
+def test_a_run_without_fallback_has_none_for_any_model_it_calls() -> None:
+    from runtime_api.models import FallbackModels, model_for
+
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
+
+    surface = ToolSurface(
+        models=SurfaceModels(
+            main=ModelChoice(TestModels.ANTHROPIC, {}),
+            subagent=ModelChoice(TestModels.OPENAI, {}),
+            routes={"fast": ModelChoice(TestModels.OPENAI, {})},
+            falls_back=False,
+        )
+    )
+    deployment = FallbackModels(deployment=TestModels.ANTHROPIC_ALT)
+    models = RunCatalog(RunKind(), RUN, surface, {}, fallbacks=deployment).models()
+    asked_for = model_for(models, {"requested_model": TestModels.OPENAI})
+
+    assert [m.fallback for m in (models.model, models.subagent_model, asked_for)] == [None] * 3
+    assert models.routes["fast"].fallback is None
+
+    # A model a person asks for mid-run is their pin, though the run's own models fall back.
+    surface.models = SurfaceModels(
+        main=ModelChoice(TestModels.ANTHROPIC, {}),
+        subagent=ModelChoice(TestModels.ANTHROPIC, {}),
+        requested_falls_back=False,
+    )
+    models = RunCatalog(RunKind(), RUN, surface, {}, fallbacks=deployment).models()
+    asked_for = model_for(models, {"requested_model": TestModels.OPENAI})
+
+    assert models.model.fallback is not None
+    assert asked_for.fallback is None
 
 
 async def test_app_lifespan_exits_without_managed_deep_agents(
@@ -1016,6 +1185,33 @@ async def test_operation_respects_open_tool_argument_schemas(additional: JsonVal
             "Unexpected arguments for homebase: commit. "
             "Accepted parameters: limit, repo* (* = required)"
         )
+
+
+@pytest.mark.parametrize(
+    ("returned", "json_content"),
+    [
+        ({"url": "https://example.test/pr/1"}, True),
+        ([{"n": 1}], True),
+        # Text the tool returned stays text, JSON or not.
+        (json.dumps({"queued": True}), False),
+        ("found", False),
+    ],
+)
+async def test_an_operation_marks_the_json_langchain_made_of_a_dict_or_list(
+    returned: JsonValue, json_content: bool
+) -> None:
+    from langchain_core.tools import StructuredTool
+
+    async def lookup() -> JsonValue:
+        return returned
+
+    tool = StructuredTool.from_function(coroutine=lookup, name="lookup", description="Look up")
+
+    result = await _Offering(tool).operate(RunOperation(name="lookup", request_id="call-1"))
+
+    assert isinstance(result.content, str)
+    assert result.json_content is json_content
+    assert (json.loads(result.content) if json_content else result.content) == returned
 
 
 def test_run_token_round_trips_the_signed_run() -> None:
@@ -1218,6 +1414,25 @@ async def test_an_integration_code_cannot_call_is_still_left_to_search() -> None
     assert catalog.search_tools
 
 
+async def test_mcp_runs_offer_search_without_any_integration_listed() -> None:
+    """Whether discovery finished or found nothing, the tool list keeps its search."""
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
+
+    model = ModelChoice("openai:gpt-6.1-sol", {})
+    surface = ToolSurface(
+        models=SurfaceModels(main=model, subagent=model),
+        tool_mode="traditional",
+        mcp_search=True,
+    )
+    await surface.prepare()
+
+    catalog = RunCatalog(RunKind(), RUN, surface, {}).build()
+
+    assert catalog.search_tools
+    assert not catalog.mcp_pending
+
+
 @pytest.mark.parametrize("tool_mode", [None, "code", "traditional"])
 async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     monkeypatch: pytest.MonkeyPatch,
@@ -1306,7 +1521,7 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     assert metadata["feature_flags"]["instance"]["model_routing_enabled"] is True
     assert metadata["feature_flags"]["instance"]["model_routing_split"] is False
     assert "personal" not in metadata["feature_flags"]
-    assert metadata["ls_git_repo"] == "acme/widgets"
+    assert "ls_git_repo" not in metadata
     # Traces split by the thread's visibility.
     assert metadata["visibility"] == "private"
     # The trace records the model its person picked, and the experiment's tier.
@@ -2338,6 +2553,51 @@ async def test_a_runs_sandbox_and_its_committer_are_read_together(
     assert spec is not None
     assert spec.sandbox_id == "sandbox-1"
     assert spec.git_identity == identity
+
+
+@pytest.mark.parametrize(
+    ("configurable", "sandbox", "reviews", "expected"),
+    [
+        ({"repo": {"owner": "org", "name": "app"}}, {}, False, ["org/app"]),
+        # The thread already worked in its sandbox.
+        ({"repo": {"owner": "org", "name": "app"}}, {"sandbox_id": "sandbox-1"}, False, []),
+        # A task worker's sandbox is its coordinator's.
+        ({"repo": {"owner": "org", "name": "app"}}, {"thread_id": "coordinator"}, False, []),
+        ({"repo": {"owner": "org", "name": "app"}}, {}, True, []),
+        ({"repo": {"owner": "org", "name": "app"}, "eval": True}, {}, False, []),
+        ({}, {}, False, []),
+    ],
+)
+async def test_only_a_threads_new_sandbox_refreshes_its_repositorys_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    configurable: dict[str, object],
+    sandbox: dict[str, str],
+    reviews: bool,
+    expected: list[str],
+) -> None:
+    from openswe.agent_api import run_sandbox
+    from openswe.sandboxes.managed import ManagedSandbox
+    from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions
+
+    async def managed(_self: run_sandbox.RunSandbox) -> ManagedSandbox:
+        return ManagedSandbox(
+            create=LangSmithCreateOptions(
+                fs_capacity_bytes=1, idle_ttl_seconds=1, delete_after_stop_seconds=1
+            ),
+            **sandbox,
+        )
+
+    async def git_identity(_self: run_sandbox.RunSandbox) -> GitIdentity:
+        return GitIdentity()
+
+    monkeypatch.setattr(run_sandbox.RunSandbox, "managed", managed)
+    monkeypatch.setattr(run_sandbox.RunSandbox, "git_identity", git_identity)
+
+    spec = await run_sandbox.RunSandbox(
+        {"configurable": {"thread_id": "t1", **configurable}}, reviews=reviews
+    ).spec()
+
+    assert spec.refresh_checkouts == expected
 
 
 @pytest.mark.parametrize("fails", [False, True])

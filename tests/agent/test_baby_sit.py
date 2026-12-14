@@ -1,23 +1,31 @@
 import asyncio
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import httpx2
 import pytest
+from runtime_api.slack import SlackNotice
 
 from openswe import baby_sit
 from openswe.github import app as github_app
-from openswe.github.ci import CheckFailure, RequiredCheck
+from openswe.github.ci import CheckFailure, CommitChecks, RequiredCheck
 from openswe.github.http import CommitCI, GitHubError, GraphQLError, RepoClient
-from openswe.github.pull_request_status import PullRequestCI, PullRequestClient
+from openswe.github.pull_request_status import PullRequestCI, PullRequestClient, QueueRemoval
 from openswe.human_review.requests import HumanReviewRequest
 from openswe.slack.client import GitHubPrRef
 from openswe.source_context import SourceContext
 from openswe.tasks.store import Task
 from openswe.utils.time import now_iso
 from tests.support.github_sdk import mock_github_sdk
+
+
+@pytest.fixture(autouse=True)
+def _every_poll_reads_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests poll back to back as if half an hour passed between polls; resting tests opt out."""
+    monkeypatch.setattr(baby_sit, "PENDING_RECHECK", timedelta(0))
 
 
 async def _start_watch() -> baby_sit.BabySitWatch:
@@ -78,6 +86,8 @@ _A_RERUN = _failure("a", 4)
 _B_RUN = _failure("b", 2)
 _C_RUN = _failure("c", 3)
 _DEPLOY_STATUS = _failure("deploy")
+_DEPLOY_POSTED = CheckFailure("deploy", "failure", "", None, posted_at="2026-12-07T10:00:00Z")
+_DEPLOY_REPOSTED = CheckFailure("deploy", "failure", "", None, posted_at="2026-12-07T10:20:00Z")
 
 _Step = tuple[str, list[CheckFailure], bool, list[str]]
 
@@ -183,7 +193,7 @@ async def test_github_read_failures_only_end_watches_when_persistent(
         ) in message
 
 
-async def test_a_watch_reads_ci_over_rest_when_graphql_is_denied(
+async def test_completion_refreshes_pending_rest_ci_when_graphql_is_denied(
     registry_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     watch = await _start_watch()
@@ -206,16 +216,27 @@ async def test_a_watch_reads_ci_over_rest_when_graphql_is_denied(
             }
         ),
     )
-    monkeypatch.setattr(
-        RepoClient,
-        "commit_ci_over_rest",
-        AsyncMock(return_value=CommitCI([_check_run(1, "tests", None)], [])),
-    )
 
-    for _ in range(3):
-        assert await baby_sit.evaluate_watch(watch.key) == "pending"
+    async def rest_ci(_: RepoClient, sha: str, *, fresh: bool = False) -> CommitCI:
+        assert sha == "head-1"
+        return CommitCI([_check_run(1, "tests", "success" if fresh else None)], [])
+
+    monkeypatch.setattr(RepoClient, "commit_ci_over_rest", rest_ci)
+    monkeypatch.setattr(
+        RequiredCheck, "for_branch", AsyncMock(return_value={RequiredCheck("tests")})
+    )
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", AsyncMock(return_value={"run_id": "run-1"}))
+
+    assert await baby_sit.evaluate_watch(watch.key) == "pending"
+    payload = {
+        "repository": {"owner": {"login": "acme"}, "name": "repo"},
+        "check_run": {"status": "completed", "conclusion": "success", "head_sha": "head-1"},
+    }
+    await baby_sit.handle_ci_webhook(payload, "check_run")
+
     stored = await baby_sit.WATCHES.get(watch.key)
     assert stored is not None and stored.active
+    assert stored.ready_head_sha == "head-1"
     assert stored.evaluation_errors == 0
 
 
@@ -323,7 +344,7 @@ async def test_an_in_flight_failure_dispatch_holds_off_every_other_watch_writer(
     assert await baby_sit.WATCHES.get("acme/repo#7") is None
 
 
-@pytest.mark.parametrize("card_state", ["none", "ready", "draft", "other_thread"])
+@pytest.mark.parametrize("card_state", ["none", "ready", "draft", "other_thread", "posted"])
 async def test_green_webhook_keeps_watching_without_waking_for_draft_card(
     registry_db: None, monkeypatch: pytest.MonkeyPatch, card_state: str
 ) -> None:
@@ -332,8 +353,8 @@ async def test_green_webhook_keeps_watching_without_waking_for_draft_card(
         HumanReviewRequest(
             pull_request_id=uuid7(),
             head_sha="head-1",
-            kind="expedited",
-            thread_id="other-thread" if card_state == "other_thread" else "thread-1",
+            kind="posted" if card_state == "posted" else "expedited",
+            thread_id={"posted": "", "other_thread": "other-thread"}.get(card_state, "thread-1"),
             awaiting_ready=card_state in {"draft", "other_thread"},
         )
         if card_state != "none"
@@ -378,14 +399,16 @@ async def test_green_webhook_keeps_watching_without_waking_for_draft_card(
     notify.assert_not_awaited()
     assert len(await baby_sit.WATCHES.list_active()) == 1
     dispatch.reset_mock()
-    assert await baby_sit.evaluate_watch("acme/repo#7") == (
-        "watching" if card_state == "draft" else "resting"
-    )
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "resting"
     dispatch.assert_not_awaited()
 
     if card_state == "draft":
+        # A green draft rests until its author marks it ready, which wakes the watch.
         assert approval is not None
         approval.awaiting_ready = False
+        assert await baby_sit.evaluate_watch("acme/repo#7") == "resting"
+        ready = {"action": "ready_for_review", **payload, "pull_request": {"number": 7}}
+        assert await baby_sit.handle_pull_request_webhook(ready) == "watching"
         assert await baby_sit.evaluate_watch("acme/repo#7") == "watching"
         dispatch.assert_awaited_once()
         dispatch.reset_mock()
@@ -541,6 +564,10 @@ async def test_record_retry_caps_attempts_and_deduplicates_flake_alert(
             evidence="runner timeout",
         )
     assert notify.await_count == 1
+    assert notify.await_args is not None
+    notice = notify.await_args.kwargs["notice"]
+    assert isinstance(notice, SlackNotice)
+    assert notice.kind == "baby_sit_flaky"
 
 
 async def test_new_head_resets_retry_budget(
@@ -572,7 +599,9 @@ async def test_new_head_resets_retry_budget(
     assert watch.retry_count == 0
 
 
-@pytest.mark.parametrize("action", ["synchronize", "closed"])
+@pytest.mark.parametrize(
+    "action", ["synchronize", "closed", "ready_for_review", "enqueued", "dequeued"]
+)
 async def test_pull_request_webhooks_make_a_resting_watch_read_github(
     registry_db: None, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
@@ -733,6 +762,13 @@ async def test_a_failing_watch_lock_claim_is_raised_not_waited_out(
             id="status recovers and fails again",
         ),
         pytest.param(
+            [
+                ("h1", [_DEPLOY_POSTED], False, ["deploy"]),
+                ("h1", [_DEPLOY_REPOSTED], False, ["deploy"]),
+            ],
+            id="status fails again with no poll seeing it pending",
+        ),
+        pytest.param(
             [("h1", [_A_RUN], False, ["a"]), ("h1", [_A_RERUN], False, ["a"])],
             id="still red check rerun",
         ),
@@ -769,3 +805,293 @@ def test_failures_to_send(steps: list[_Step]) -> None:
             watch.record_sent(to_send)
 
         assert [failure.name for failure in to_send] == expected
+
+
+def test_a_status_sent_before_post_times_were_kept_is_not_sent_again() -> None:
+    watch = baby_sit.BabySitWatch(
+        key="acme/repo#7", head_sha="h1", sent_head_sha="h1", sent_failures={"status:deploy"}
+    )
+
+    watch.forget_recovered([_DEPLOY_POSTED])
+
+    assert watch.failures_to_send([_DEPLOY_POSTED], has_pending=False) == []
+
+
+def test_a_status_read_over_rest_after_graphql_is_the_same_failure() -> None:
+    # GraphQL reads hand over ``+00:00`` times and REST keeps GitHub's ``Z``; a watch
+    # whose PR outgrows the GraphQL page switches between them on the same failure.
+    status = {"context": "deploy", "state": "failure", "target_url": ""}
+    graphql = CommitChecks(
+        runs=[], statuses=[{**status, "created_at": "2026-12-07T10:00:00+00:00"}]
+    )
+    rest = CommitChecks(runs=[], statuses=[{**status, "created_at": "2026-12-07T10:00:00Z"}])
+    watch = baby_sit.BabySitWatch(key="acme/repo#7", head_sha="h1")
+
+    watch.record_sent(watch.failures_to_send(graphql.failures, has_pending=False))
+    watch.forget_recovered(rest.failures)
+
+    assert watch.failures_to_send(rest.failures, has_pending=False) == []
+
+
+async def test_the_cron_rechecks_a_pending_watch_only_every_half_hour(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(baby_sit, "PENDING_RECHECK", timedelta(minutes=30))
+    await _start_watch()
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    ci = _ci([_check_run(1, "tests", None)])
+    monkeypatch.setattr(PullRequestClient, "ci", ci)
+
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "pending"
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "resting"
+    assert ci.await_count == 1
+
+    watch = await baby_sit.WATCHES.get("acme/repo#7")
+    assert watch is not None
+    watch.checked_at = (datetime.now(UTC) - timedelta(minutes=31)).isoformat()
+    await baby_sit.WATCHES.save(watch)
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "pending"
+    assert ci.await_count == 2
+
+
+@pytest.mark.parametrize("since", ["start", "before_upgrade"])
+async def test_a_watch_nobody_pushed_to_for_days_stops_and_says_so(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch, since: str
+) -> None:
+    watch = await _start_watch()
+    assert watch.head_moved_at
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    monkeypatch.setattr(PullRequestClient, "ci", _ci([_check_run(1, "tests", None)]))
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+
+    if since == "before_upgrade":
+        # Watches from before heads were timed get the full limit from their next poll.
+        watch.head_moved_at = ""
+        await baby_sit.WATCHES.save(watch)
+        assert await baby_sit.evaluate_watch(watch.key) == "pending"
+        stored = await baby_sit.WATCHES.get(watch.key)
+        assert stored is not None and stored.head_moved_at
+        dispatch.assert_not_awaited()
+        watch = stored
+
+    watch.head_moved_at = (datetime.now(UTC) - baby_sit.IDLE_LIMIT).isoformat()
+    await baby_sit.WATCHES.save(watch)
+    assert await baby_sit.evaluate_watch(watch.key) == "stopped"
+    assert await baby_sit.WATCHES.get(watch.key) is None
+    dispatch.assert_awaited_once()
+    assert dispatch.await_args is not None
+    assert "nobody has pushed" in dispatch.await_args.args[1]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_a_rerun_the_watch_started_keeps_it_going_past_the_idle_limit(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch, restarted: bool
+) -> None:
+    watch = await _start_watch()
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    runs = [_check_run(1, "tests", "failure")]
+    monkeypatch.setattr(PullRequestClient, "ci", _ci(runs))
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+
+    # Nobody pushed for almost the limit, then the watch started a rerun of the failure.
+    watch.head_moved_at = (datetime.now(UTC) - baby_sit.IDLE_LIMIT + timedelta(hours=1)).isoformat()
+    await baby_sit.WATCHES.save(watch)
+    assert await baby_sit.evaluate_watch(watch.key) == "dispatched"
+
+    # The rerun fails again after the push's limit has passed: the watch reports it.
+    stored = await baby_sit.WATCHES.get(watch.key)
+    assert stored is not None
+    stored.head_moved_at = (datetime.now(UTC) - baby_sit.IDLE_LIMIT).isoformat()
+    await baby_sit.WATCHES.save(stored)
+    if restarted:
+        # Running `/baby-sit` again on the same head keeps the rerun it started.
+        await _start_watch()
+    runs[:] = [_check_run(2, "tests", "failure")]
+    assert await baby_sit.evaluate_watch(watch.key) == "dispatched"
+    assert dispatch.await_count == 2
+
+
+async def test_a_check_required_since_the_cache_filled_holds_the_ready_wakeup(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _start_watch()
+    monkeypatch.setattr(HumanReviewRequest, "active_for", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    current = {RequiredCheck("tests"), RequiredCheck("e2e")}
+
+    async def for_branch(*_args: object, recent: bool = False, **_kwargs: object):
+        return {RequiredCheck("tests")} if recent else current
+
+    monkeypatch.setattr(RequiredCheck, "for_branch", AsyncMock(side_effect=for_branch))
+    monkeypatch.setattr(
+        PullRequestClient,
+        "ci",
+        _ci([{"id": 1, "name": "tests", "status": "completed", "conclusion": "success"}]),
+    )
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "pending"
+    dispatch.assert_not_awaited()
+
+    current = {RequiredCheck("tests")}
+    assert await baby_sit.evaluate_watch("acme/repo#7") != "pending"
+    dispatch.assert_awaited_once()
+
+
+async def test_a_rest_reread_still_running_holds_the_ready_wakeup(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _start_watch()
+    monkeypatch.setattr(HumanReviewRequest, "active_for", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    pinned = {RequiredCheck("Corridor Review", 1177339)}
+    monkeypatch.setattr(RequiredCheck, "for_branch", AsyncMock(return_value=pinned))
+    hidden = {**_check_run(1, "Corridor Review", "success"), "app": {"id": None}}
+    monkeypatch.setattr(PullRequestClient, "ci", _ci([hidden]))
+    rerun = {**_check_run(2, "Corridor Review", None), "app": {"id": 1177339}}
+    monkeypatch.setattr(
+        RepoClient, "commit_ci_over_rest", AsyncMock(return_value=CommitCI([rerun], []))
+    )
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+
+    assert await baby_sit.evaluate_watch("acme/repo#7") == "pending"
+    dispatch.assert_not_awaited()
+
+
+async def test_queue_removal_wakes_a_green_watch_once_and_follows_the_repair(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch = await _start_watch()
+    watch.head_moved_at = (datetime.now(UTC) - timedelta(days=4)).isoformat()
+    watch.ready_head_sha = watch.head_sha
+    await baby_sit.WATCHES.save(watch)
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    monkeypatch.setattr(HumanReviewRequest, "active_for", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        RequiredCheck, "for_branch", AsyncMock(return_value={RequiredCheck("tests")})
+    )
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+    ci = _ci([_check_run(1, "tests", "success")])
+    green = ci.return_value
+    ci.return_value = replace(green, queued=True)
+    monkeypatch.setattr(PullRequestClient, "ci", ci)
+
+    assert await baby_sit.evaluate_watch(watch.key) == "queued"
+    with monkeypatch.context() as resting:
+        resting.setattr(baby_sit, "PENDING_RECHECK", timedelta(minutes=30))
+        assert await baby_sit.evaluate_watch(watch.key) == "resting"
+    denied = GraphQLError([{"type": "FORBIDDEN", "message": "denied"}])
+    ci.side_effect = denied
+    for _ in range(baby_sit.MAX_EVALUATION_ERRORS - 1):
+        assert await baby_sit.evaluate_watch(watch.key) == "error"
+    ci.side_effect = None
+    ci.return_value = replace(green, queued=None)
+    assert await baby_sit.evaluate_watch(watch.key) == "queue_unknown"
+    ci.side_effect = denied
+    assert await baby_sit.evaluate_watch(watch.key) == "error"
+    ci.side_effect = None
+    for _ in range(baby_sit.MAX_EVALUATION_ERRORS - 2):
+        assert await baby_sit.evaluate_watch(watch.key) == "queue_unknown"
+    dispatch.assert_not_awaited()
+    for _ in range(2):
+        assert await baby_sit.evaluate_watch(watch.key) == "queue_unknown"
+    dispatch.assert_awaited_once()
+    assert "cannot verify its merge queue membership" in dispatch.await_args.args[1]
+    dispatch.reset_mock()
+
+    removal = QueueRemoval.model_validate({"id": "RFMQE_1", "createdAt": datetime.now(UTC)})
+    ci.return_value = replace(green, queued=False, queue_removal=removal)
+    assert await baby_sit.evaluate_watch(watch.key) == "dispatched"
+    assert removal.id in dispatch.await_args.args[1]
+    assert await baby_sit.evaluate_watch(watch.key) == "watching"
+    updated = await baby_sit.WATCHES.get(watch.key)
+    assert updated is not None and updated.queue_unknown_reads == 0
+    dispatch.assert_awaited_once()
+
+    ci.return_value = replace(ci.return_value, head_sha="head-2")
+    await baby_sit.wake_watch(watch.owner, watch.repo, watch.pr_number)
+    assert await baby_sit.evaluate_watch(watch.key) == "watching"
+    assert removal.id in dispatch.await_args.args[1]
+    assert "head-2" in dispatch.await_args.args[1]
+    assert dispatch.await_count == 2
+
+    ci.return_value = replace(ci.return_value, queued=True)
+    await baby_sit.wake_watch(watch.owner, watch.repo, watch.pr_number)
+    assert await baby_sit.evaluate_watch(watch.key) == "queued"
+    ci.return_value = replace(ci.return_value, state="closed", merged=True, queued=False)
+    assert await baby_sit.evaluate_watch(watch.key) == "stopped"
+    assert "merged" in dispatch.await_args.args[1]
+    assert await baby_sit.WATCHES.get(watch.key) is None
+
+
+@pytest.mark.parametrize(
+    "checks_at_removal", [[_check_run(1, "tests", None)], [_check_run(2, "lint", "success")]]
+)
+async def test_dequeue_waiting_on_same_head_gets_ready_wakeup(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch, checks_at_removal: list[dict[str, object]]
+) -> None:
+    watch = await _start_watch()
+    watch.ready_head_sha = watch.head_sha
+    await baby_sit.WATCHES.save(watch)
+    monkeypatch.setattr(
+        github_app, "get_github_app_installation_token", AsyncMock(return_value="t")
+    )
+    monkeypatch.setattr(HumanReviewRequest, "active_for", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        RequiredCheck, "for_branch", AsyncMock(return_value={RequiredCheck("tests")})
+    )
+    dispatch = AsyncMock(return_value={"run_id": "run-1"})
+    monkeypatch.setattr(baby_sit, "dispatch_agent_run", dispatch)
+    removal = QueueRemoval.model_validate({"id": "RFMQE_1", "createdAt": datetime.now(UTC)})
+    ci = _ci(checks_at_removal)
+    ci.return_value = replace(ci.return_value, queued=False, queue_removal=removal)
+    monkeypatch.setattr(PullRequestClient, "ci", ci)
+
+    assert await baby_sit.evaluate_watch(watch.key) == "dispatched"
+    ci.return_value = replace(
+        _ci([_check_run(1, "tests", "success")]).return_value, queued=False, queue_removal=removal
+    )
+    assert await baby_sit.evaluate_watch(watch.key) == "watching"
+    assert dispatch.await_count == 2
+    assert "has finished CI without a failure" in dispatch.await_args.args[1]
+    assert removal.id in dispatch.await_args.args[1]
+
+
+async def test_a_blocked_run_stops_the_watch_that_would_wake_its_thread(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch = await _start_watch()
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(baby_sit, "post_slack_thread_reply", notify)
+
+    assert await baby_sit.stop_after_refusal("another-thread") == []
+    assert await baby_sit.WATCHES.get(watch.key) is not None
+
+    assert await baby_sit.stop_after_refusal(watch.thread_id) == [
+        "https://github.com/acme/repo/pull/7"
+    ]
+    assert await baby_sit.WATCHES.get(watch.key) is None
+    notify.assert_awaited_once()
+    assert notify.await_args is not None
+    assert notify.await_args.args[:2] == ("C1", "1.2")
+    assert "model provider blocked" in notify.await_args.args[2]
+    assert notify.await_args.kwargs["notice"] == SlackNotice(
+        kind="baby_sit_stopped", key=f"acme/repo#7:{watch.created_at}"
+    )

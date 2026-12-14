@@ -90,8 +90,9 @@ class GitHubDeliveryFacts(BaseModel):
 type GitHubWorkName = Literal[
     # The native merge queue reads the queue again.
     "wake_merge_queue",
-    # The App was installed, removed or suspended, or its repositories changed:
-    # everyone's cached list of the repositories they reach through it is dropped.
+    # The App was installed, removed or suspended, its repositories changed, or someone's
+    # access to them did: everyone's cached list of the repositories they reach through
+    # it is dropped.
     "forget_cached_repos",
     # The agent thread that opened a pull request learns its state, and its usage.
     "track_pull_request_state",
@@ -170,6 +171,7 @@ class GitHubAutomation(BaseModel):
     id: str = Field(min_length=1)
     # What the automation asks its run to do, which the channel's prompt leads with.
     prompt: str
+    revision: str | None = None
     # The events its triggers on the repository fire on.
     events: list[GitHubTriggerEvent]
 
@@ -190,6 +192,7 @@ class FiredGitHubAutomation(BaseModel):
     automation_id: str = Field(min_length=1)
     event: GitHubTriggerEvent
     prompt: str = Field(min_length=1, max_length=MAX_AUTOMATION_PROMPT_CHARS)
+    revision: str | None = None
 
 
 class GitHubIssueFactsRequest(BaseModel):

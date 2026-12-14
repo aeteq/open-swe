@@ -41,8 +41,11 @@ from openswe.slack.dm import CONCIERGE_TS
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
 from openswe.threads.identity import ThreadIdentity
+from openswe.threads.index import IndexedThread, ThreadStatus
 from openswe.threads.runtimes import MdaRuntime
+from openswe.threads.store import THREADS
 from openswe.users import User
+from openswe.users.models import UserIdentity
 from openswe.webhooks import common as webhook_common
 from tests.mda_helpers import mda_starts, stub_mda_runtime
 from tests.support.slack_api import SlackAPI
@@ -537,10 +540,59 @@ async def test_facts_of_a_mention_in_a_plain_channel(
         "bot_name": "",
         "solo_followup": False,
         "conversation": "new",
+        "send_trace_project": "",
     }
     # A mention counts toward who talks in the thread, for later untagged replies.
     assert facts["track"].call_args.kwargs["message_ts"] == "1.2"
     facts["solo"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("thread", "groups", "expected"),
+    [
+        # A thread's message traces where the thread's owner routes its runs.
+        ("restricted", None, "restricted"),
+        ("", None, ""),
+        # One it can't work out traces by default.
+        (RuntimeError("LangSmith is down"), None, ""),
+        # A message that starts a thread traces where its sender routes it.
+        (None, ["g-eng"], "restricted"),
+        (None, ["g-other"], ""),
+        (None, RuntimeError("LangSmith is down"), ""),
+    ],
+)
+async def test_a_routed_message_traces_where_its_run_does(
+    monkeypatch: pytest.MonkeyPatch,
+    facts: dict[str, AsyncMock | Mock],
+    thread: str | Exception | None,
+    groups: list[str] | Exception | None,
+    expected: str,
+) -> None:
+    from openswe.dashboard.langsmith_login import LangSmithLogin
+    from openswe.threads.store import THREADS
+
+    monkeypatch.setenv("ROBIN_TRACE_PROJECT_GROUPS", "restricted:g-eng")
+    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=None if thread is None else Mock()))
+    access = AsyncMock(
+        side_effect=thread if isinstance(thread, Exception) else None,
+        return_value=({}, thread or None),
+    )
+    monkeypatch.setattr(MdaRuntime, "trace_access", access)
+    sender = Mock(identities=[Mock(provider="langsmith", external_id="ls-ada")])
+    monkeypatch.setattr(User, "for_identity", AsyncMock(return_value=sender))
+    monkeypatch.setattr(
+        LangSmithLogin,
+        "user_group_ids",
+        AsyncMock(
+            side_effect=groups if isinstance(groups, Exception) else None, return_value=groups
+        ),
+    )
+
+    answered = await _facts(_api(monkeypatch))
+
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["send_trace_project"] == expected
 
 
 async def test_an_untagged_reply_the_agent_answers_is_a_solo_followup(
@@ -564,6 +616,32 @@ async def test_a_listening_channels_message_is_one(
     answered = await _facts(_api(monkeypatch), text="the nightly build is red")
 
     assert answered.json()["listening_channel"] is True
+
+
+async def test_personal_listening_applies_to_the_opted_in_sender_only(
+    monkeypatch: pytest.MonkeyPatch, facts: dict[str, AsyncMock | Mock]
+) -> None:
+    owner = User(
+        preferences={"personal_listening_channel_id": "C1"},
+        identities=[UserIdentity(provider="slack", external_id="U1")],
+    )
+    monkeypatch.setattr(
+        User,
+        "for_identity",
+        AsyncMock(side_effect=lambda _provider, id: owner if id == "U1" else None),
+    )
+    app = _api(monkeypatch)
+    for fields, listening in [
+        ({"user_id": "U1"}, True),
+        ({"user_id": "U2"}, False),
+        ({"user_id": "U1", "channel_id": "C2"}, False),
+        ({"user_id": "U1", "bot_id": "B1"}, False),
+    ]:
+        answered = await _facts(
+            app, channel_id=fields.pop("channel_id", "C1"), explicit_mention=False, **fields
+        )
+        assert answered.status_code == 200, answered.text
+        assert answered.json()["listening_channel"] is listening
 
 
 async def test_a_concierge_dms_conversation_is_the_dms_one_thread(
@@ -725,6 +803,43 @@ async def _start(app: FastAPI, msg_id: str = "msg_delivery-1", **fields: JsonVal
     answered = await _post_endpoint(app, _message(**fields), signed=True, msg_id=msg_id)
     assert answered.status_code == 200, answered.text
     return answered.json()
+
+
+@pytest.mark.parametrize(
+    ("interrupts", "status", "queued"),
+    [(False, "busy", True), (True, "busy", False), (False, "idle", False)],
+)
+async def test_a_message_that_waits_for_its_threads_current_run_is_marked_queued(
+    monkeypatch: pytest.MonkeyPatch,
+    slack_api: SlackAPI,
+    interrupts: bool,
+    status: ThreadStatus,
+    queued: bool,
+) -> None:
+    # Its run starts only once the thread's current one ends, so its first reply times
+    # how long the thread was busy, not how long Robin took to start.
+    monkeypatch.setattr(mda_forwarding, "owned_thread", AsyncMock(return_value=_MDA_THREAD))
+    monkeypatch.setattr(webhook_common, "resolve_slack_channel_context", _CHANNEL_CONTEXT)
+    await SlackChannel.save_all({"id": "C1", "name": "engineering"})
+    _prepared(monkeypatch, interrupts=interrupts, prompt=_PROMPT)
+    now = datetime.now(UTC)
+    thread = IndexedThread(
+        thread_id=_MDA_THREAD,
+        runtime="mda",
+        metadata={},
+        status=status,
+        created_at=now,
+        updated_at=now,
+    )
+    monkeypatch.setattr(slack_channel.index, "get", AsyncMock(return_value=thread))
+
+    start = await _start(_start_app(monkeypatch), clean_text="@openswe and B?")
+
+    expected = True if queued else None
+    assert start["run"]["metadata"].get("slack_queued_behind_run") is expected
+    # The run's reports time the message from its token as it runs, before completion.
+    token = verify_runtime_token(start["run"]["context"]["__run_token"])
+    assert token.metadata.get("slack_queued_behind_run") is expected
 
 
 _NO_RUN = {
@@ -904,6 +1019,52 @@ async def test_the_attribution_the_runs_hooks_read_rides_in_its_token(
     assert metadata["channel"] == "slack"
     assert metadata["origin"] == "slack"
     assert not {"user_id", "ls_repo_provider", "ls_attribution_identifier"} & metadata.keys()
+
+
+async def test_a_turn_reads_its_thread_once_while_working_out_who_its_run_is_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mda_forwarding, "owned_thread", AsyncMock(return_value=_MDA_THREAD))
+    _prepared(monkeypatch, prompt=_PROMPT)
+    now = datetime.now(UTC)
+    thread = IndexedThread(
+        thread_id=_MDA_THREAD,
+        runtime="mda",
+        metadata={"owner_login": "ada"},
+        status="idle",
+        created_at=now,
+        updated_at=now,
+    )
+    thread_read = asyncio.Event()
+
+    async def read(thread_id: str) -> IndexedThread:
+        thread_read.set()
+        return thread
+
+    async def attribution(*_args: object, **_kwargs: object) -> dict[str, JsonValue]:
+        # Waits on the thread's read, which a turn doing one after the other never reaches.
+        await asyncio.wait_for(thread_read.wait(), timeout=5)
+        return {"billing_bucket": "system"}
+
+    get = AsyncMock(side_effect=read)
+    monkeypatch.setattr(slack_channel.index, "get", get)
+    monkeypatch.setattr(dispatch, "_run_user_metadata", attribution)
+    built_from: list[IndexedThread | None] = []
+    run_payload = MdaRuntime.run_payload
+
+    async def build(
+        self: MdaRuntime, thread_id: str, payload: dict[str, JsonValue], **kwargs: object
+    ) -> dict[str, JsonValue]:
+        built_from.append(await THREADS.get(thread_id))
+        return await run_payload(self, thread_id, payload, **kwargs)
+
+    monkeypatch.setattr(MdaRuntime, "run_payload", build)
+
+    start = await _start(_start_app(monkeypatch))
+
+    assert start["run"] is not None
+    get.assert_awaited_once_with(_MDA_THREAD)
+    assert built_from == [thread]
 
 
 @pytest.mark.parametrize(

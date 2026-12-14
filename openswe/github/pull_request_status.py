@@ -23,6 +23,7 @@ from pydantic import (
     field_validator,
 )
 from pydantic.alias_generators import to_camel
+from tenacity import retry, retry_if_exception_type, stop_after_delay, wait_fixed
 
 from openswe.github.branch_config import BranchConfig
 from openswe.github.changed_files import CHANGED_FILES, FileList, PullRequestTips
@@ -70,6 +71,7 @@ query PullRequestMergeability($owner: String!, $repo: String!, $number: Int!) {
     pullRequest(number: $number) {
       mergeable
       mergeStateStatus
+      isInMergeQueue
     }
   }
 }
@@ -85,6 +87,10 @@ query PullRequestCI($owner: String!, $repo: String!, $number: Int!) {
       headRefName
       baseRefName
       commits(last: 1) { nodes { commit { ...CommitCI } } }
+      isInMergeQueue
+      timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes { ... on RemovedFromMergeQueueEvent { id createdAt } }
+      }
     }
   }
 }
@@ -102,6 +108,20 @@ _TITLE_AND_BODY_QUERY = """
 query PullRequestTitleAndBody($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) { title body }
+  }
+}
+"""
+_MAX_MERGE_PREFLIGHT_PAGES = 10
+_MERGE_PREFLIGHT_QUERY = """
+query PullRequestMergePreflight($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state headRefOid baseRefName mergeStateStatus
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved }
+      }
+    }
   }
 }
 """
@@ -305,7 +325,56 @@ ReviewerState = Literal["approved", "changes_requested", "dismissed", "commented
 PullRequestState = Literal["open", "closed", "merged"]
 MergeOutcome = Literal["merged", "auto_merge", "queued"]
 
+# GitHub's refusal of a direct merge it will only run through its asynchronous merge API.
+_BACKGROUND_MERGE_ONLY = re.compile(r"\basynchronous merge\b", re.IGNORECASE)
+# A stack can take minutes to merge; a caller waits this long before reporting it unconfirmed.
+_BACKGROUND_MERGE_WAIT_SECONDS = 30
+_BACKGROUND_MERGE_POLL_SECONDS = 1
+
+
+class BackgroundMergeRefused(Exception):
+    """GitHub refused, or Robin declined, a merge through GitHub's asynchronous merge API."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class BackgroundMergePending(Exception):
+    """GitHub was still running a background merge when Robin stopped waiting for it."""
+
+
+class BackgroundMergeDetails(BaseModel):
+    message: str = ""
+    uuid: str | None = Field(default=None, pattern=r"^[0-9A-Fa-f-]{1,64}$")
+
+
+class StackedPull(BaseModel):
+    number: int
+    state: str
+
+
+class PullRequestStack(BaseModel):
+    """A GitHub stack's pull requests, bottom first."""
+
+    pull_requests: list[StackedPull]
+
+
+class BackgroundMerge(BaseModel):
+    """GitHub's answer about one asynchronous merge request."""
+
+    status: Literal["pending", "merged", "enqueued", "failed"]
+    details: BackgroundMergeDetails = BackgroundMergeDetails()
+
+
 _ANY_STATE: frozenset[PullRequestState] = frozenset({"open", "closed", "merged"})
+
+
+class MergePreflight(BaseModel):
+    state: PullRequestState
+    head_sha: str
+    blocking_thread_ids: list[str] = Field(default_factory=list)
+    conversation_rule_unknown: bool = False
 
 
 class _GithubReviewUser(BaseModel):
@@ -641,21 +710,23 @@ def _thread_reply(comment: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass(frozen=True, slots=True)
 class Mergeability:
-    """GitHub's verdict on whether a pull request can merge."""
+    """GitHub's mergeability verdict and merge queue membership."""
 
     mergeable: bool | None
     merge_state: str
+    in_merge_queue: bool | None = None
 
     @classmethod
     def of(cls, pull: Mapping[str, object]) -> Self:
-        """From a GraphQL pull request's ``mergeable`` and ``mergeStateStatus``."""
         mergeable = pull.get("mergeable")
         merge_state = pull.get("mergeStateStatus")
+        queued = pull.get("isInMergeQueue")
         return cls(
             mergeable={"MERGEABLE": True, "CONFLICTING": False}.get(
                 mergeable if isinstance(mergeable, str) else ""
             ),
             merge_state=merge_state.lower() if isinstance(merge_state, str) else "",
+            in_merge_queue=queued if isinstance(queued, bool) else None,
         )
 
     @property
@@ -684,12 +755,45 @@ class _CIPullCommits(GraphqlNode):
     nodes: list[_CIPullCommit]
 
 
+class QueueRemoval(GraphqlNode):
+    id: str
+    created_at: datetime
+
+
+class QueueTimelineEvent(QueueRemoval):
+    kind: Literal["AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent"] = Field(
+        validation_alias="__typename"
+    )
+    actor_id: int | None = Field(None, validation_alias=AliasPath("actor", "databaseId"))
+
+
+class DequeuedPull(GraphqlNode):
+    state: _GraphqlPullState
+    is_draft: bool
+    head_ref_oid: str
+    base_ref_name: str
+    head_repository: str | None = Field(
+        None, validation_alias=AliasPath("headRepository", "nameWithOwner")
+    )
+    is_in_merge_queue: bool | None
+    is_merge_queue_enabled: bool | None
+    events: list[QueueTimelineEvent | None] = Field(
+        validation_alias=AliasPath("timelineItems", "nodes")
+    )
+
+
+class _QueueRemovals(GraphqlNode):
+    nodes: list[QueueRemoval | None]
+
+
 class _CIPull(GraphqlNode):
     state: _GraphqlPullState
     head_ref_oid: str
     head_ref_name: str
     base_ref_name: str
     commits: _CIPullCommits
+    is_in_merge_queue: bool | None = None
+    timeline_items: _QueueRemovals | None = None
 
 
 class _RestPullCI(BaseModel):
@@ -712,6 +816,8 @@ class PullRequestCI:
     head_ref: str
     base_ref: str
     checks: CommitCI
+    queued: bool | None = None
+    queue_removal: QueueRemoval | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -940,8 +1046,8 @@ class _StatusRead:
             return None
         return PullRequestClient.unresolved_in(nodes), cursor
 
-    def checks(self, sha: str) -> CommitCI | None:
-        """The latest check runs and statuses on ``sha``.
+    def checks(self, sha: str, repository: str) -> CommitCI | None:
+        """The latest check runs and statuses on ``sha`` in ``repository``.
 
         ``None`` when they were unreadable, not ``sha``'s, or ran past one page.
         """
@@ -953,7 +1059,7 @@ class _StatusRead:
         if not isinstance(commit, Mapping) or commit.get("oid") != sha:
             return None
         try:
-            return CommitCI.from_graphql(commit)
+            return CommitCI.from_graphql(commit, repository)
         except ValidationError:
             logger.warning("Unreadable head commit checks", extra={"sha": sha}, exc_info=True)
             return None
@@ -1067,19 +1173,25 @@ class PullRequestClient:
         await self.repo.patch(f"pulls/{self.number}", {"body": body})
 
     async def head_sha(self) -> str:
-        head = (await self.pull()).get("head")
+        head_sha, _ = await self.checkout_refs()
+        return head_sha
+
+    async def checkout_refs(self) -> tuple[str, str | None]:
+        """Read the head and its comparison target from the same pull request."""
+        pull = await self.pull()
+        head = pull.get("head")
         sha = head.get("sha") if isinstance(head, dict) else None
         if not isinstance(sha, str) or not sha:
             raise ValueError("GitHub answered the pull request without a head commit")
-        return sha
+        return sha, self._comparison_base(pull)
 
-    async def ci(self) -> PullRequestCI:
+    async def ci(self, *, fresh: bool = False) -> PullRequestCI:
         """The pull's state, branches and head commit CI, in one GraphQL query when they fit.
 
         GraphQL can deny a token what REST grants it, so a denied read is retried over REST.
         """
         try:
-            return await self._ci_over_graphql()
+            return await self._ci_over_graphql(fresh=fresh)
         except (GraphQLError, httpx2.HTTPStatusError) as exc:
             if not self._denied(exc):
                 raise
@@ -1097,7 +1209,7 @@ class PullRequestClient:
             head_sha=pull.head_sha,
             head_ref=pull.head_ref,
             base_ref=pull.base_ref,
-            checks=await self.repo.commit_ci_over_rest(pull.head_sha),
+            checks=await self.repo.commit_ci_over_rest(pull.head_sha, fresh=fresh),
         )
 
     @staticmethod
@@ -1108,7 +1220,7 @@ class PullRequestClient:
         response = exc.response
         return response.status_code in {401, 403} and not GitHubError(response).rate_limited
 
-    async def _ci_over_graphql(self) -> PullRequestCI:
+    async def _ci_over_graphql(self, *, fresh: bool) -> PullRequestCI:
         data, _ = await self.repo.ci_graphql(_PULL_CI_QUERY, {"number": self.number})
         pull = _graphql_pull(data)
         if pull is None:
@@ -1116,11 +1228,12 @@ class PullRequestClient:
         parsed = _CIPull.model_validate(pull)
         head = parsed.commits.nodes[-1].commit if parsed.commits.nodes else None
         if head is not None and head.get("oid") == parsed.head_ref_oid:
-            checks = CommitCI.from_graphql(head) or await self.repo.commit_ci_over_rest(
-                parsed.head_ref_oid
-            )
+            checks = CommitCI.from_graphql(
+                head, self.repo.full_name
+            ) or await self.repo.commit_ci_over_rest(parsed.head_ref_oid, fresh=fresh)
         else:
-            checks = await self.repo.commit_ci(parsed.head_ref_oid)
+            checks = await self.repo.commit_ci(parsed.head_ref_oid, fresh=fresh)
+        removals = parsed.timeline_items.nodes if parsed.timeline_items else []
         return PullRequestCI(
             state="open" if parsed.state == "OPEN" else "closed",
             merged=parsed.state == "MERGED",
@@ -1128,20 +1241,27 @@ class PullRequestClient:
             head_ref=parsed.head_ref_name,
             base_ref=parsed.base_ref_name,
             checks=checks,
+            queued=parsed.is_in_merge_queue,
+            queue_removal=removals[-1] if removals else None,
         )
 
-    async def merge_base(self, head_sha: str) -> str:
-        """Where ``head_sha`` meets the base branch: as it is now while the pull is open.
+    @staticmethod
+    def _comparison_base(pull: Mapping[str, object]) -> str | None:
+        """The branch to compare against while open, or the last base commit when closed.
 
         An open pull's ``base.sha`` can predate ``head_sha``: read right after a push
         that merged the base branch in, it still names the older base. A closed pull's
         base branch may already contain ``head_sha``, so its last ``base.sha`` is used.
         """
-        pull = await self.pull()
         base = pull.get("base")
         ref, sha = (base.get("ref"), base.get("sha")) if isinstance(base, dict) else (None, None)
         against = ref if pull.get("state") == "open" else sha
-        if not isinstance(against, str) or not against:
+        return against if isinstance(against, str) and against else None
+
+    async def merge_base(self, head_sha: str, *, against: str | None = None) -> str:
+        """Compare with the target from the head check, fetching it if missing."""
+        against = against or self._comparison_base(await self.pull())
+        if not against:
             raise ValueError("GitHub answered the pull request without its base")
         return await self.repo.merge_base(against, head_sha)
 
@@ -1176,6 +1296,7 @@ class PullRequestClient:
         if tips is None:
             return await self._listed_files(max_pages=max_pages, count=count)
         return await CHANGED_FILES.read(
+            self.repo.github.credential,
             self.repo.full_name,
             self.number,
             tips,
@@ -1448,14 +1569,116 @@ class PullRequestClient:
     async def remove_requested_reviewers(self, logins: list[str]) -> None:
         await self.repo.delete(f"pulls/{self.number}/requested_reviewers", {"reviewers": logins})
 
-    async def merge(self, *, sha: str, method: str, commit_message: str | None = None) -> None:
-        """Merge ``sha`` with ``method``; GitHub refusing it raises ``GitHubError``."""
+    async def merge(
+        self, *, sha: str, method: str, commit_message: str | None = None
+    ) -> Literal["merged", "queued"]:
+        """Merge ``sha`` with ``method``; GitHub refusing it raises ``GitHubError``.
+
+        A pull request GitHub merges only in the background is merged as
+        ``merge_in_background`` does, raising as it does.
+        """
         payload: dict[str, object] = {"sha": sha, "merge_method": method}
         if commit_message is not None:
             payload["commit_message"] = commit_message
-        await self.repo.github.request(
-            "PUT", f"repos/{self.repo.full_name}/pulls/{self.number}/merge", json=payload
+        try:
+            await self.repo.github.request(
+                "PUT", f"repos/{self.repo.full_name}/pulls/{self.number}/merge", json=payload
+            )
+        except GitHubError as refused:
+            if not self.merges_only_in_background(refused.message):
+                raise
+            return await self.merge_in_background(
+                sha=sha, method=method, commit_message=commit_message
+            )
+        return "merged"
+
+    @staticmethod
+    def merges_only_in_background(refusal: str) -> bool:
+        """Whether GitHub refused a direct merge because it merges this pull request, a stacked
+        one, only through its asynchronous merge API."""
+        return _BACKGROUND_MERGE_ONLY.search(refusal) is not None
+
+    async def merge_in_background(
+        self,
+        *,
+        sha: str,
+        method: str,
+        commit_message: str | None = None,
+        bypass_rules: bool = False,
+    ) -> Literal["merged", "queued"]:
+        """Merge ``sha`` directly through GitHub's asynchronous merge API and wait for the result.
+
+        GitHub merges every open pull request below a stacked one with it, so a pull request
+        stacked on another is refused before GitHub is asked. GitHub refusing the merge raises
+        ``GitHubError`` or ``BackgroundMergeRefused``; ``BackgroundMergePending`` means it was
+        still merging when Robin stopped waiting. ``queued`` means it was already in a merge queue.
+        """
+        stack = (await self.pull()).get("stack")
+        if stack is not None and await self._stacked_on_open_pull(stack):
+            raise BackgroundMergeRefused(
+                "This pull request is stacked on open pull requests. Merge them first."
+            )
+        payload: dict[str, object] = {
+            "sha": sha,
+            "merge_method": method,
+            "merge_action": "direct_merge",
+            "bypass_rules": bypass_rules,
+        }
+        if commit_message is not None:
+            payload["commit_message"] = commit_message
+        try:
+            response = await self.repo.github.request(
+                "PUT",
+                f"repos/{self.repo.full_name}/pulls/{self.number}/merge-async",
+                json=payload,
+            )
+        except GitHubError as refused:
+            # 400 answers a pull request GitHub cannot merge, 409 a merge already under way.
+            if refused.response.status_code not in {400, 409}:
+                raise
+            response = refused.response
+        try:
+            result = BackgroundMerge.model_validate_json(response.content)
+        except ValidationError:
+            if response.is_success:
+                raise
+            raise GitHubError(response) from None
+        if result.status == "pending":
+            if result.details.uuid is None:
+                raise ValueError("GitHub accepted a background merge without naming it")
+            result = await self._background_merge_result(result.details.uuid)
+        if result.status == "merged":
+            return "merged"
+        if result.status == "enqueued":
+            return "queued"
+        raise BackgroundMergeRefused(result.details.message or "GitHub refused the merge.")
+
+    async def _stacked_on_open_pull(self, stack: object) -> bool:
+        """Whether an open pull request sits below this one in its GitHub stack."""
+        number = stack.get("number") if isinstance(stack, Mapping) else None
+        if not isinstance(number, int):
+            raise ValueError("GitHub answered a stacked pull request without its stack")
+        listed = PullRequestStack.model_validate(await self.repo.get(f"stacks/{number}"))
+        for pull in listed.pull_requests:
+            if pull.number == self.number:
+                return False
+            if pull.state == "open":
+                return True
+        raise ValueError("GitHub's stack does not list the pull request")
+
+    @retry(
+        retry=retry_if_exception_type(BackgroundMergePending),
+        wait=wait_fixed(_BACKGROUND_MERGE_POLL_SECONDS),
+        stop=stop_after_delay(_BACKGROUND_MERGE_WAIT_SECONDS),
+        reraise=True,
+    )
+    async def _background_merge_result(self, uuid: str) -> BackgroundMerge:
+        result = BackgroundMerge.model_validate(
+            await self.repo.get(f"pulls/{self.number}/merge-async/{uuid}")
         )
+        if result.status == "pending":
+            raise BackgroundMergePending(uuid)
+        return result
 
     async def enable_auto_merge(
         self,
@@ -1559,6 +1782,33 @@ class PullRequestClient:
         pull = _graphql_pull(data)
         queued = pull.get("isInMergeQueue") if pull is not None else None
         return queued if isinstance(queued, bool) else None
+
+    async def dequeue_state(self) -> DequeuedPull | None:
+        data = await self.repo.graphql(
+            """
+            query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  state isDraft headRefOid baseRefName isInMergeQueue isMergeQueueEnabled
+                  headRepository { nameWithOwner }
+                  timelineItems(last: 2, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT,
+                                                      REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                    nodes {
+                      __typename
+                      ... on AddedToMergeQueueEvent { id createdAt }
+                      ... on RemovedFromMergeQueueEvent {
+                        id createdAt actor { ... on Bot { databaseId } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """,
+            {"number": self.number},
+        )
+        pull = _graphql_pull(data)
+        return DequeuedPull.model_validate(pull) if pull is not None else None
 
     async def queue_state(self) -> QueuePull:
         """Fail closed on unreadable or changing PR/review snapshots."""
@@ -1725,6 +1975,64 @@ class PullRequestClient:
         except _CursorLoop, httpx2.HTTPError, ValueError:
             return None
 
+    async def merge_preflight(self) -> MergePreflight:
+        """Read merge guards without loading CI or review comments."""
+        cursor: str | None = None
+        seen: set[str] = set()
+        snapshot: tuple[str, str] | None = None
+        unresolved: dict[str, None] = {}
+        for _ in range(_MAX_MERGE_PREFLIGHT_PAGES):
+            data = await self.repo.graphql(
+                _MERGE_PREFLIGHT_QUERY, {"number": self.number, "cursor": cursor}
+            )
+            pull = _graphql_pull(data)
+            if pull is None:
+                raise ValueError("GitHub did not return the pull request")
+            state = _PULL_REQUEST_STATES.get(_as_str(pull.get("state"), ""))
+            head = _as_str(pull.get("headRefOid"), "")
+            if state is None or not _SHA_PATTERN.fullmatch(head):
+                raise ValueError("GitHub did not return the pull request state and head")
+            if state != "open":
+                return MergePreflight(state=state, head_sha=head)
+            base = _as_str(pull.get("baseRefName"), "")
+            if not base or (snapshot is not None and (head, base) != snapshot):
+                raise ValueError("Pull request changed between review pages")
+            snapshot = (head, base)
+            threads = pull.get("reviewThreads")
+            if not isinstance(threads, Mapping) or not isinstance(
+                nodes := threads.get("nodes"), list
+            ):
+                raise ValueError("GitHub did not return review threads")
+            page = threads.get("pageInfo")
+            if not isinstance(page, Mapping) or not isinstance(page.get("hasNextPage"), bool):
+                raise ValueError("GitHub did not return review pagination")
+            for node in nodes:
+                if not isinstance(node, Mapping) or not isinstance(node.get("isResolved"), bool):
+                    raise ValueError("GitHub did not return conversation resolution status")
+                thread_id = node.get("id")
+                if not isinstance(thread_id, str) or not thread_id:
+                    raise ValueError("GitHub did not return the conversation ID")
+                if not node["isResolved"]:
+                    unresolved[thread_id] = None
+            cursor = _next_cursor(threads, seen)
+            if cursor is None:
+                config = (
+                    await BranchConfig(self.repo.full_name, base).read(self.repo.github.login)
+                    if unresolved
+                    else None
+                )
+                required = config.requires_conversation_resolution if config is not None else None
+                clean = pull.get("mergeStateStatus") == "CLEAN"
+                return MergePreflight(
+                    state=state,
+                    head_sha=head,
+                    blocking_thread_ids=list(unresolved)
+                    if required is True or (required is None and not clean)
+                    else [],
+                    conversation_rule_unknown=required is None,
+                )
+        raise ValueError("Could not read all review conversations")
+
     async def _read_status(self, *, thread_comments: bool = False, ci: bool = True) -> _StatusRead:
         """The status query's answer; without ``ci`` it leaves out the head commit's checks."""
         response = await self.repo.github.request(
@@ -1761,17 +2069,21 @@ class PullRequestClient:
         """``sha``'s check runs and statuses, falling back to REST for incomplete GraphQL reads."""
         if sha is None:
             return None
-        return read.checks(sha) or await self._rest_checks(sha)
+        return read.checks(sha, self.repo.full_name) or await self._rest_checks(sha)
 
-    async def _rest_checks(self, sha: str | None) -> CommitCI | None:
+    async def _rest_checks(
+        self, sha: str | None, *, not_before: datetime | None = None
+    ) -> CommitCI | None:
         """``sha``'s check runs and statuses, read over REST alone."""
-        return await or_none(self.repo.commit_ci_over_rest(sha)) if sha is not None else None
+        if sha is None:
+            return None
+        return await or_none(self.repo.commit_ci_over_rest(sha, not_before=not_before))
 
     async def _head_rest_checks(self, known: KnownHead) -> tuple[str | None, CommitCI | None]:
         """The head commit last read, or else the one REST names, and its checks read over
         REST."""
         sha = known.sha or await or_none(self.head_sha())
-        return sha, await self._rest_checks(sha)
+        return sha, await self._rest_checks(sha, not_before=known.ci_changed_at)
 
     async def _reviewers(self, read: _StatusRead) -> list[PullRequestReviewer] | None:
         """``read``'s reviewers, counting the reviews on the pages after it."""
@@ -1845,7 +2157,8 @@ class PullRequestClient:
             else:
                 # A push between the two reads left the early checks on an older commit.
                 review_threads, checks = await asyncio.gather(
-                    self._unresolved_threads(read), self._rest_checks(read.head_sha)
+                    self._unresolved_threads(read),
+                    self._rest_checks(read.head_sha, not_before=known.ci_changed_at),
                 )
         if review_threads is not None:
             result.update(

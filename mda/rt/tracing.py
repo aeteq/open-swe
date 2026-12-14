@@ -5,6 +5,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import Context
 from typing import Final
 
 from langchain.agents.middleware import AgentMiddleware, TracePolicy, omit_payload
@@ -12,7 +13,8 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.callbacks import AsyncCallbackManager, CallbackManager
 from langchain_core.runnables.config import ensure_config
 from langchain_core.tracers.langchain import LangChainTracer
-from langsmith import get_tracing_context, tracing_context
+from langsmith import get_tracing_context, run_helpers, set_runtime_overrides, tracing_context
+from langsmith.run_helpers import _set_tracing_context  # noqa: PLC2701 - outlives the factory
 from langsmith.run_trees import RunTree
 from pydantic import JsonValue
 
@@ -47,6 +49,62 @@ def _ended(task: asyncio.Task[None]) -> None:
 
 MIDDLEWARE_TRACE_POLICY = TracePolicy(process_inputs=omit_payload)
 
+
+# What LangSmith hands to the default executor to open and close a traced span.
+_SPAN_BOOKKEEPING: Final = frozenset(
+    {"_setup_run", "_handle_container_end", "trace._setup", "trace._teardown"}
+)
+
+
+async def _span_bookkeeping_on_the_loop(
+    default: Callable[..., Awaitable[object]],
+    context: Context,
+    func: Callable[..., object],
+    /,
+    *args: object,
+    **kwargs: object,
+) -> object:
+    target = getattr(func, "func", func)
+    if (
+        getattr(target, "__module__", None) == run_helpers.__name__
+        and getattr(target, "__qualname__", None) in _SPAN_BOOKKEEPING
+    ):
+        return context.run(func, *args, **kwargs)
+    return await default(context, func, *args, **kwargs)
+
+
+def keep_span_bookkeeping_on_the_loop() -> None:
+    """Open and close traced spans on the event loop, not in the default executor.
+
+    Every middleware hook is a span, and by default LangSmith hands each span's opening
+    and closing to the default executor, dozens of hand-offs per model call. On a busy
+    runtime each one waits for a free worker and then for the loop, several milliseconds
+    a hook. Tracing here batches, so opening or closing a span serializes and queues it
+    for the tracer's own thread to send: about 0.1ms for a hook returning a 24KB reply,
+    compressed, far less than the hand-off. Anything else LangSmith hands off, such as
+    its blocking HTTP calls, still goes to the executor.
+    """
+    set_runtime_overrides(aio_to_thread=_span_bookkeeping_on_the_loop)
+
+
+def trace_run_in(project: str | None) -> None:
+    """Send the run about to start to ``project`` alone, or to the default project.
+
+    Called from the run's graph factory: the Agent Server streams a run in the task that
+    built its graph, and LangChain starts the run's root with a tracer whose project it
+    takes from the LangSmith tracing context. The root also takes its replicas from that
+    context, and a run with replicas is sent only to them, so naming ``project`` as the
+    only replica keeps the root's input out of any other project a tracer would send it
+    to. Its child runs inherit those replicas.
+    """
+    _set_tracing_context(
+        {
+            "project_name": project,
+            "replicas": None if project is None else [{"project_name": project}],
+        }
+    )
+
+
 _HARNESS: Final[dict[str, JsonValue]] = {"ls_harness_name": "robin", "ls_agent_runtime": "robin"}
 _ROOT_AGENT: Final[dict[str, JsonValue]] = {**_HARNESS, "ls_agent_type": "root"}
 
@@ -54,6 +112,8 @@ _ENVIRONMENTS: Final = {
     "open-swe-mda-prod": "production",
     "open-swe-mda-staging": "staging",
     "open-swe-mda-preview": "preview",
+    "robin-mda-dev": "preview",
+    "robin-mda-staging": "staging",
 }
 
 
@@ -173,6 +233,22 @@ class TurnTrace:
         """Tag the turn with its most recently attempted model, without relabeling child calls."""
         if self.root is not None:
             self.root.metadata["model"] = model_id
+
+    def record_configured_fallback(self, model_id: str | None) -> None:
+        """Tag the turn with its configured backup, or none."""
+        if self.root is not None:
+            self.root.metadata["fallback_model"] = model_id or "none"
+
+    def record_fallback(self, planned: str, answered: str) -> None:
+        """Tag the turn as one where ``answered`` replied because ``planned`` failed."""
+        if self.root is None:
+            return
+        tags = self.root.tags or []
+        if "model_fallback" not in tags:
+            self.root.tags = [*tags, "model_fallback"]
+        self.root.metadata.update(
+            model_fallback=True, planned_model=planned, answered_model=answered
+        )
 
     @staticmethod
     def record_output_limit(stop_reason: str) -> None:

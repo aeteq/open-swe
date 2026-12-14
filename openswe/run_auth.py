@@ -18,8 +18,8 @@ Private thread, anyone else sends      Refused                            Refuse
 Public thread                          None: Robin's GitHub App and bots  The thread's owner, by the pinned
                                                                           ``owner_user_id`` first; the App for a
                                                                           system thread
-Public Slack option, tracked work,      None                               The authenticated requester, who must
-or a channel Robin listens to                                             have GitHub linked
+Shared Slack conversation              None                               The authenticated requester, who must
+                                                                          have GitHub linked
 Person signed in with LangSmith only   Their own private thread, as       Refused: GitHub is not linked
                                        ``user:<users.id>``
 GitHub webhook                         None: always the GitHub App        The GitHub App
@@ -52,6 +52,10 @@ if TYPE_CHECKING:
     from openswe.users import User
 
 logger = logging.getLogger(__name__)
+
+
+class PRRequesterRequired(RuntimeError):
+    """A Slack run's pull request needs a signed-in person to ask for it."""
 
 
 class RunPerson(BaseModel):
@@ -282,6 +286,15 @@ class RunAuth(BaseModel):
             return None
         return signed
 
+    @property
+    def sender_login(self) -> str | None:
+        """The GitHub login of the person whose own message started the run, when the run
+        acts for them; None for anyone else, such as the thread's owner."""
+        person = self.person
+        if not person.github_linked or not person.user_id or self.sender_user_id != person.user_id:
+            return None
+        return (person.github_login or "").strip() or None
+
     def compare_owner_rules(self, by_login: bool) -> None:
         """Log whether comparing the signed ids decides ownership as comparing logins does,
         which still decides it. A run signed without both ids compares nothing; ``at_start``
@@ -388,18 +401,37 @@ class RunAuth(BaseModel):
             raise PermissionError("GitHub is not linked for this thread")
         if metadata.get("visibility", "public") == "private":
             return self._required_private_owner(metadata)
-        slack = SourceContext.from_metadata(metadata).slack_thread
+        context = SourceContext.from_metadata(metadata)
+        slack = context.slack_thread
+        shared_slack = for_creation and context.is_shared_slack(metadata.get("source"))
+        if for_creation and isinstance(host_id := metadata.get("sandbox_host_thread_id"), str):
+            from openswe.sandboxes.state import get_sandbox_metadata
+
+            host = await get_sandbox_metadata(host_id)
+            if SourceContext.from_metadata(host).is_shared_slack(host.get("source")):
+                raise PermissionError(
+                    "Open the pull request from the shared Slack conversation, not its worker"
+                )
         request = self.slack_pr_request if for_creation else None
-        if (request == "option" and not self.person.user_id) or (
-            request == "unattributed_background" and slack is not None
-        ):
-            raise RuntimeError(
+        if request == "unattributed_background" and (shared_slack or slack is not None):
+            raise PRRequesterRequired(
                 "PR creation requires an authenticated requester for this Slack work"
             )
-        if request in ("option", "background") or await self.is_public_listening_channel(metadata):
+        if (
+            shared_slack
+            or request in ("option", "background")
+            or await self.is_public_listening_channel(metadata)
+        ):
             login = (self.person.github_login or "").strip()
-            if not login or slack is None or not slack.channel_id:
-                raise RuntimeError("PR creation requires an authenticated requester in Slack")
+            if (
+                not login
+                or slack is None
+                or not slack.channel_id
+                or (for_creation and request != "background" and not self.person.user_id)
+            ):
+                raise PRRequesterRequired(
+                    "PR creation requires an authenticated requester in Slack"
+                )
             return login
         owner = metadata.get("owner_login")
         if (

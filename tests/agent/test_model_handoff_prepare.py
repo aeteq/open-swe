@@ -1,3 +1,5 @@
+import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
@@ -10,6 +12,7 @@ from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tracers.langchain import LangChainTracer
 from langsmith import trace, tracing_context
 from langsmith.run_trees import RunTree
+from runtime_api.loop import MODEL_SELECTION_KEY
 
 import openswe.server as server
 from openswe.agent_api.tokens import AgentTurnSettings
@@ -21,7 +24,7 @@ from openswe.utils.jev import JevDecision
 from openswe.utils.thread_settings import ThreadSettings
 from tests.support.models import TestModels
 
-_NO_MAX_MODEL = TestModels.pick(provider="openai", effort="none", without_effort="max")
+_NO_MAX_MODEL = TestModels.pick(effort="xhigh", without_effort="max")
 
 
 @dataclass
@@ -146,6 +149,7 @@ async def test_initial_handoff_persists_before_work_and_attributes_selected_mode
     outputs = decision_span.outputs
     assert outputs is not None
     assert outputs["selected_model_id"] == prepared["selected_model_id"]
+    assert prepared[MODEL_SELECTION_KEY] == ("explicit" if requested else "auto")
     assert outputs["selected_effort"] == prepared["selected_effort"]
     assert outputs["requested_model"] == requested
     assert outputs["pin_persisted"] is bool(requested)
@@ -186,7 +190,7 @@ async def test_initial_handoff_persists_before_work_and_attributes_selected_mode
     ("saved", "expected"),
     [
         ("google_genai:gemini-4-argon", None),
-        (TestModels.GOOGLE, TestModels.GOOGLE),
+        (TestModels.FIREWORKS, TestModels.FIREWORKS),
         (TestModels.FABLE, None),
     ],
 )
@@ -219,6 +223,7 @@ async def test_explicit_auto_selection_has_the_run_classify_the_route_again(
     # The route kept from before is dropped, so the run's own classifier decides again.
     assert prepared["requested_model"] is None
     assert prepared["model_route"] is None
+    assert prepared[MODEL_SELECTION_KEY] == "auto"
     assert prepared["selected_model_id"] == TestModels.DEFAULT
 
 
@@ -242,7 +247,7 @@ async def test_preparing_a_turn_never_classifies_its_route(handoff: Handoff) -> 
         (TestModels.ALT, None, None),
         (TestModels.PERFORMANCE, "image", None),
         (TestModels.FABLE, None, "unavailable"),
-        (TestModels.GOOGLE, None, "unavailable"),
+        (TestModels.FIREWORKS, None, "unavailable"),
         (TestModels.DEFAULT, None, "unavailable"),
         (TestModels.DEFAULT, None, "persistence"),
     ],
@@ -377,6 +382,7 @@ async def test_later_run_traces_saved_choice_without_classification(
     assert decision_span.outputs is not None
     assert decision_span.outputs["outcome"] == "reused_saved_choice"
     assert decision_span.outputs["requested_model"] == model
+    assert prepared[MODEL_SELECTION_KEY] == "explicit"
     assert decision_span.outputs["selected_model_id"] == prepared["selected_model_id"] == model
     assert decision_span.outputs["pin_persisted"] is True
     assert decision_span.outputs["classifier"]["outcome"] == "not_run"
@@ -389,7 +395,7 @@ async def test_later_run_traces_saved_choice_without_classification(
     [
         (TestModels.PERFORMANCE, "max", False),
         (None, "low", False),
-        (_NO_MAX_MODEL, "none", False),
+        (_NO_MAX_MODEL, "xhigh", False),
         (_NO_MAX_MODEL, "max", True),
         (None, "max", True),
     ],
@@ -424,3 +430,89 @@ async def test_requested_effort_is_validated_persisted_and_reused(
     assert handoff.settings["effort"] == effort
     assert handoff.settings["model_routing_enabled"] is False
     handoff.store.assert_awaited_once()
+
+
+@pytest.fixture
+def thread_reads(monkeypatch: pytest.MonkeyPatch) -> dict[str, asyncio.Event]:
+    """The reads a turn makes about its thread and sender, each set once it starts."""
+    started = {
+        name: asyncio.Event()
+        for name in ("sandbox", "participants", "recent_threads", "settings", "default_repo")
+    }
+
+    def read(name: str, value: object) -> AsyncMock:
+        async def run(*args: object, **kwargs: object) -> object:
+            started[name].set()
+            return value
+
+        return AsyncMock(side_effect=run)
+
+    monkeypatch.setattr(server, "get_sandbox_metadata", read("sandbox", {}))
+    monkeypatch.setattr(server, "_thread_participants", read("participants", []))
+    monkeypatch.setattr(server, "recent_thread_context_section", read("recent_threads", ""))
+    monkeypatch.setattr(server, "cached_settings", read("settings", {}))
+    monkeypatch.setattr(server, "_resolve_prompt_default_repo", read("default_repo", None))
+    monkeypatch.setattr(
+        server.PrepareAgentRunMiddleware, "_recent_context_audience", lambda self, cfg: "private"
+    )
+    monkeypatch.setattr(
+        server.PrepareAgentRunMiddleware,
+        "_sender_subject_id",
+        staticmethod(lambda state, sender_id: "user:1"),
+    )
+    return started
+
+
+async def test_a_first_turn_reads_its_thread_while_it_classifies_its_model(
+    handoff: Handoff, monkeypatch: pytest.MonkeyPatch, thread_reads: dict[str, asyncio.Event]
+) -> None:
+    config = deepcopy(handoff.middleware._config)
+    intent = ModelRequestIntent(requested_model=TestModels.PERFORMANCE)
+
+    async def classify_once_read(**kwargs: object) -> ModelRequestIntent:
+        # Answers only once every read has started, which they did not before it answered.
+        await asyncio.wait_for(
+            asyncio.gather(*(started.wait() for started in thread_reads.values())), 5
+        )
+        return intent
+
+    monkeypatch.setattr(server, "infer_requested_model", AsyncMock(side_effect=classify_once_read))
+    prepared = await handoff.prepare()
+
+    # The same turn classified at once prepares the same.
+    handoff.settings.clear()
+    handoff.settings.update({"model_id": TestModels.DEFAULT, "repo_instructions": "retain"})
+    monkeypatch.setattr(server, "infer_requested_model", AsyncMock(return_value=intent))
+    at_once = server.PrepareAgentRunMiddleware(
+        config, handoff.middleware._turn, repo_instructions=None, sandbox_id="sandbox-1"
+    )
+    assert await at_once._prepare({"messages": []}, MagicMock()) == prepared
+    assert prepared["selected_model_id"] == TestModels.PERFORMANCE
+
+
+async def test_a_failed_classification_cancels_the_reads_beside_it(
+    handoff: Handoff, monkeypatch: pytest.MonkeyPatch, thread_reads: dict[str, asyncio.Event]
+) -> None:
+    cancelled = asyncio.Event()
+
+    async def recent_threads_never_answered(**kwargs: object) -> str:
+        thread_reads["recent_threads"].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return ""
+
+    async def classify_unavailable(**kwargs: object) -> ModelRequestIntent:
+        await asyncio.wait_for(thread_reads["recent_threads"].wait(), 5)
+        return ModelRequestIntent(requested_model=TestModels.DEFAULT, unavailable_model=True)
+
+    monkeypatch.setattr(server, "recent_thread_context_section", recent_threads_never_answered)
+    monkeypatch.setattr(
+        server, "infer_requested_model", AsyncMock(side_effect=classify_unavailable)
+    )
+    with pytest.raises(ValueError, match="unavailable"):
+        await handoff.prepare()
+    assert cancelled.is_set()
+    handoff.store.assert_not_awaited()

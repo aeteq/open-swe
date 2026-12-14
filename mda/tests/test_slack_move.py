@@ -10,6 +10,9 @@ import rt.slack_move as slack_move
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langchain_core.tools import StructuredTool
+from langchain_quickjs._format import (
+    coerce_tool_output_for_ptc,  # noqa: PLC2701 - what code mode reads
+)
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from managed_deepagents import SlackChannelAddress
 from pydantic import BaseModel
@@ -202,7 +205,9 @@ def test_a_bare_breakout_moves_the_thread_before_any_model_call(
     backend = _backend(monkeypatch, SlackMovePlan(root_text="`/breakout`: Fix it", via_mda=True))
     marked = HumanMessage(content="/breakout", additional_kwargs={SLACK_MOVE_MARKER: True})
 
-    update = asyncio.run(_middleware().abefore_model({"messages": [marked]}, cast(Any, object())))
+    update = asyncio.run(
+        _middleware().breakout_before_model({"messages": [marked]}, cast(Any, object()))
+    )
 
     assert update is not None
     assert update["jump_to"] == "end"
@@ -224,7 +229,9 @@ def test_a_bare_breakout_into_another_channel_moves_the_thread_there(
     backend = _backend(monkeypatch, plan)
     marked = HumanMessage(content="/breakout #eng", additional_kwargs={SLACK_MOVE_MARKER: "C2"})
 
-    update = asyncio.run(_middleware().abefore_model({"messages": [marked]}, cast(Any, object())))
+    update = asyncio.run(
+        _middleware().breakout_before_model({"messages": [marked]}, cast(Any, object()))
+    )
 
     assert update is not None
     assert update["jump_to"] == "end"
@@ -239,7 +246,7 @@ def test_any_other_turn_calls_the_model(monkeypatch: pytest.MonkeyPatch, channel
     backend = _backend(monkeypatch, SlackMovePlan(root_text="x", via_mda=True))
 
     update = asyncio.run(
-        _middleware().abefore_model(
+        _middleware().breakout_before_model(
             {"messages": [HumanMessage(content="/breakout")]}, cast(Any, object())
         )
     )
@@ -284,7 +291,8 @@ def test_a_move_from_code_mode_goes_through_mda_as_the_models_own_call(
     result = _from_code(code_tool, message="Moved here", destination="C1")
 
     assert isinstance(result, ToolMessage)
-    assert json.loads(cast(str, result.content)) == _MOVED
+    # Code mode reads the move's answer as an object.
+    assert coerce_tool_output_for_ptc(result) == _MOVED
     assert channel.posts == [
         (
             {"type": "content", "content": "Moved here"},
@@ -304,7 +312,7 @@ def test_a_move_from_code_mode_mda_doesnt_hold_is_the_backends(
     result = _from_code(code_tool, message="Moved here", destination="C1")
 
     assert isinstance(result, ToolMessage)
-    assert result.content == "backend moved it"
+    assert coerce_tool_output_for_ptc(result) == "backend moved it"
     assert channel.posts == []
 
 
@@ -321,6 +329,7 @@ def test_code_mode_offers_the_move_through_mda() -> None:
         Catalog(operations=[move, lookup], code_only=["slack_move_thread", "lookup"]),
         cast(Any, object()),
         cast(Any, files),
+        cast(Any, object()),
     )
 
     by_name = {tool.name: tool for tool in tools.from_code}

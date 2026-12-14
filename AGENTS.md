@@ -87,6 +87,7 @@ The backend never runs middleware around a model call; the only middleware objec
   Everything must be on MDA now; use MDA for runs and PostgreSQL for thread state.
   Read and change threads, their metadata included, through `THREADS` (`openswe/threads/store.py`).
   Existing uses are legacy, not a pattern to copy.
+  CI enforces this with `scripts/check_langgraph_client.py`; a reviewed exception takes a trailing `# langgraph-client: <reason>` on the line it allows.
 - Don't use the LangGraph Store (`client.store`) for state; keep it in PostgreSQL tables.
 - New tables share one shape: an `id uuid` primary key (`uuid7()`, set in Python); `created_at` and `updated_at` (`timestamptz NOT NULL DEFAULT clock_timestamp()`, `updated_at` set again on every write); and `created_by` and `updated_by` (`uuid REFERENCES users (id) ON DELETE SET NULL`: the person whose action caused the write, NULL for system, API-key and workflow writes).
   Natural keys are unique indexes, not primary keys.
@@ -98,7 +99,7 @@ The backend never runs middleware around a model call; the only middleware objec
   Never add backend code for one plugin; grow that API (storage, GitHub, rooms, people, threads), checking both the installation's grant and the person's own access.
 - Prefer exposing UI write operations as authorized agent tools.
   Whenever adding or changing a setting, add or update its authorized agent tool alongside the UI, reusing the same validation and permission checks.
-  Keep the tool guidance and `openswe/resources/default_prompt.md` dashboard settings map current with those changes.
+  Keep the tool guidance and the dashboard settings map in `mda/skills/dashboard-ui-map/SKILL.md` current with those changes; keep that map out of `openswe/resources/default_prompt.md`.
   Destructive or sensitive actions may stay human-only.
   Prefer existing sandbox CLIs, such as the authenticated `gh`, over new tools.
 - Design new agent tools as fine-grained, Unix-style primitives: each does one thing and returns structured data that code mode can compose.
@@ -107,7 +108,7 @@ The backend never runs middleware around a model call; the only middleware objec
 - An agent thread's view of its Slack thread never diverges from the Slack thread: its next turn reads every message there it doesn't hold yet.
   That includes commands another thread took (`/btw`, `/breakout`) and their answers, and anything Robin posts that the thread's own agent didn't write; post those as notices (`SlackNotice`; replay keeps what `is_slack_notice` matches).
   Never start a run or create a thread just to deliver them: a thread created later reads the Slack thread from its start.
-- Only the agent that owns a Slack channel thread posts in it.
+- Only the agent that owns a Slack channel thread posts in it, except a reply a person approved by clicking its card (`slack/thread_reply.py`), which Robin posts as a notice.
   Background work hands it events instead: `wake_thread_owner` when it must act or report, `note_for_thread_owner` to queue informational ones for its next run.
   A DM sent for a thread passes `origin` to `send_dm`.
 - Use exceptions for Python failures, not `(value, error)` returns.

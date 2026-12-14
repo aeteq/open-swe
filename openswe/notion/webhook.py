@@ -145,7 +145,7 @@ async def _resolve_repo(
 
 async def _thread_busy(thread_id: str) -> bool:
     try:
-        thread = await get_client(url=common.LANGGRAPH_URL).threads.get(thread_id)
+        thread = await get_client().threads.get(thread_id)
     except Exception as exc:
         if common.is_not_found_error(exc):
             return False

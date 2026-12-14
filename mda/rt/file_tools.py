@@ -22,21 +22,22 @@ import random
 import re
 import shlex
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from functools import partial, wraps
 from time import monotonic
 from typing import Final
 
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from langchain.agents.middleware import AgentMiddleware
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain.agents.middleware.types import AgentState, ModelRequest, ModelResponse
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
-from langsmith import get_current_run_tree, tracing_context
+from langsmith import get_current_run_tree, trace, tracing_context
 from langsmith.sandbox import SandboxRetryableConnectionError
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from runtime_api.catalog import FilesSpec
@@ -44,8 +45,9 @@ from runtime_api.endpoint import call
 from runtime_api.operations import CHECK_SHELL, ShellCheck
 
 from rt.auto_review import PATH_ARGUMENTS
-from rt.backend import OpenSweBackend, namespace
+from rt.backend import OpenSweBackend, harness_message, namespace
 from rt.git_evidence import OBSERVED_TOOLS, turn_git
+from rt.input_messages import Fields
 from rt.memory_policy import MemoryPolicy
 from rt.middleware import reported
 from rt.prompts import prompt
@@ -71,6 +73,8 @@ _GUARDED_SHELLS: Final = 3
 # The guards read a command as the shell splits it, with its quotes and escapes gone,
 # and the shell joins a line it continues.
 _QUOTING: Final = re.compile(r"\\\n|[\"'\\]")
+# Names the message that tells the agent what the new sandbox's checkout refresh did.
+_CHECKOUT_REFRESH: Final = "checkout-refresh"
 # As the backend's sandbox: the client gives up on a command the sandbox never
 # answers 30 seconds past its own timeout.
 _EXECUTE_GRACE_SECONDS: Final = 30
@@ -91,6 +95,10 @@ _LEADING_SLEEP: Final = re.compile(r"\s*(?:cd[ \t]+[^\s;&|]+[ \t]*(?:&&|;)[ \t]*
 # already wakes the thread when it ends, so waiting on its output in the foreground only holds
 # the turn, the same as a leading sleep.
 _BACKGROUND_TASKS: Final = "/tmp/open-swe-background-tasks/"
+_HEREDOC: Final = re.compile(
+    r"""('[^']*'|"(?:[^"\\]|\\.)*"|(?:^|(?<=[\s;&|()]))#.*$)"""
+    r"""|(?<![<])<<(-?)(?!<)[ \t]*(?:'([^']*)'|"([^"]*)"|([^\s;&|()<>]+))"""
+)
 # A redirection, from its descriptor through its target, which a command never sees as
 # arguments; quoted words and the `&&` and `||` operators are matched only to keep them.
 _REDIRECTION: Final = re.compile(
@@ -203,6 +211,30 @@ class FileToolsMiddleware(AgentMiddleware):
             args_schema=convert_to_openai_tool(template)["function"]["parameters"],
         )
 
+    async def checkout_refresh_before_model(
+        self,
+        state: AgentState,  # noqa: ARG002
+    ) -> dict[str, object] | None:
+        """Tell the agent, once, what bringing the new sandbox's checkouts up to date did."""
+        # A subagent shares the run's setup but not the agent's conversation: leave the
+        # report for the agent's next model call.
+        if namespace():
+            return None
+        report = sandbox_setup(self._backend.run).refresh_report()
+        if not report:
+            return None
+        note = harness_message(
+            Fields(
+                {
+                    "instructions": prompt("runs/checkout-refresh"),
+                    "checkouts": "\n".join(report),
+                }
+            ).element("dynamic-context", {"kind": "run", "id": _CHECKOUT_REFRESH}),
+            message_id=f"{_CHECKOUT_REFRESH}:{uuid.uuid4()}",
+            source=_CHECKOUT_REFRESH,
+        )
+        return {"messages": [note]}
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
@@ -272,10 +304,8 @@ class FileToolsMiddleware(AgentMiddleware):
                 )
             elif isinstance(command, str) and (duration := self._foreground_sleep(command)):
                 refusal = prompt("tools/foreground-sleep", duration=duration)
-            elif (
-                isinstance(command, str)
-                and _BACKGROUND_TASKS in command
-                and self._foreground_poll(command)
+            elif isinstance(command, str) and self._foreground_poll(
+                command, background_task=_BACKGROUND_TASKS in command
             ):
                 refusal = prompt("tools/foreground-poll")
         if refusal is not None:
@@ -291,11 +321,13 @@ class FileToolsMiddleware(AgentMiddleware):
         return await handler(screened)
 
     @classmethod
-    def _foreground_poll(cls, command: str, depth: int = 0) -> bool:
+    def _foreground_poll(
+        cls, command: str, *, background_task: bool = False, depth: int = 0
+    ) -> bool:
         if depth > _GUARDED_SHELLS:
             return False
         # The `&` of a redirection such as `2>&1` or `&>file` sends nothing to the background.
-        unredirected = _REDIRECTION.sub(lambda match: match[1] or " ", command)
+        unredirected = _REDIRECTION.sub(lambda match: match[1] or " ", cls._strip_heredocs(command))
         shell = shlex.shlex(unredirected, posix=True, punctuation_chars=";&|()\n")
         shell.whitespace = " \t\r"
         shell.whitespace_split = True
@@ -328,24 +360,46 @@ class FileToolsMiddleware(AgentMiddleware):
                 loops += 1
                 words = words[1:]
                 condition = next((word for word in words if not re.match(r"\w+=", word)), "")
-                if loop in {"while", "until"} and condition != "read":
+                if background_task and loop in {"while", "until"} and condition != "read":
                     return True
+            timeout_seconds: float | None = None
+            timeout_foreground = False
             if words and words[0] == "timeout":
                 # Past its options, such as `-k 5`, to the duration and the command it runs.
                 index = 1
                 while index < len(words) and words[index].startswith("-"):
+                    if words[index] == "--":
+                        index += 1
+                        break
+                    if words[index] == "--foreground" or (
+                        not words[index].startswith("--")
+                        and "f" in words[index][1:].split("k", 1)[0].split("s", 1)[0]
+                    ):
+                        timeout_foreground = True
                     index += 2 if words[index] in {"-k", "-s", "--kill-after", "--signal"} else 1
+                if index < len(words) and (match := _SLEEP_OPERAND.fullmatch(words[index])):
+                    timeout_seconds = float(match[1]) * _SLEEP_UNITS[match[2]]
                 words = words[index + 1 :]
             if not words:
                 continue
+            bounded_short = (
+                not background_task
+                and timeout_seconds is not None
+                and 0 < timeout_seconds < _SLEEP_SECONDS
+            )
             executable, *arguments = words
             executable = posixpath.basename(executable)
-            if executable in {"sh", "bash", "dash", "zsh"} and (
-                script := cls._shell_script(arguments)
+            if (
+                not in_background
+                and (not bounded_short or timeout_foreground)
+                and executable in {"sh", "bash", "dash", "zsh"}
+                and (script := cls._shell_script(arguments))
             ):
-                if cls._foreground_poll(script, depth + 1):
+                if cls._foreground_poll(script, background_task=background_task, depth=depth + 1):
                     return True
-            if executable == "watch" or (loops and executable == "sleep"):
+            if (executable == "watch" and not in_background and not bounded_short) or (
+                background_task and loops and executable == "sleep"
+            ):
                 return True
             if executable == "sleep" and not in_background:
                 # A long pause between reads of the job's output holds the turn as a loop does.
@@ -356,17 +410,94 @@ class FileToolsMiddleware(AgentMiddleware):
                     seconds += float(match[1]) * _SLEEP_UNITS[match[2]]
                 if seconds >= _SLEEP_SECONDS:
                     return True
-            if executable == "tail":
-                options = iter(arguments)
-                for option in options:
-                    if option == "--":
+            if (
+                executable == "tail"
+                and not in_background
+                and not bounded_short
+                and cls._tail_follows(arguments)
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _strip_heredocs(cls, command: str) -> str:
+        """Drop here-document bodies so literal file writes are not scanned; fails open on parse misses."""
+        if "<<" not in command:
+            return command
+        kept: list[str] = []
+        pending: list[tuple[str, bool]] = []
+        continuing = False
+        for line in command.splitlines():
+            if pending and not continuing:
+                delimiter, strip_tabs = pending[0]
+                if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                    pending.pop(0)
+                continue
+
+            def take(match: re.Match[str]) -> str:
+                if match[1] is not None:
+                    return match[1]
+                delimiter = (
+                    match[3]
+                    if match[3] is not None
+                    else match[4]
+                    if match[4] is not None
+                    else re.sub(r"""['"\\]""", "", match[5])
+                )
+                pending.append((delimiter, bool(match[2])))
+                return " "
+
+            continues = cls._line_continues(line)
+            cleaned = _HEREDOC.sub(take, line[:-1] if continues else line)
+            if continuing and kept:
+                kept[-1] += cleaned
+            else:
+                kept.append(cleaned)
+            continuing = continues
+        return "\n".join(kept)
+
+    @staticmethod
+    def _line_continues(line: str) -> bool:
+        """Whether ``line`` ends with an unescaped shell line-continuation backslash."""
+        in_single = False
+        in_double = False
+        escaped = False
+        for index, char in enumerate(line):
+            if in_single:
+                if char == "'":
+                    in_single = False
+            elif escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif in_double:
+                if char == '"':
+                    in_double = False
+            elif char == "'":
+                in_single = True
+            elif char == '"':
+                in_double = True
+            elif char == "#" and (index == 0 or line[index - 1] in " \t;&|()"):
+                break
+        return escaped
+
+    @staticmethod
+    def _tail_follows(arguments: Sequence[str]) -> bool:
+        """Whether ``tail`` arguments include a follow option."""
+        options = iter(arguments)
+        for option in options:
+            if option == "--":
+                break
+            if option in {"-n", "-c", "-s", "--lines", "--bytes", "--pid", "--sleep-interval"}:
+                next(options, None)
+            elif option == "--follow" or option.startswith("--follow="):
+                return True
+            elif option.startswith("-") and not option.startswith("--"):
+                for flag in option[1:]:
+                    if flag in {"f", "F"}:
+                        return True
+                    if flag in {"n", "c", "s"}:
                         break
-                    if option in {"-n", "-c", "--lines", "--bytes", "--pid", "--sleep-interval"}:
-                        next(options, None)
-                    elif option == "--follow" or option.startswith("--follow="):
-                        return True
-                    elif re.fullmatch(r"-[a-zA-Z]*[fF][a-zA-Z]*", option):
-                        return True
         return False
 
     @staticmethod
@@ -444,11 +575,12 @@ class FileToolsMiddleware(AgentMiddleware):
         return request.override(tool_call={**request.tool_call, "args": arguments})
 
     async def _observed(self, request: ToolCallRequest, handler: Handler) -> ToolMessage | Command:
-        """``handler`` once the sandbox has booted; when the call may change a checkout, once the
-        sandbox is ready and the turn's starting fingerprint taken."""
+        """``handler`` once the sandbox has booted, and has brought its checkouts up to date if
+        it does; when the call may change a checkout, once the sandbox is ready and the turn's
+        starting fingerprint taken."""
         setup = sandbox_setup(self._backend.run)
         if request.tool_call["name"] not in OBSERVED_TOOLS:
-            await setup.booted()
+            await (setup.done() if setup.refreshes else setup.booted())
             return await handler(request)
         await setup.done()
         git = turn_git(self._backend.run)
@@ -512,14 +644,23 @@ class FileToolsMiddleware(AgentMiddleware):
             span.add_metadata({"ls_skill_name": skill})
 
     async def _in_memory(self, request: ToolCallRequest, handler: Handler) -> ToolMessage | Command:
-        """``handler``'s call, unless the memory policy refuses it."""
+        """``handler``'s call, unless the memory policy refuses it, in a ``memory`` span that
+        dashboards chart memory use and refusals by."""
         call_ = request.tool_call
         policy = MemoryPolicy(self._backend.run.catalog.memory)
-        if (refusal := policy.refusal(call_["name"], call_["args"])) is None:
+        refusal = policy.refusal(call_["name"], call_["args"])
+        metadata = policy.trace_metadata(call_["name"], call_["args"], refusal)
+        if metadata is None:
             return await handler(request)
-        return ToolMessage(
-            content=refusal, tool_call_id=call_["id"] or "", name=call_["name"], status="error"
-        )
+        async with trace("memory", run_type="chain", metadata=metadata):
+            if refusal is None:
+                return await handler(request)
+            return ToolMessage(
+                content=refusal.message,
+                tool_call_id=call_["id"] or "",
+                name=call_["name"],
+                status="error",
+            )
 
     async def _run_own(self, request: ToolCallRequest) -> ToolMessage | Command:
         """A code mode call, run by the tool the model's own call of it runs.

@@ -5,7 +5,7 @@ import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid7
 
 import httpx2
@@ -47,7 +47,13 @@ from openswe.merge_queue.recovery import RecoveryMember, RecoveryProposal, Recov
 from openswe.merge_queue.routes import PauseChange, QueueAccess, set_paused
 from openswe.merge_queue.runtime import QueueJob, QueueRuntime
 from openswe.merge_queue.scheduler import BatchScheduler
-from openswe.merge_queue.store import LeaseLost, MergeQueue, NativeSelection, NativeWork
+from openswe.merge_queue.store import (
+    LeaseLost,
+    MergeQueue,
+    NativeSelection,
+    NativeWork,
+    RecoveryMainAdvancePending,
+)
 from openswe.merge_queue.validation_contract import ValidationPolicy
 from openswe.routing.store import INTEGRATIONS, RepositoryBinding
 from openswe.users.models import User
@@ -1068,10 +1074,12 @@ async def test_queue_startup_preserves_state_and_running_job(
     assert controller.CONTROLLER is None and runtime.RUNTIME is None
 
 
+@pytest.mark.parametrize("event_type", ["merge_group", "workflow_run"])
 async def test_native_observation_survives_restart_and_old_events(
-    queue_controller: QueueController, monkeypatch: pytest.MonkeyPatch
+    queue_controller: QueueController, monkeypatch: pytest.MonkeyPatch, event_type: str
 ) -> None:
     from openswe.jobs import queue as jobs
+    from openswe.webhooks import common, event_log
     from tests.github_channel import deliver_github_event
     from tests.merge_queue.test_queue_controller import native_response
 
@@ -1137,10 +1145,41 @@ async def test_native_observation_survives_restart_and_old_events(
         },
         "merge_group": {"head_sha": old_abc, "base_ref": "refs/heads/main"},
     }
+    if event_type == "workflow_run":
+        event = {
+            "action": "completed",
+            "repository": event["repository"],
+            "workflow_run": {
+                "event": "workflow_dispatch",
+                "path": ".github/workflows/merge_queue_validate.yml",
+                "head_sha": old_abc,
+            },
+        }
+        key = f"merge-queue-validation-wakeup:{original.id}:{original.bound_routing_id}"
+        monkeypatch.setattr(event_log, "DROPPED_EVENTS", frozenset({"github:workflow_run"}))
+        record = AsyncMock()
+        monkeypatch.setattr(event_log.EventLog, "record_once", record)
+        with monkeypatch.context() as denied:
+            denied.setattr(common, "ALLOWED_GITHUB_ORGS", frozenset())
+            denied.setattr(common, "ALLOWED_GITHUB_REPOS", frozenset({"acme/other"}))
+            await deliver_github_event(denied, event_type, event)
+            assert await jobs.get(key) is None
+        other_workflow = {
+            **event,
+            "workflow_run": {**event["workflow_run"], "path": ".github/workflows/ci.yml"},
+        }
+        await deliver_github_event(monkeypatch, event_type, other_workflow)
+        assert await jobs.get(key) is None
+    else:
+        key = f"merge-queue-native-wakeup:{original.id}:{original.bound_routing_id}"
     for _ in range(2):
-        delivered = await deliver_github_event(monkeypatch, "merge_group", event)
-        assert delivered.work == ("wake_merge_queue",)
-    job = await jobs.get(f"merge-queue-native-wakeup:{original.id}:{original.bound_routing_id}")
+        delivered = await deliver_github_event(monkeypatch, event_type, event)
+        if event_type == "workflow_run":
+            assert not delivered.facts.allowed
+            record.assert_not_awaited()
+        else:
+            assert delivered.work == ("wake_merge_queue",)
+    job = await jobs.get(key)
     assert job is not None and runtime.RUNTIME is not None
     await runtime.RUNTIME.reconcile(QueueJob.model_validate(job.payload))
     current = await MergeQueue.load(original.id, original.bound_routing_id)
@@ -1477,13 +1516,23 @@ async def test_queue_dashboard_authorization(
 
 
 def native_snapshot(
-    numbers: tuple[int, ...] = (1, 2, 3), *, main: str = "a" * 40, age: int = 90
+    numbers: tuple[int, ...] = (1, 2, 3),
+    *,
+    main: str = "a" * 40,
+    age: int = 90,
+    built: int | None = None,
+    stale: int | None = None,
 ) -> NativeQueueSnapshot:
     from tests.merge_queue.test_queue_controller import native_response
 
     response = native_response(numbers, main)
-    for entry in response["mergeQueue"]["entries"]["nodes"]:
+    for position, entry in enumerate(response["mergeQueue"]["entries"]["nodes"]):
         entry["enqueuedAt"] = (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
+        if built is not None and position >= built:
+            entry["state"], entry["headCommit"] = "QUEUED", None
+        elif stale is not None and position == stale:
+            entry["baseCommit"] = {"oid": "c" * 40}
+            entry["headCommit"]["parents"]["nodes"][0] = {"oid": "c" * 40}
     return NativeQueueSnapshot.model_validate(response)
 
 
@@ -1504,12 +1553,53 @@ async def enable_native_validation(
     return policy, await claim(queue), operator
 
 
-async def test_expired_batch_without_attempts_makes_way_for_a_new_batch(queue):
+async def test_native_validation_recovers_after_pause_before_dispatch(queue):
+    policy, lease, operator = await enable_native_validation(queue)
+    policy = policy.model_copy(
+        update={
+            "validation": ValidationPolicy(dispatch_actor_id=123, deadline_seconds=900),
+            "max_attempts": 1,
+        }
+    )
+    snapshot = native_snapshot()
+    kwargs = {"policy": policy, "trust": "trusted-policy"}
+    work = await queue.prepare_native_validation(snapshot, 1200, lease, **kwargs)
+    assert work is not None and work.dispatch
+
+    await queue.set_paused(True, actor=operator.id)
+    with pytest.raises(LeaseLost, match="Native dispatch no longer owns a live attempt"):
+        await queue.record_native_dispatch(work, lease)
+    await queue.set_paused(False, actor=operator.id)
+
+    resumed = await queue.prepare_native_validation(snapshot, 1200, lease, **kwargs)
+    assert resumed is not None and not resumed.dispatch
+    assert resumed.attempt.id == work.attempt.id
+    assert not await queue.retire_missing_native_run(resumed, lease)
+    async with postgres.session() as session:
+        await session.execute(
+            update(Attempt)
+            .where(Attempt.id == resumed.attempt.id)
+            .values(created_at=func.clock_timestamp() - timedelta(minutes=6))
+        )
+    assert await queue.retire_missing_native_run(resumed, lease)
+
+    replacement = await queue.prepare_native_validation(snapshot, 1200, lease, **kwargs)
+    assert replacement is not None and replacement.dispatch
+    assert replacement.batch.id == work.batch.id
+    assert replacement.attempt.id != work.attempt.id
+    history = await queue.history(work.batch.id)
+    assert [attempt.state for attempt in history.attempts] == ["cancelled", "running"]
+    assert history.batch.deadline == work.batch.deadline
+    assert history.batch.max_attempts - len(history.attempts) == 0
+
+
+@pytest.mark.parametrize("raced", ["discard_undispatched_attempt", "retire_outdated_run_attempt"])
+async def test_expired_batch_without_spent_attempts_makes_way_for_a_new_batch(queue, raced):
     policy, lease, _ = await enable_native_validation(queue)
     snapshot = native_snapshot((1, 2, 3, 4, 5, 6))
     kwargs = {"policy": policy, "trust": "trusted-policy", "allow_main_advance": True}
     work = await queue.prepare_native_validation(snapshot, 600, lease, **kwargs)
-    assert work is not None and await queue.discard_undispatched_attempt(work, lease)
+    assert work is not None and await getattr(queue, raced)(work, lease)
     async with postgres.session() as session:
         await session.execute(
             update(Batch)
@@ -1522,6 +1612,38 @@ async def test_expired_batch_without_attempts_makes_way_for_a_new_batch(queue):
     fresh = await queue.prepare_native_validation(snapshot, 600, lease, **kwargs)
     assert fresh is not None and fresh.dispatch
     assert fresh.batch.id != work.batch.id and fresh.attempt.number == 1
+
+
+async def test_native_batch_waits_for_github_to_build_entries_after_a_landing(queue):
+    policy, lease, _ = await enable_native_validation(queue)
+    kwargs = {"policy": policy, "trust": "trusted-policy"}
+    async with postgres.session() as session:
+        landed = Batch(
+            queue_id=queue.id,
+            request_key="landed",
+            base_sha="b" * 40,
+            policy={},
+            deadline=func.clock_timestamp(),
+            max_attempts=1,
+            max_plans=0,
+            state="landed",
+            finished_at=func.clock_timestamp(),
+        )
+        session.add(landed)
+    building = native_snapshot((1, 2, 3), built=2)
+    assert await queue.prepare_native_validation(building, 600, lease, **kwargs) is None
+    on_old_chain = native_snapshot((1, 2, 3), stale=2)
+    assert await queue.prepare_native_validation(on_old_chain, 600, lease, **kwargs) is None
+    async with postgres.session() as session:
+        await session.execute(
+            update(Batch)
+            .where(Batch.id == landed.id)
+            .values(finished_at=func.clock_timestamp() - timedelta(minutes=4))
+        )
+    work = await queue.prepare_native_validation(building, 600, lease, **kwargs)
+    assert work is not None
+    selection = NativeSelection.model_validate(work.batch.candidate)
+    assert [entry.pull.number for entry in selection.entries] == [1, 2]
 
 
 async def test_native_selection_survives_restart_and_recovers_ac_before_def(queue):
@@ -1888,10 +2010,14 @@ async def test_native_success_cannot_authorize_stale_or_paused_work(queue, fault
         "slow_dispatch",
         "dispatch_tuning",
         "dispatch_response_lost",
+        "dispatch_run_missing",
+        "dispatch_missing_budget",
+        "dispatch_replacement_expires",
         "dispatch_policy_mismatch",
         "rejected_dispatch_cleanup",
         "dispatch_raced_main",
         "dispatch_raced_dequeue",
+        "dispatch_run_raced_main",
         "report_policy_mismatch",
         "policy_discovery",
         "policy_requires_recovery",
@@ -1924,8 +2050,10 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
     from openswe.merge_queue.native import NativeQueueRuntime
     from openswe.merge_queue.validation_contract import ValidationRequest
 
-    policy, lease, _ = await enable_native_validation(queue)
+    policy, lease, operator = await enable_native_validation(queue)
     await queue.release(lease)
+    if fault == "dispatch_missing_budget":
+        policy = policy.model_copy(update={"max_attempts": 1, "max_batch_size": 1})
     config = QueueConfiguration(
         routing_id=queue.bound_routing_id,
         repository="acme/widgets",
@@ -1947,6 +2075,10 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
         "policy_revokes_main_advance",
         "dispatch_raced_main",
         "dispatch_raced_dequeue",
+        "dispatch_run_raced_main",
+        "dispatch_run_missing",
+        "dispatch_missing_budget",
+        "dispatch_replacement_expires",
     }:
         config = config.model_copy(update={"allow_main_advance": True})
     if fault == "protected_main":
@@ -1992,7 +2124,7 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
         ]
     )
     sent: list[httpx2.Request] = []
-    report_status = 502
+    report_status = 204 if fault == "dispatch_replacement_expires" else 502
     policy_revision = 2
     tuned = config.model_copy(update={"policy": policy.model_copy(update={"max_batch_size": 2})})
 
@@ -2044,15 +2176,21 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
             assert body["dispatch_body"].encode() in {
                 item.content for item in sent if item.url.path.endswith("/dispatch")
             }
-            if (
-                fault == "rejected_dispatch_cleanup"
-                and body["dispatch_body"].encode() == sent[0].content
-            ):
-                return httpx2.Response(409)
+            if body["dispatch_body"].encode() == sent[0].content:
+                if fault == "rejected_dispatch_cleanup":
+                    return httpx2.Response(409)
+                if fault == "dispatch_replacement_expires":
+                    return httpx2.Response(204 if body["state"] == "cancelled" else 409)
             if body["state"] in {"recovering", "cancelled"}:
                 return httpx2.Response(report_status)
             if body["state"] == "success":
                 return httpx2.Response(report_status)
+            if (
+                fault == "main_advance"
+                and body["state"] == "in_progress"
+                and (body.get("acceptance") or {}).get("base_sha") == "e" * 40
+            ):
+                return httpx2.Response(409)
         elif fault == "rejected_dispatch_cleanup" and len(sent) == 1:
             return httpx2.Response(409)
         elif fault == "dispatch_raced_main" and len(sent) == 1:
@@ -2066,7 +2204,16 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
             await asyncio.sleep(6)
         elif fault == "dispatch_tuning":
             await save_configuration(tuned)
-        elif fault == "dispatch_response_lost":
+        elif (
+            fault
+            in {
+                "dispatch_response_lost",
+                "dispatch_run_missing",
+                "dispatch_missing_budget",
+                "dispatch_replacement_expires",
+            }
+            and len(sent) == 1
+        ):
             raise httpx2.ReadTimeout("Dispatch response lost", request=request)
         return httpx2.Response(204)
 
@@ -2119,7 +2266,12 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
             await reconcile()
         config = tuned
         assert len(sent) == 1
-    elif fault == "dispatch_response_lost":
+    elif fault in {
+        "dispatch_response_lost",
+        "dispatch_run_missing",
+        "dispatch_missing_budget",
+        "dispatch_replacement_expires",
+    }:
         with pytest.raises(httpx2.ReadTimeout):
             await reconcile()
     elif fault == "report_policy_mismatch":
@@ -2127,8 +2279,28 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
             await reconcile()
     elif fault == "dispatch_policy_mismatch":
         await reconcile()
+        deferred = ValidationRequest.model_validate(json.loads(sent[0].content)["contract"])
+        async with postgres.session() as session:
+            await session.execute(
+                update(Attempt)
+                .where(Attempt.id == deferred.attempt_id)
+                .values(created_at=func.clock_timestamp() - timedelta(minutes=6))
+            )
+            await session.execute(
+                update(Evidence)
+                .where(
+                    Evidence.attempt_id == deferred.attempt_id, Evidence.key == "native-dispatch"
+                )
+                .values(
+                    reference={"sent_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat()}
+                )
+            )
         await reconcile()
         assert sent[0].content == sent[1].content
+        with patch.object(repo, "validation_runs", new=AsyncMock(return_value=())):
+            await reconcile()
+        history = await queue.history(deferred.batch_id)
+        assert [a.state for a in history.attempts] == ["running"]
     else:
         await reconcile()
     if fault == "policy_discovery":
@@ -2161,6 +2333,121 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
         assert retried.batch_id == raced.batch_id and retried.candidate_sha != raced.candidate_sha
         assert history.batch.deadline == deadline
         assert [attempt.number for attempt in history.attempts] == [1]
+    lost: ValidationRequest | None = None
+    if fault in {"dispatch_run_missing", "dispatch_missing_budget", "dispatch_replacement_expires"}:
+        lost = ValidationRequest.model_validate(json.loads(sent[0].content)["contract"])
+        original_deadline = (await queue.history(lost.batch_id)).batch.deadline
+        repo.validation_runs = AsyncMock(return_value=())
+        repo.native_queue.return_value = native_snapshot((1, 2, 3, 4, 5, 6), main="d" * 40)
+        repo.merge_base = AsyncMock(side_effect=lambda base, head: base)
+        await reconcile()
+        assert [a.state for a in (await queue.history(lost.batch_id)).attempts] == ["running"]
+        async with postgres.session() as session:
+            await session.execute(
+                update(Evidence)
+                .where(Evidence.attempt_id == lost.attempt_id, Evidence.key == "native-dispatch")
+                .values(
+                    reference={"sent_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat()}
+                )
+            )
+        await reconcile()
+        assert [a.state for a in (await queue.history(lost.batch_id)).attempts] == ["cancelled"]
+        await reconcile()
+        dispatches = [r for r in sent if r.url.path.endswith("/dispatch")]
+        assert len(dispatches) == 2
+        replacement = ValidationRequest.model_validate(
+            json.loads(dispatches[-1].content)["contract"]
+        )
+        assert replacement.batch_id == lost.batch_id and replacement.attempt_id != lost.attempt_id
+        assert replacement.workflow_sha == "d" * 40
+        assert (await queue.history(lost.batch_id)).batch.deadline == original_deadline
+        if fault == "dispatch_missing_budget":
+            async with postgres.session() as session:
+                await session.execute(
+                    update(Evidence)
+                    .where(
+                        Evidence.attempt_id == replacement.attempt_id,
+                        Evidence.key == "native-dispatch",
+                    )
+                    .values(
+                        reference={
+                            "sent_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat()
+                        }
+                    )
+                )
+            await reconcile()
+            await reconcile()
+            assert len([r for r in sent if r.url.path.endswith("/dispatch")]) == 2
+            assert [a.state for a in (await queue.history(lost.batch_id)).attempts] == [
+                "cancelled",
+                "failed",
+            ]
+            return
+        if fault == "dispatch_replacement_expires":
+            assert any(
+                json.loads(r.content)["state"] == "in_progress"
+                and json.loads(r.content)["dispatch_body"] == dispatches[-1].content.decode()
+                for r in sent
+                if r.url.path.endswith("/check-reports")
+            )
+            await queue.set_paused(True, actor=operator.id)
+            async with postgres.session() as session:
+                await session.execute(
+                    update(Batch)
+                    .where(Batch.id == lost.batch_id)
+                    .values(deadline=func.clock_timestamp() - timedelta(seconds=1))
+                )
+            await reconcile()
+            await reconcile()
+            history = await queue.history(lost.batch_id)
+            assert {e.attempt_id for e in history.evidence if e.key == "check-cancelled"} == {
+                lost.attempt_id,
+                replacement.attempt_id,
+            }
+            cancelled = [
+                json.loads(json.loads(r.content)["dispatch_body"])["contract"]["attempt_id"]
+                for r in sent
+                if r.url.path.endswith("/check-reports")
+                and json.loads(r.content)["state"] == "cancelled"
+            ]
+            assert cancelled == [str(lost.attempt_id), str(replacement.attempt_id)]
+            return
+    if fault == "dispatch_run_raced_main":
+        raced = ValidationRequest.model_validate(json.loads(sent[0].content)["contract"])
+        stale = ValidationRun(
+            id=41,
+            actor_id=123,
+            triggering_actor_id=123,
+            repository=raced.repository,
+            head_repository=raced.repository,
+            head_branch="main",
+            head_sha="d" * 40,
+            path=".github/workflows/merge_queue_validate.yml",
+            event="workflow_dispatch",
+            display_title=raced.title,
+            run_attempt=1,
+            status="completed",
+            conclusion="failure",
+        )
+        repo.validation_runs = AsyncMock(return_value=(stale,))
+        repo.validation_run = AsyncMock(return_value=stale)
+        repo.native_queue.return_value = native_snapshot((1, 2, 3, 4, 5, 6), main="d" * 40)
+        repo.merge_base = AsyncMock(side_effect=lambda base, head: base)
+        budget = (await queue.history(raced.batch_id)).batch.max_attempts
+        await reconcile()
+        assert [a.state for a in (await queue.history(raced.batch_id)).attempts] == ["cancelled"]
+        await reconcile()
+        retry = [r for r in sent if r.url.path.endswith("/dispatch")][-1]
+        retried = ValidationRequest.model_validate(json.loads(retry.content)["contract"])
+        assert retried.batch_id == raced.batch_id and retried.workflow_sha == "d" * 40
+        history = await queue.history(raced.batch_id)
+        assert history.batch.max_attempts - len(history.attempts) == budget - 1
+        assert any(
+            json.loads(r.content)["state"] == "cancelled"
+            and json.loads(r.content)["dispatch_body"] == sent[0].content.decode()
+            for r in sent
+            if r.url.path.endswith("/check-reports")
+        )
     if fault == "rejected_dispatch_cleanup":
         rejected = ValidationRequest.model_validate(json.loads(sent[0].content)["contract"])
         # Older rejected attempts lack the marker that suppresses receipt-less cleanup.
@@ -2189,7 +2476,11 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
         status="completed",
         conclusion="success",
     )
-    repo.validation_runs = AsyncMock(return_value=(run,))
+    repo.validation_runs = AsyncMock(
+        return_value=(run.model_copy(update={"id": 41, "display_title": lost.title}), run)
+        if lost is not None
+        else (run,)
+    )
     repo.validation_run = AsyncMock(return_value=run)
     repo.validation_jobs = AsyncMock(
         return_value=tuple(
@@ -2328,6 +2619,8 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
             "rejected_dispatch_cleanup",
             "dispatch_raced_main",
             "dispatch_raced_dequeue",
+            "dispatch_run_raced_main",
+            "dispatch_run_missing",
         }
         else 1
     )
@@ -2344,7 +2637,9 @@ async def test_native_runtime_recovers_publication_without_revoking_verified_suc
         assert original["acceptance"]["base_sha"] == "d" * 40
         repo.native_queue.return_value = native_snapshot((1, 2, 3, 4, 5, 6), main="e" * 40)
         await reconcile()
-        accepted = json.loads(sent[-1].content)["acceptance"]
+        report = json.loads(sent[-1].content)
+        assert report["state"] == "success"
+        accepted = report["acceptance"]
         assert accepted["base_sha"] == "e" * 40
         assert accepted["candidate_sha"] != original["acceptance"]["candidate_sha"]
         assert len([r for r in sent if r.url.path.endswith("/dispatch")]) == 1
@@ -2870,8 +3165,13 @@ class TestNativeRecovery:
         bind: bool = True,
         allow_main_advance: bool = False,
         rerunnable: bool = False,
+        coverage: bool = False,
     ) -> tuple[QueuePolicy, Lease, User, NativeQueueSnapshot, NativeWork, RecoveryProposal]:
         policy, lease, operator = await enable_native_validation(queue)
+        if coverage:
+            policy = policy.model_copy(
+                update={"validation": ValidationPolicy(dispatch_actor_id=123, suite="services")}
+            )
         snapshot = native_snapshot((1, 2, 3, 4, 5, 6))
         work = await queue.prepare_native_validation(
             snapshot,
@@ -2901,6 +3201,35 @@ class TestNativeRecovery:
             reason="Transient runner failure",
         )
         return policy, lease, operator, snapshot, work, proposal
+
+    async def test_expired_batch_does_not_replace_a_refunded_missing_run(self, queue):
+        policy, lease, _, snapshot, first, retry = await self.failed(queue)
+        async with postgres.session() as session:
+            await session.execute(
+                update(Batch).where(Batch.id == first.batch.id).values(max_attempts=2)
+            )
+        await queue.decide_native_recovery(
+            retry, "recovery-thread", snapshot, lease, trust="trusted-policy"
+        )
+        kwargs = {"policy": policy, "trust": "trusted-policy"}
+        missing = await queue.prepare_native_validation(snapshot, 600, lease, **kwargs)
+        assert missing is not None and missing.dispatch and missing.attempt.number == 2
+        await queue.record_evidence(
+            missing.attempt.id,
+            "native-dispatch",
+            {"sent_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat()},
+            lease,
+        )
+        assert await queue.retire_missing_native_run(missing, lease)
+        async with postgres.session() as session:
+            await session.execute(
+                update(Batch)
+                .where(Batch.id == first.batch.id)
+                .values(deadline=func.clock_timestamp() - timedelta(seconds=1))
+            )
+        assert await queue.prepare_native_validation(snapshot, 600, lease, **kwargs) is None
+        history = await queue.history(first.batch.id)
+        assert [a.state for a in history.attempts] == ["failed", "cancelled"]
 
     async def test_quarantine_preflight_requires_remaining_decision_budget(self, queue):
         _, lease, _, snapshot, work, retry = await self.failed(queue)
@@ -2996,11 +3325,39 @@ class TestNativeRecovery:
 
     @pytest.mark.parametrize("main_advanced", [False, True])
     async def test_retry_is_fresh_idempotent_and_keeps_budgets(self, queue, main_advanced):
-        policy, lease, _, snapshot, work, proposal = await self.failed(
-            queue, allow_main_advance=main_advanced
+        from openswe.jobs import queue as jobs
+
+        policy, lease, operator, snapshot, work, proposal = await self.failed(
+            queue, bind=not main_advanced, allow_main_advance=main_advanced
         )
+        thread_id = "recovery-thread"
         if main_advanced:
+            settings = RecoverySettings(channel_id="C123456", operator_id=operator.id)
+            state = await queue.ensure_recovery_thread(work.batch.id, settings, lease)
+            thread_id = state.thread_id
+            service = QueueRecovery(Mock(recovery=settings), queue)
+            history = await queue.history(work.batch.id)
+            await queue.update_recovery_thread(
+                work.batch.id,
+                state.model_copy(update={"delivered": await service.fingerprint(history)}),
+                lease,
+            )
+            await service.schedule(work.batch.id, minutes=5)
             snapshot = native_snapshot((1, 2, 3, 4, 5, 6), main="d" * 40)
+            incompatible = native_snapshot((1, 3, 4, 5, 6), main=snapshot.main_sha)
+            with pytest.raises(ValueError, match="does not match the current failed candidate"):
+                await queue.decide_native_recovery(
+                    proposal, thread_id, incompatible, lease, trust="trusted-policy"
+                )
+            with pytest.raises(RecoveryMainAdvancePending):
+                await queue.decide_native_recovery(
+                    proposal, thread_id, snapshot, lease, trust="trusted-policy"
+                )
+            with pytest.raises(RecoveryMainAdvancePending):
+                await queue.check_native_retry(
+                    proposal, thread_id, snapshot, lease, trust="trusted-policy"
+                )
+            assert not (await queue.history(work.batch.id)).decisions
         assert (
             await queue.prepare_native_validation(
                 snapshot,
@@ -3014,8 +3371,12 @@ class TestNativeRecovery:
             )
             is None
         )
+        if main_advanced:
+            await service.reconcile(lease)
+            wakeup = await jobs.get(f"{RECOVERY_JOB}:{work.batch.id}")
+            assert wakeup is not None and wakeup.due_at <= datetime.now(UTC)
         saved = await queue.decide_native_recovery(
-            proposal, "recovery-thread", snapshot, lease, trust="trusted-policy"
+            proposal, thread_id, snapshot, lease, trust="trusted-policy"
         )
         with pytest.raises(ValueError, match="bound-thread"):
             await queue.record_plan(work.batch.id, "forged", saved.model_dump(mode="json"), lease)
@@ -3041,7 +3402,7 @@ class TestNativeRecovery:
         assert retry.batch.max_plans == work.batch.max_plans
         assert (
             await restarted.decide_native_recovery(
-                proposal, "recovery-thread", snapshot, lease, trust="trusted-policy"
+                proposal, thread_id, snapshot, lease, trust="trusted-policy"
             )
             == saved
         )
@@ -3050,7 +3411,7 @@ class TestNativeRecovery:
         with pytest.raises(ValueError, match="different input"):
             await restarted.decide_native_recovery(
                 proposal.model_copy(update={"reason": "changed"}),
-                "recovery-thread",
+                thread_id,
                 snapshot,
                 lease,
                 trust="trusted-policy",
@@ -3058,7 +3419,7 @@ class TestNativeRecovery:
         with pytest.raises(ValueError, match="current failed"):
             await restarted.decide_native_recovery(
                 proposal.model_copy(update={"request_key": uuid7()}),
-                "recovery-thread",
+                thread_id,
                 snapshot,
                 lease,
                 trust="trusted-policy",
@@ -3195,6 +3556,10 @@ class TestNativeRecovery:
             assert greenlit.test_exception is not None
             return
         if outcome == "failed_again":
+            service = QueueRecovery(Mock(), restarted)
+            delivered = await service.fingerprint(history)
+            history.batch.policy = {**history.batch.policy, "recovery_main_sha": "d" * 40}
+            assert await service.fingerprint(history) != delivered
             await restarted.decide_native_recovery(
                 proposal.model_copy(update={"request_key": uuid7()}),
                 "recovery-thread",
@@ -3426,6 +3791,7 @@ class TestNativeRecovery:
                 check_app_id=456,
                 allow_main_advance=advancing,
                 workflow_digest=None,
+                recovery=None,
             ),
             dispatcher=gateway,
         )
@@ -3607,10 +3973,20 @@ class TestNativeRecovery:
 
     @pytest.mark.parametrize(
         "outcome",
-        ["removed", "still_present", "deadline", "requeued", "survivor_changed", "timeout"],
+        [
+            "removed",
+            "still_present",
+            "deadline",
+            "requeued",
+            "requeued_inside",
+            "survivor_changed",
+            "timeout",
+        ],
     )
     async def test_crashed_deferral_reconciles_without_removing_twice(self, queue, outcome):
-        policy, lease, _, snapshot, work, proposal = await self.failed(queue)
+        policy, lease, _, snapshot, work, proposal = await self.failed(
+            queue, coverage=outcome == "removed", allow_main_advance=outcome == "removed"
+        )
         proposal = proposal.model_copy(
             update={
                 "action": "defer",
@@ -3624,11 +4000,13 @@ class TestNativeRecovery:
         after = native_snapshot((1, 3, 4, 5, 6))
         if outcome in {"still_present", "deadline"}:
             after = snapshot
-        elif outcome == "requeued":
-            after = native_snapshot((1, 3, 4, 5, 6, 2))
+        elif outcome.startswith("requeued"):
+            numbers = (1, 3, 4, 5, 6, 2) if outcome == "requeued" else (1, 2, 3, 4, 5, 6)
+            after = native_snapshot(numbers)
             assert after.queue is not None
             nodes = list(after.queue.entries.nodes)
-            nodes[-1] = nodes[-1].model_copy(update={"id": "new-entry-2"})
+            index = numbers.index(2)
+            nodes[index] = nodes[index].model_copy(update={"id": "new-entry-2"})
             after = after.model_copy(
                 update={
                     "queue": after.queue.model_copy(
@@ -3685,14 +4063,37 @@ class TestNativeRecovery:
         status = history.decisions[0].plan["status"]
         if outcome == "removed":
             assert status == "applied"
-            replacement = await restarted.prepare_native_validation(
-                after, 600, lease, policy=policy, trust="trusted-policy"
+            runner.config = Mock(
+                spec=QueueConfiguration,
+                native_trust="trusted-policy",
+                policy=policy,
+                sync_workflow_policy=False,
+                allow_main_advance=True,
+                allow_test_exceptions=True,
+                workflow_digest=None,
+                recovery=None,
             )
-            assert replacement is not None and replacement.dispatch
-            assert replacement.batch.id == work.batch.id
+            runner.dispatcher = Mock(spec=DispatchGateway)
+            runner.dispatcher.dispatch.side_effect = [DispatchRejected(503), None]
+            runner._timeout = AsyncMock(return_value=600)
+            repo.validation_source_digest = AsyncMock(return_value="digest")
+            repo.merge_base = AsyncMock(return_value=snapshot.main_sha)
+            after = native_snapshot((1, 3, 4, 5, 6), main="d" * 40)
+            await runner._validate(restarted, repo, after, lease)
+            await runner._validate(restarted, repo, after, lease)
+            coverage, full = (call.args[0] for call in runner.dispatcher.dispatch.await_args_list)
+            assert coverage.coverage_source_attempt_id == work.attempt.id
+            assert full == coverage.model_copy(update={"coverage_source_attempt_id": None})
+            replacement = (await restarted.native_validation_history(lease))[0]
+            assert replacement.request == full
             assert replacement.batch.deadline == work.batch.deadline
-            assert replacement.request.candidate_sha == list(after.candidates)[1]
-            assert replacement.request.attempt_id != work.request.attempt_id
+            history = await restarted.history(work.batch.id)
+            assert next(
+                row.reference for row in history.evidence if row.key == "coverage-refused"
+            ) == {
+                "status": 503,
+                "request": coverage.model_dump(mode="json"),
+            }
             await restarted.finish_native_validation(
                 replacement, {"error": "second failure"}, lease, succeeded=False
             )
@@ -3708,15 +4109,23 @@ class TestNativeRecovery:
                 second, "recovery-thread", after, lease, trust="trusted-policy"
             )
             await restarted.start_native_deferral(decision, after, lease)
-            remaining = native_snapshot((1, 4, 5, 6))
+            remaining = native_snapshot((1, 4, 5, 6), main=after.main_sha)
             assert (
                 await restarted.settle_native_deferral(decision, remaining, lease)
             ).status == "applied"
             final = await restarted.prepare_native_validation(
-                remaining, 600, lease, policy=policy, trust="trusted-policy"
+                remaining,
+                600,
+                lease,
+                policy=policy,
+                trust="trusted-policy",
+                allow_main_advance=True,
+                main_advance_from=after.main_sha,
             )
             assert final is not None and final.attempt.number == 3
             assert final.batch.deadline == work.batch.deadline
+        elif outcome == "requeued":
+            assert status == "applied"
         else:
             assert status == "escalated"
             assert (await restarted.snapshot(limit=1))[0]
@@ -3940,7 +4349,8 @@ class TestNativeRecovery:
             )
         restarted = await MergeQueue.load(queue.id, queue.bound_routing_id)
         assert restarted is not None
-        service = QueueRecovery(Mock(recovery=settings), restarted)
+        enabled = settings.model_copy(update={"repair_conflicts": True})
+        service = QueueRecovery(Mock(recovery=enabled), restarted)
         history = await restarted.history(work.batch.id)
         state = state.model_copy(
             update={
@@ -3956,6 +4366,8 @@ class TestNativeRecovery:
         await service.reconcile(lease)
         repeated = await jobs.get(f"{RECOVERY_JOB}:{work.batch.id}")
         assert repeated is not None and repeated.id == first.id and repeated.due_at == first.due_at
+
+        assert await restarted.ensure_recovery_thread(work.batch.id, enabled, lease) == state
 
     async def test_requested_followup_survives_state_change_delivery(self, queue, monkeypatch):
         from openswe.jobs import queue as jobs
@@ -4081,6 +4493,8 @@ async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
         ),
         baseRefName="lower-pr" if state == "stack" else "main",
     )
+    if state == "CONFLICTING":
+        entry["pullRequest"]["timelineItems"] = {"nodes": [{"id": "exact-enqueue"}]}
     snapshot = NativeQueueSnapshot.model_validate(response)
     repo = Mock(spec=RepoClient)
     repo.native_queue.return_value = snapshot
@@ -4121,6 +4535,16 @@ async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
         await worker.reconcile(payload)
     gateway.remove_conflict.assert_not_called()
     await queue.release(lease)
+    if reason == "conflict":
+        gateway.remove_conflict.side_effect = [TimeoutError, ConflictRemovalResult(removed=None)]
+        with pytest.raises(TimeoutError):
+            await worker.reconcile(payload)
+        await queue.set_paused(True, actor=operator.id)
+        retry = QueueJob.model_validate((await jobs.get(key)).payload)
+        assert retry.enqueue_event_id == "exact-enqueue"
+        await worker.reconcile(retry)
+        assert gateway.remove_conflict.call_args.args[0].receipt_only
+        return
     await worker.reconcile(payload)
     gateway.remove_conflict.assert_awaited_once_with(payload.conflict)
     await queue.set_paused(True, actor=operator.id)

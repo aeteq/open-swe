@@ -13,7 +13,15 @@ from openswe.human_review import offer as review_offer
 from openswe.human_review import slack as human_review
 from openswe.human_review.posted import watch_post
 from openswe.routing.store import is_listening_channel
-from openswe.slack import app_modals, mda_forwarding, retry, suggested_actions, workflow_approval
+from openswe.slack import (
+    app_modals,
+    mda_forwarding,
+    pr_handoff,
+    retry,
+    suggested_actions,
+    thread_reply,
+    workflow_approval,
+)
 from openswe.slack import webhook as service
 from openswe.slack.allowed_bots import resolve_allowed_slack_bot
 from openswe.slack.ask import (
@@ -241,7 +249,9 @@ async def _retry_channel_verification(envelope: SlackEventEnvelope) -> bool:
     channel_id = event.resolve_channel_id()
     if event.channel_type == "im":
         return True
-    if await is_listening_channel(channel_id):
+    if await is_listening_channel(channel_id) or await User.personally_listens_in(
+        event.user, channel_id
+    ):
         return True
     return bool(event.thread_ts) and await allow_solo_thread_followup(
         channel_id=channel_id,
@@ -546,7 +556,14 @@ class SlackEventsDelivery:
                 return ignored("No user-visible message changes")
 
         in_dm_channel = event.channel_type == "im" or is_dm_channel(channel_context)
-        listening_channel = not in_dm_channel and await is_listening_channel(channel_id)
+        listening_channel = not in_dm_channel and (
+            await is_listening_channel(channel_id)
+            or (
+                not event.is_from_bot
+                and not updated_message.is_from_bot
+                and await User.personally_listens_in(user_id, channel_id)
+            )
+        )
         in_listening_channel = (
             listening_channel
             and event.type == "message"
@@ -609,6 +626,7 @@ class SlackEventsDelivery:
         if (
             not in_dm_channel
             and allowed_bot is None
+            and not explicit_mention
             and leading_mention
             and leading_mention.group(1) != bot_user_id
         ):
@@ -1077,6 +1095,28 @@ async def act_on_interaction(
                 )
                 return ignored("Invalid retry button")
             return await request_retry.queue(interaction, channel_context, background_tasks)
+        if button.type == pr_handoff.BUTTON_TYPE:
+            handoff = pr_handoff.PrHandoff.from_value(button_value or {})
+            if handoff is None:
+                await common.post_slack_ephemeral_message(
+                    channel_id,
+                    user_id,
+                    "This Open draft PR button has expired. Ask Robin in this thread to open it.",
+                    thread_ts=reply_ts or None,
+                )
+                return ignored("Invalid PR handoff button")
+            return await handoff.queue(interaction, channel_context, background_tasks)
+        if button.type == thread_reply.BUTTON_TYPE:
+            reply = thread_reply.ThreadReply.from_value(button_value or {})
+            if reply is None:
+                await common.post_slack_ephemeral_message(
+                    channel_id,
+                    user_id,
+                    "This reply card has expired. Ask Robin for a new one.",
+                    thread_ts=reply_ts or None,
+                )
+                return ignored("Invalid thread reply button")
+            return await reply.handle(interaction, background_tasks)
         if button.type == expedited_review.BUTTON_TYPE:
             return await expedited_review.handle_button(interaction, button, background_tasks)
         if button.type in {human_review.BUTTON_TYPE, human_review.readiness.BUTTON_TYPE}:
@@ -1123,7 +1163,9 @@ async def act_on_interaction(
             channel_context=channel_context,
             thread_id=thread_id,
         )
-        background_tasks.add_task(_update_selected_option_message, interaction, action, response)
+        background_tasks.add_task(
+            _update_selected_option_message, interaction, action, button.label or response
+        )
         request = SlackRequest(
             channel_id=channel_id,
             channel_context=channel_context,

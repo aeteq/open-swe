@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
 from typing import Protocol, cast
@@ -25,7 +26,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_anthropic import StreamChunkTimeoutError as AnthropicStreamChunkTimeoutError
 from langchain_anthropic.chat_models import AnthropicConnectionError, AnthropicTimeoutError
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.exceptions import ModelRefusalError
+from langchain_core.exceptions import ModelAPIError, ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -34,12 +35,14 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     SystemMessage,
+    ToolCall,
     ToolMessage,
 )
 from langchain_core.outputs import ChatGenerationChunk
-from langchain_core.runnables import RunnableBinding
 from langchain_core.tools import tool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_fireworks import ChatFireworks
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models._client_utils import StreamChunkTimeoutError
@@ -49,16 +52,18 @@ from langchain_openai.chat_models.base import (
     OpenAIStreamServerError,
     OpenAITimeoutError,
 )
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langsmith.run_trees import RunTree
 from pydantic import SecretStr
 from rt.backend import Run, RunContext
-from rt.gateway import RUN_GATEWAY
+from rt.gateway import RUN_GATEWAY, GatewaySignInRequired
 from rt.loop import RunLoop
-from rt.middleware import BackendRunMiddleware, ModelCall, ReportRepliesMiddleware
+from rt.middleware import BackendRunMiddleware, ModelCall, ReportRepliesMiddleware, RunState
 from rt.model_calls import (
     MODEL_OUTAGE_MESSAGE,
-    LooseOpenAIToolsMiddleware,
+    MalformedToolCallError,
+    MalformedToolCallMiddleware,
     ModelCallTimeoutMiddleware,
     OpenAIAttemptTimeoutMiddleware,
     OutputLimitContinuationMiddleware,
@@ -71,7 +76,9 @@ from rt.model_calls import (
 from rt.model_retries import ModelCallTimeoutError, ModelRetriesMiddleware
 from rt.models import ModelSpec, build_model
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
-from rt.run_tools import RunModelCallLimit
+from rt.run_tools import RunModelCallLimit, RunToolsMiddleware
+from rt.search_tools import RobinToolSearchMiddleware
+from rt.tools import STATE_KEY
 from rt.tracing import TurnTrace
 from runtime_api.catalog import (
     Catalog,
@@ -205,6 +212,65 @@ async def test_personal_context_follows_shared_context_without_crossing_conversa
     assert replayed.messages == forwarded.messages
 
 
+async def test_vertex_gets_history_without_ai_studio_thought_signatures() -> None:
+    vertex = ChatGoogleGenerativeAI(
+        model="gemini-4-neon",
+        api_key=SecretStr("test"),
+        vertexai=True,
+        base_url="https://gw/vertex",
+    )
+    ai_studio = ChatGoogleGenerativeAI(model="gemini-4-neon", api_key=SecretStr("test"))
+    old = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "E1"},
+            {"type": "thinking", "thinking": "kept", "signature": "E2"},
+            {"type": "text", "text": "ok", "extras": {"signature": "E3"}},
+            {"type": "function_call_signature", "signature": "E4", "index": 0},
+        ],
+        additional_kwargs={"__gemini_function_call_thought_signatures__": {"a": "E5"}},
+        tool_calls=[{"name": "execute", "args": {}, "id": "a", "type": "tool_call"}],
+        response_metadata={"model_provider": "google_genai"},
+    )
+    marked = AIMessage(
+        content=[{"type": "text", "text": "ok", "extras": {"signature": "AY"}}],
+        response_metadata={"model_provider": "google_genai", "google_backend": "vertex"},
+    )
+    original = deepcopy(old)
+
+    to_vertex = await _forwarded(ReplayableHistoryMiddleware(), [old, marked], vertex)
+    to_ai_studio = await _forwarded(ReplayableHistoryMiddleware(), [old, marked], ai_studio)
+
+    stripped = cast(AIMessage, to_vertex.messages[0])
+    assert stripped.content == [
+        {"type": "thinking", "thinking": "kept"},
+        {"type": "text", "text": "ok", "extras": {}},
+    ]
+    assert stripped.additional_kwargs == {}
+    assert stripped.tool_calls == old.tool_calls
+    assert to_vertex.messages[1] is marked
+    assert to_ai_studio.messages[0] is old
+    assert old == original
+
+
+async def test_vertex_gemini_replies_are_marked() -> None:
+    vertex = ChatGoogleGenerativeAI(
+        model="gemini-4-neon",
+        api_key=SecretStr("test"),
+        vertexai=True,
+        base_url="https://gw/vertex",
+    )
+    reply = AIMessage(content="ok", response_metadata={"model_provider": "google_genai"})
+    request = ModelRequest(
+        model=vertex, messages=[HumanMessage("hi")], state=cast(AgentState, {"messages": []})
+    )
+
+    response = await ReplayableHistoryMiddleware().awrap_model_call(
+        request, AsyncMock(return_value=ModelResponse(result=[reply]))
+    )
+
+    assert cast(AIMessage, response.result[0]).response_metadata["google_backend"] == "vertex"
+
+
 async def test_unreplayable_thinking_blocks_are_dropped_only_for_anthropic() -> None:
     gemini = AIMessage(
         content=[
@@ -314,68 +380,6 @@ async def test_openai_xai_replay_drops_cross_provider_reasoning() -> None:
     ]
     assert "rs_grok" not in openai_ids
     assert "rs_gpt" in openai_ids
-
-
-@tool
-def _list_pods(namespace: str) -> str:
-    """List pods."""
-    return namespace
-
-
-async def _settings(model: BaseChatModel, *, tools: bool = True) -> dict[str, object]:
-    request = ModelRequest(
-        model=model,
-        messages=[HumanMessage("list the pods")],
-        state=cast(AgentState, {"messages": []}),
-        tools=[_list_pods] if tools else [],
-        model_settings={"parallel_tool_calls": True},
-    )
-    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="ok")]))
-    await LooseOpenAIToolsMiddleware().awrap_model_call(request, handler)
-    assert handler.await_args is not None
-    return handler.await_args.args[0].model_settings
-
-
-@pytest.mark.parametrize(
-    "base_url", [None, "https://api.openai.com/v1", "https://gateway.smith.langchain.com/openai/v1"]
-)
-async def test_openai_gets_the_runs_tools_with_strict_off(base_url: str | None) -> None:
-    model = ChatOpenAI(
-        model="gpt-6.1-sol", api_key=SecretStr("test"), base_url=base_url, use_responses_api=True
-    )
-
-    settings = await _settings(cast(BaseChatModel, model.bind(temperature=0)))
-
-    assert settings == {"parallel_tool_calls": True, "strict": False}
-    bound = cast(RunnableBinding, model.bind_tools([_list_pods], strict=False))
-    payload = model._get_request_payload([HumanMessage("hi")], **bound.kwargs)
-    assert [t["strict"] for t in payload["tools"]] == [False]
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        ChatOpenAI(
-            model="grok-4.7",
-            api_key=SecretStr("test"),
-            base_url="https://gateway.smith.langchain.com/xai/v1",
-            use_responses_api=True,
-        ),
-        ChatOpenAI(
-            model="some-model",
-            api_key=SecretStr("test"),
-            base_url="https://gateway.smith.langchain.com/baseten/v1",
-        ),
-        _ANTHROPIC,
-        _FIREWORKS,
-    ],
-)
-async def test_other_providers_keep_their_tool_settings(model: BaseChatModel) -> None:
-    assert await _settings(model) == {"parallel_tool_calls": True}
-
-
-async def test_an_openai_call_without_tools_is_unchanged() -> None:
-    assert await _settings(_OPENAI, tools=False) == {"parallel_tool_calls": True}
 
 
 async def test_fireworks_replay_drops_the_legacy_function_call() -> None:
@@ -506,6 +510,427 @@ async def test_model_timeout_retry_policy(
     assert models == [model] * attempts
 
 
+_STREAMED_OPENAI = ChatOpenAI(
+    model="gpt-6.2-sol",
+    api_key=SecretStr("test"),
+    max_retries=0,
+    streaming=True,
+    use_responses_api=True,
+    output_version="responses/v1",
+)
+_STREAMED: dict[str, AIMessageChunk] = {
+    "text": AIMessageChunk(content=[{"type": "text", "text": "more", "index": 0}]),
+    "reasoning": AIMessageChunk(
+        content=[
+            {
+                "type": "reasoning",
+                "summary": [{"index": 0, "type": "summary_text", "text": "thinking"}],
+                "index": 0,
+            }
+        ]
+    ),
+    "tool_call": AIMessageChunk(
+        content=[],
+        tool_call_chunks=[{"name": None, "args": '{"a"', "id": None, "index": 0}],
+    ),
+    # What a Responses `in_progress` or empty `content_part.added` event becomes.
+    "empty": AIMessageChunk(content=[]),
+}
+
+
+def _streaming(
+    monkeypatch: pytest.MonkeyPatch, script: Callable[[int], AsyncIterator[str]]
+) -> list[object]:
+    """Stream each OpenAI attempt from ``script`` (called with its attempt number); any
+    other model answers at once. Returns the models called, in order."""
+    models: list[object] = []
+
+    async def stream(
+        self: ChatOpenAI,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: object,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        async for kind in script(len(models)):
+            yield ChatGenerationChunk(message=_STREAMED[kind].model_copy(deep=True))
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", stream)
+    monkeypatch.setattr("rt.model_retries.random.uniform", lambda *args: 0.0)
+    monkeypatch.setattr("rt.model_retries.get_stream_writer", lambda: lambda event: None)
+    return models
+
+
+def _guarded_call(
+    models: list[object], no_output_seconds: float, first_output_seconds: float = 0.6
+) -> Awaitable[ModelResponse]:
+    attempt = OpenAIAttemptTimeoutMiddleware(
+        timeout_seconds=5.0,
+        no_output_seconds=no_output_seconds,
+        first_output_seconds=first_output_seconds,
+    )
+
+    async def provider(request: ModelRequest) -> ModelResponse:
+        models.append(request.model)
+        if request.model is not _STREAMED_OPENAI:
+            return ModelResponse(result=[AIMessage(content="fallback answered")])
+        return ModelResponse(result=[await request.model.ainvoke(request.messages)])
+
+    return call_with_fallback(
+        ModelRequest(model=_STREAMED_OPENAI, messages=[HumanMessage(content="go")]),
+        lambda request: ModelRetriesMiddleware().awrap_model_call(
+            request, lambda retried: attempt.awrap_model_call(retried, provider)
+        ),
+        lambda: _ANTHROPIC,
+        backoff_schedule=(0.0,),
+    )
+
+
+def _cuts(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    """The ``model_attempt_cut`` log fields of every attempt cut, each with its message."""
+    return [
+        {
+            **cast(dict[str, object], record.__dict__["model_attempt_cut"]),
+            "message": record.getMessage(),
+        }
+        for record in caplog.records
+        if "model_attempt_cut" in record.__dict__
+    ]
+
+
+@pytest.mark.parametrize("after", ["empty", "quiet"])
+async def test_a_stream_that_stops_delivering_output_is_retried_then_falls_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, after: str
+) -> None:
+    async def script(_attempt: int) -> AsyncIterator[str]:
+        yield "text"
+        while True:
+            # Events that keep the integration's chunk timeout from firing, or silence.
+            if after == "empty":
+                yield "empty"
+            await asyncio.sleep(0.02)
+
+    models = _streaming(monkeypatch, script)
+
+    with caplog.at_level("WARNING", logger="rt.model_calls"):
+        response = await _guarded_call(models, no_output_seconds=0.15)
+
+    assert response.result[0].content == "fallback answered"
+    # Cut once, retried once on the same model, cut again, then the fallback.
+    assert models == [_STREAMED_OPENAI, _STREAMED_OPENAI, _ANTHROPIC]
+    cuts = _cuts(caplog)
+    assert len(cuts) == 2
+    for cut in cuts:
+        assert cut["reason"] == "no_output"
+        callbacks = cast(dict[str, int], cut["callbacks"])
+        assert callbacks["start"] == 1
+        assert callbacks["text"] == 1
+        assert (callbacks.get("empty", 0) > 0) is (after == "empty")
+        assert cast(float, cut["seconds_since_output"]) >= 0.1
+        message = cast(str, cut["message"])
+        assert message.startswith("OpenAI model attempt cut: reason=no_output ")
+        assert ("callbacks=empty:" in message) is (after == "empty")
+        assert "start:1,text:1 " in message
+
+
+async def test_the_attempt_deadline_still_cuts_a_stream_that_keeps_delivering(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def script(_attempt: int) -> AsyncIterator[str]:
+        while True:
+            yield "text"
+            await asyncio.sleep(0.02)
+
+    _streaming(monkeypatch, script)
+    attempt = OpenAIAttemptTimeoutMiddleware(timeout_seconds=0.2, no_output_seconds=0.15)
+
+    async def provider(request: ModelRequest) -> ModelResponse:
+        return ModelResponse(result=[await request.model.ainvoke(request.messages)])
+
+    with caplog.at_level("WARNING", logger="rt.model_calls"), pytest.raises(ModelCallTimeoutError):
+        await attempt.awrap_model_call(
+            ModelRequest(model=_STREAMED_OPENAI, messages=[HumanMessage(content="go")]), provider
+        )
+    (cut,) = _cuts(caplog)
+    assert cut["reason"] == "deadline"
+    texts = cast(dict[str, int], cut["callbacks"])["text"]
+    assert texts > 1
+    message = cast(str, cut["message"])
+    assert message.startswith("OpenAI model attempt cut: reason=deadline ")
+    assert f"start:1,text:{texts} " in message
+    assert "windows=deadline:0.2s,first_output:" in message
+
+
+async def test_a_slow_first_output_gets_the_longer_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def script(_attempt: int) -> AsyncIterator[str]:
+        # Responses `created`, then prefill and hidden reasoning past the window between
+        # outputs but inside the one for the first.
+        yield "empty"
+        await asyncio.sleep(0.3)
+        yield "text"
+
+    models = _streaming(monkeypatch, script)
+
+    response = await _guarded_call(models, no_output_seconds=0.15, first_output_seconds=0.6)
+
+    assert models == [_STREAMED_OPENAI]
+    assert response.result[0].text == "more"
+
+
+async def test_a_stream_that_never_delivers_output_is_cut_at_the_first_output_window(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def script(_attempt: int) -> AsyncIterator[str]:
+        while True:
+            yield "empty"
+            await asyncio.sleep(0.02)
+
+    models = _streaming(monkeypatch, script)
+
+    with caplog.at_level("WARNING", logger="rt.model_calls"):
+        response = await _guarded_call(models, no_output_seconds=0.15, first_output_seconds=0.3)
+
+    assert response.result[0].content == "fallback answered"
+    assert models == [_STREAMED_OPENAI, _STREAMED_OPENAI, _ANTHROPIC]
+    for cut in _cuts(caplog):
+        assert cut["reason"] == "no_output"
+        assert cut["seconds_since_output"] is None
+        assert " since_output=none " in cast(str, cut["message"])
+        assert cast(float, cut["seconds_since_chunk"]) < 0.15
+        assert cast(float, cut["seconds_elapsed"]) >= 0.25
+
+
+@pytest.mark.parametrize("kind", ["text", "reasoning", "tool_call"])
+async def test_a_slow_stream_that_keeps_delivering_output_is_not_cut(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    async def script(_attempt: int) -> AsyncIterator[str]:
+        # Twice the window in all, never a window without output.
+        for _ in range(6):
+            yield kind
+            yield "empty"
+            await asyncio.sleep(0.05)
+
+    models = _streaming(monkeypatch, script)
+
+    response = await _guarded_call(models, no_output_seconds=0.15)
+
+    assert models == [_STREAMED_OPENAI]
+    reply = response.result[0]
+    assert isinstance(reply, AIMessage)
+    if kind == "tool_call":
+        assert reply.invalid_tool_calls or reply.tool_calls
+    elif kind == "text":
+        assert reply.text == "more" * 6
+
+
+_RESPONSE = {"id": "resp_1", "object": "response", "created_at": 0, "status": "in_progress",
+             "model": "gpt-test", "output": [], "parallel_tool_calls": True, "tool_choice": "auto",
+             "tools": []}  # fmt: skip
+
+
+def _sse(kind: str, **fields: object) -> bytes:
+    return f"event: {kind}\ndata: {json.dumps({'type': kind, **fields})}\n\n".encode()
+
+
+_USAGE = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+          "input_tokens_details": {"cached_tokens": 0},
+          "output_tokens_details": {"reasoning_tokens": 0}}  # fmt: skip
+
+
+def _completed(*output: object) -> bytes:
+    return _sse("response.completed",
+                response={**_RESPONSE, "status": "completed", "output": list(output), "usage": _USAGE})  # fmt: skip
+
+
+def _answer(text: str, index: int = 0) -> list[bytes]:
+    item = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}  # fmt: skip
+    return [
+        _sse("response.output_item.added", output_index=index, item={**item, "content": []}),
+        _sse("response.output_text.delta", item_id="msg_1", output_index=index, content_index=0,
+             delta=text),
+        _completed(item),
+    ]  # fmt: skip
+
+
+def _tool_call(arguments: list[str]) -> list[bytes]:
+    item = {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "eval",
+            "arguments": ""}  # fmt: skip
+    done = {**item, "arguments": "".join(arguments), "status": "completed"}
+    return [
+        _sse("response.output_item.added", output_index=0, item={**item, "status": "in_progress"}),
+        *[_sse("response.function_call_arguments.delta", item_id="fc_1", output_index=0,
+               delta=part) for part in arguments],
+        _sse("response.output_item.done", output_index=0, item=done),
+        _completed(done),
+    ]  # fmt: skip
+
+
+_REASONING = [
+    _sse("response.output_item.added", output_index=0,
+         item={"id": "rs_1", "type": "reasoning", "summary": []}),
+    *[_sse("response.reasoning_summary_text.delta", item_id="rs_1", output_index=0,
+           summary_index=0, delta="thinking ")] * 8,
+]  # fmt: skip
+_RUNAWAY = [
+    _sse("response.output_item.added", output_index=0,
+         item={"id": "msg_1", "type": "message", "role": "assistant", "content": []}),
+    *[_sse("response.output_text.delta", item_id="msg_1", output_index=0, content_index=0,
+           delta="again ")] * 40,
+]  # fmt: skip
+# A script that ends its JSON string early with a bare quote, then pads the arguments.
+_WHITESPACE_RUNAWAY = ['{"code": "rg -n \'^name = ', '"', *[" \t" * 50] * 20, "}"]
+_INDENTED_SCRIPT = "\n".join(f"{'        ' * (i % 4)}console.log({i});" for i in range(200))
+
+
+@asynccontextmanager
+async def _responses_api(first_stream: list[bytes]) -> AsyncIterator[tuple[ChatOpenAI, list[int]]]:
+    """A local Responses API: it streams ``first_stream`` to the first request and answers
+    every later one with "answered"."""
+    served: list[int] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = next(
+            int(line.split(b":")[1]) for line in head.split(b"\r\n")
+            if line.lower().startswith(b"content-length")
+        )  # fmt: skip
+        await reader.readexactly(length)
+        served.append(len(served))
+        writer.write(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+        )
+        writer.write(_sse("response.created", response=_RESPONSE))
+        try:
+            for event in first_stream if len(served) == 1 else _answer("answered"):
+                await asyncio.sleep(0.05)
+                writer.write(event)
+                await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    model = ChatOpenAI(
+        model="gpt-test",
+        api_key=SecretStr("test"),
+        base_url=f"http://127.0.0.1:{port}/openai/v1",
+        use_responses_api=True,
+        streaming=True,
+        stream_chunk_timeout=0.3,
+        max_retries=0,
+    )
+    async with server:
+        yield model, served
+
+
+async def _attempt(model: ChatOpenAI, deadline: float) -> ModelResponse:
+    """One main-agent model call through the retry and OpenAI attempt middleware."""
+
+    async def provider(request: ModelRequest) -> ModelResponse:
+        return ModelResponse(result=[await request.model.ainvoke(request.messages)])
+
+    attempt = OpenAIAttemptTimeoutMiddleware(timeout_seconds=deadline)
+    return await ModelRetriesMiddleware().awrap_model_call(
+        ModelRequest(model=model, messages=[HumanMessage(content="go")]),
+        lambda request: attempt.awrap_model_call(request, provider),
+    )
+
+
+@pytest.fixture
+def instant_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("rt.model_retries.random.uniform", lambda *args: 0.0)
+    monkeypatch.setattr("rt.model_retries.get_stream_writer", lambda: lambda event: None)
+
+
+@pytest.mark.parametrize(
+    ("first_stream", "requests"),
+    [
+        # Output keeps arriving, so `stream_chunk_timeout` never fires; only the attempt
+        # deadline ends this reply.
+        (_RUNAWAY, 2),
+        (_REASONING + _answer("answered", index=1), 1),
+    ],
+    ids=["runaway-reply-is-retried", "reply-within-deadline-is-not-cut"],
+)
+@pytest.mark.usefixtures("instant_retries")
+async def test_openai_attempt_deadline_ends_a_reply_that_keeps_streaming(
+    first_stream: list[bytes], requests: int
+) -> None:
+    async with _responses_api(first_stream) as (model, served):
+        reply = await _attempt(model, deadline=1.0)
+
+    assert reply.result[0].text == "answered"
+    assert len(served) == requests
+
+
+@pytest.mark.usefixtures("instant_retries")
+async def test_openai_tool_call_padded_with_whitespace_is_retried_before_the_deadline(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with _responses_api(_tool_call(_WHITESPACE_RUNAWAY)) as (model, served):
+        with caplog.at_level("WARNING", logger="rt.model_calls"):
+            reply = await _attempt(model, deadline=30.0)
+
+    assert reply.result[0].text == "answered"
+    assert len(served) == 2
+    (cut,) = _cuts(caplog)
+    message = cast(str, cut["message"])
+    assert message.startswith(
+        "Model tool call arguments ran away into whitespace: reason=whitespace_runaway"
+        " whitespace_chars=1"
+    )
+    assert ",tool_call:" in message
+    shape = cast(dict[str, int], cut["tool_args"])
+    assert shape["tail_whitespace_pct"] > 90
+    assert shape["tail_distinct"] < 20
+    assert f" tool_args=chars:{shape['chars']},tail_whitespace_pct:" in message
+
+
+@pytest.mark.usefixtures("instant_retries")
+async def test_a_deadline_cut_logs_the_shape_of_the_tool_call_without_its_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Escaped newlines aren't whitespace in the streamed JSON, so only the deadline cuts
+    this call; its log says what the arguments ended in, not what they said."""
+    secret = "do-not-log-this"
+    runaway = [f'{{"content": "{secret}', *["\\n" * 25] * 60]
+    async with _responses_api(_tool_call(runaway)) as (model, served):
+        with caplog.at_level("WARNING", logger="rt.model_calls"):
+            reply = await _attempt(model, deadline=1.0)
+
+    assert reply.result[0].text == "answered"
+    assert len(served) == 2
+    (cut,) = _cuts(caplog)
+    assert cut["reason"] == "deadline"
+    shape = cast(dict[str, int], cut["tool_args"])
+    assert shape["chars"] > 500
+    assert shape["tail_whitespace_pct"] == 0
+    assert shape["tail_escaped_whitespace_pct"] > 90
+    assert shape["tail_distinct"] <= len(set(f'{{"content": "{secret}\\n'))
+    message = cast(str, cut["message"])
+    assert " tool_args=chars:" in message
+    assert secret not in message
+
+
+@pytest.mark.usefixtures("instant_retries")
+async def test_openai_tool_call_with_indented_code_is_not_cut() -> None:
+    arguments = json.dumps({"code": _INDENTED_SCRIPT})
+    parts = [arguments[i : i + 500] for i in range(0, len(arguments), 500)]
+    async with _responses_api(_tool_call(parts)) as (model, served):
+        reply = await _attempt(model, deadline=30.0)
+
+    message = reply.result[0]
+    assert isinstance(message, AIMessage)
+    assert [call["args"] for call in message.tool_calls] == [{"code": _INDENTED_SCRIPT}]
+    assert len(served) == 1
+
+
 @pytest.mark.parametrize(
     "metadata",
     [
@@ -530,6 +955,34 @@ async def test_a_subagent_reply_cut_off_at_the_output_limit_says_so(
     assert answer.text.startswith(written)
     assert "cut off at the model's output limit" in answer.text
     assert agent.result == [reply]
+
+
+async def test_a_tool_call_the_provider_could_not_write_fails_the_attempt() -> None:
+    malformed = AIMessage(
+        content="Saving the row now.",
+        response_metadata={
+            "finish_reason": "MALFORMED_FUNCTION_CALL",
+            "normalized_finish_reason": "error",
+        },
+    )
+    assert classify_exception(MalformedToolCallError("x")) == "model_bad_tool_call"
+    finished = AIMessage(content="Done.", response_metadata={"finish_reason": "STOP"})
+    request = cast(ModelRequest, MagicMock())
+
+    handler = AsyncMock(
+        side_effect=[ModelResponse(result=[malformed]), ModelResponse(result=[finished])]
+    )
+    retried = await MalformedToolCallMiddleware().awrap_model_call(request, handler)
+    assert retried.result == [finished]
+    assert handler.await_count == 2
+
+    handler = AsyncMock(return_value=ModelResponse(result=[malformed]))
+    with pytest.raises(MalformedToolCallError):
+        await MalformedToolCallMiddleware().awrap_model_call(request, handler)
+    assert handler.await_count == 2
+    subagent = await MalformedToolCallMiddleware(subagent=True).awrap_model_call(request, handler)
+    assert subagent.result[-1].text.startswith("Saving the row now.")
+    assert "MALFORMED_FUNCTION_CALL" in subagent.result[-1].text
 
 
 async def test_main_agent_cutoffs_tag_the_turn_once_without_changing_replies(
@@ -822,6 +1275,7 @@ async def test_agent_recovers_from_empty_gemini_max_tokens_turn(
 
     backend = MagicMock()
     backend.run.catalog.model_call_limit = limit
+    backend.run.started_at_ms = 1_767_225_600_000
     backend.invocation_id = "run-1"
     backend.run.catalog.loop = LoopRules()
     graph = create_agent(
@@ -928,14 +1382,18 @@ async def test_a_text_only_model_hands_images_to_the_vision_model(
 
     async def handler(request: ModelRequest) -> ModelResponse:
         assert request.model is (_OPENAI if with_image else _FIREWORKS)
-        assert await RUN_GATEWAY.route() == ("default" if with_image else "auto")
+        # The vision model Auto hands images to is Auto's choice too.
+        assert await RUN_GATEWAY.route() == "auto"
         return ModelResponse(result=[AIMessage(content="ok")])
 
     await BackendRunMiddleware(run.backend).awrap_model_call(
         ModelRequest(
             model=_ANTHROPIC,
             messages=messages,
-            state=cast(AgentState, {"messages": messages, "open_swe_call": call.model_dump()}),
+            state=cast(
+                RunState,
+                {"messages": messages, "open_swe_call": call.model_dump(), STATE_KEY: {}},
+            ),
         ),
         handler,
     )
@@ -973,9 +1431,7 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
     monkeypatch: pytest.MonkeyPatch,
     execution_key: str,
 ) -> None:
-    """The shared and execution prompts each end in an Anthropic cache
-    breakpoint ahead of the skills and the thread's own part, keeping a request within
-    four, the tools take none, and a fallback to OpenAI carries OpenAI's breakpoints."""
+    """Anthropic caches through execution and OpenAI through skills, both before thread text."""
     built: dict[str, BaseChatModel] = {"anthropic:opus": _ANTHROPIC, "openai:gpt": _OPENAI}
     monkeypatch.setattr("rt.middleware.build_model", lambda spec: built[spec.model_id])
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
@@ -995,7 +1451,8 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
 
     async def handler(request: ModelRequest) -> ModelResponse:
         sent.append(request)
-        assert await RUN_GATEWAY.route() == ("auto" if request.model is _ANTHROPIC else "default")
+        # Retrying on another provider is still Auto's call.
+        assert await RUN_GATEWAY.route() == "auto"
         if request.model is _ANTHROPIC:
             raise TimeoutError("overloaded")
         return ModelResponse(result=[AIMessage(content="ok")])
@@ -1022,7 +1479,10 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
             messages=messages,
             system_message=static,
             tools=[_search],
-            state=cast(AgentState, {"messages": messages, "open_swe_call": call.model_dump()}),
+            state=cast(
+                RunState,
+                {"messages": messages, "open_swe_call": call.model_dump(), STATE_KEY: {}},
+            ),
         )
         await BackendRunMiddleware(run.backend).awrap_model_call(request, _through(layers, handler))
 
@@ -1048,12 +1508,8 @@ async def test_the_system_prompt_is_cached_up_to_what_only_the_thread_says(
     assert cast(SystemMessage, first_fallback.system_message).content == [
         {"type": "text", "text": "The graph's own instructions"},
         {"type": "text", "text": "Every thread's prompt", "prompt_cache_breakpoint": explicit},
-        {
-            "type": "text",
-            "text": "Robin-wide execution instructions",
-            "prompt_cache_breakpoint": explicit,
-        },
-        {"type": "text", "text": "\n\nSkills"},
+        {"type": "text", "text": "Robin-wide execution instructions"},
+        {"type": "text", "text": "\n\nSkills", "prompt_cache_breakpoint": explicit},
         {"type": "text", "text": "First thread's part"},
     ]
     assert first_fallback.model_settings == {}
@@ -1096,6 +1552,7 @@ def _fallback_call(
     [
         TimeoutError("stalled"),
         ModelCallTimeoutError("deadline"),
+        MalformedToolCallError("MALFORMED_FUNCTION_CALL"),
         _status_error(503),
         _status_error(529),
         httpx2.RemoteProtocolError("peer closed connection (incomplete chunked read)"),
@@ -1120,6 +1577,55 @@ async def test_a_transient_failure_goes_to_the_fallback(error: BaseException) ->
 
     assert response.result[0].content == "answered"
     assert attempts.models == [_ANTHROPIC, _OPENAI]
+
+
+@pytest.mark.parametrize("gemini_first", [False, True])
+async def test_fallback_rebinds_dispatch_schema_and_replays_arguments_for_each_provider(
+    gemini_first: bool,
+) -> None:
+    gemini = ChatGoogleGenerativeAI(
+        model="gemini-3.8-flash", api_key=SecretStr("test"), vertexai=False
+    )
+    primary, fallback = (gemini, _OPENAI) if gemini_first else (_OPENAI, gemini)
+    search = RobinToolSearchMiddleware(loading="dispatch")
+    arguments = {"date:Date:start": "2026-12-12"}
+    history = AIMessage(
+        content="",
+        tool_calls=[
+            ToolCall(
+                name="call_tool", args={"name": "lookup", "arguments": arguments}, id="dispatch"
+            )
+        ],
+    )
+    request = ModelRequest(
+        model=primary,
+        messages=[history, ToolMessage(content="ok", name="call_tool", tool_call_id="dispatch")],
+        tools=list(search.tools),
+    )
+
+    async def answer(attempt: ModelRequest) -> ModelResponse:
+        dispatcher = next(t for t in attempt.tools if getattr(t, "name", None) == "call_tool")
+        schema = convert_to_openai_tool(dispatcher)["function"]["parameters"]
+        assert (schema["properties"]["arguments"].get("type") == "string") == (
+            attempt.model is gemini
+        )
+        replayed = attempt.messages[0]
+        assert isinstance(replayed, AIMessage)
+        assert replayed.tool_calls[0]["args"]["arguments"] == (
+            json.dumps(arguments) if attempt.model is gemini else arguments
+        )
+        assert replayed.tool_calls[0]["id"] == "dispatch"
+        if attempt.model is primary:
+            raise _status_error(503)
+        return ModelResponse(result=[AIMessage(content="answered")])
+
+    async def attempt(request: ModelRequest) -> ModelResponse:
+        response = await search.awrap_model_call(request, answer)
+        assert isinstance(response, ModelResponse)
+        return response
+
+    response = await call_with_fallback(request, attempt, lambda: fallback, backoff_schedule=(0,))
+    assert response.result[0].content == "answered"
 
 
 async def test_attempts_alternate_between_the_model_and_its_fallback() -> None:
@@ -1217,13 +1723,15 @@ def _refusal(written: str) -> ModelRefusalError:
 
 
 @pytest.mark.parametrize("refusal", [_refusal(""), *_POLICY_BLOCKS])
-async def test_a_refused_reply_goes_once_to_the_fallback(refusal: BaseException) -> None:
+async def test_a_refused_reply_is_not_sent_to_the_fallback(refusal: BaseException) -> None:
     attempts = _Attempts(refusal)
 
     response = await _fallback_call(attempts)
 
-    assert response.result[0].content == "answered"
-    assert attempts.models == [_ANTHROPIC, _OPENAI]
+    reply = response.result[0]
+    assert is_model_failure_reply(reply)
+    assert reply.text.startswith("The model provider (Anthropic) blocked this reply.")
+    assert attempts.models == [_ANTHROPIC]
 
 
 @pytest.mark.parametrize("fallback", [None, lambda: _OPENAI])
@@ -1242,19 +1750,33 @@ async def test_a_refused_reply_ends_the_run_saying_so_and_keeps_what_was_written
 
     reply = answer.result[0]
     assert is_model_failure_reply(reply)
-    assert "provider blocked" in reply.text
+    assert "(Anthropic) blocked" in reply.text
     assert reply.text.startswith(written)
-    assert attempts.models == ([_ANTHROPIC] if fallback is None else [_ANTHROPIC, _OPENAI])
+    assert attempts.models == [_ANTHROPIC]
 
 
 @pytest.mark.parametrize("fallback", [None, lambda: _OPENAI])
+@pytest.mark.parametrize(
+    ("route", "provider"),
+    [
+        ("openai", "The model provider (OpenAI)"),
+        ("xai", "The model provider"),
+        ("baseten", "The model provider"),
+    ],
+)
 async def test_a_blocked_request_ends_the_run_saying_so(
-    fallback: Callable[[], BaseChatModel] | None,
+    fallback: Callable[[], BaseChatModel] | None, route: str, provider: str
 ) -> None:
     attempts = _Attempts(*_POLICY_BLOCKS)
+    model = ChatOpenAI(
+        model="test-model",
+        api_key=SecretStr("test"),
+        base_url=f"https://gateway.smith.langchain.com/{route}/v1",
+    )
+    requested_model = cast(BaseChatModel, model.bind()) if route == "openai" else model
 
     answer = await call_with_fallback(
-        ModelRequest(model=_OPENAI, messages=[]),
+        ModelRequest(model=requested_model, messages=[]),
         attempts,
         fallback,
         backoff_schedule=(0.0, 0.0, 0.0),
@@ -1262,8 +1784,8 @@ async def test_a_blocked_request_ends_the_run_saying_so(
 
     reply = answer.result[0]
     assert is_model_failure_reply(reply)
-    assert reply.text.startswith("The model provider blocked this reply.")
-    assert attempts.models == ([_OPENAI] if fallback is None else [_OPENAI, _OPENAI])
+    assert reply.text.startswith(f"{provider} blocked this reply.")
+    assert attempts.models == [requested_model]
 
 
 @pytest.mark.parametrize("error", _POLICY_BLOCKS)
@@ -1283,15 +1805,15 @@ def test_other_errors_keep_their_classification(error: BaseException, code: str 
     assert classify_exception(error) == code
 
 
-async def test_a_refused_reply_survives_a_transient_failure_on_failover() -> None:
-    attempts = _Attempts(_refusal("Here is the first half"), TimeoutError("stalled"))
+async def test_a_fallback_that_refuses_after_a_transient_failure_names_its_provider() -> None:
+    attempts = _Attempts(TimeoutError("stalled"), _refusal("Here is the first half"))
 
     answer = await _fallback_call(attempts)
 
     reply = answer.result[0]
     assert is_model_failure_reply(reply)
     assert reply.text.startswith("Here is the first half")
-    assert "provider blocked" in reply.text
+    assert "The model provider (OpenAI) blocked the rest of this reply." in reply.text
     assert attempts.models == [_ANTHROPIC, _OPENAI]
 
 
@@ -1344,7 +1866,7 @@ async def test_a_gateway_spend_limit_ends_with_an_actionable_reply(
     assert endpoint is RUN_ENDED
     assert ended.model_failure == "model_access"
     backend.run.trace.update.assert_called_once_with(
-        {"end_reason": "model_access", "model_failure": "model_access"}
+        {"robin_end_reason": "model_access", "model_failure": "model_access"}
     )
 
 
@@ -1385,6 +1907,218 @@ async def test_a_gateway_spend_limit_names_the_blocking_policies(
 
     assert expected in answer.result[0].text
     assert attempts.models == [_ANTHROPIC]
+
+
+def _gateway_spend_block(
+    provider: str,
+    *,
+    windows: list[str],
+    policies: list[dict[str, str]] | None = None,
+    scopes: list[str] | None = None,
+) -> BaseException:
+    policies = policies or [{"id": "pol-1", "name": "user-1", "policy_type": "spend_cap"}]
+    metadata = {
+        "reason": "spend_limit",
+        "blocking_policies": policies,
+        "scopes": scopes or ["agent", "user", "custom_header"],
+        "limit_source": "policy",
+        "limit_windows": windows,
+    }
+    names = ", ".join(p["name"] for p in policies)
+    body = {"error": {"message": f"request blocked by gateway policies: {names}"}}
+    response = httpx2.Response(
+        402,
+        request=httpx2.Request("POST", "https://gateway.example.com"),
+        json=body,
+        headers={"X-LangSmith-Gateway-Metadata": json.dumps(metadata)},
+    )
+    if provider == "google":
+        error = ChatGoogleGenerativeAIError("Error calling model")
+        error.__cause__ = ClientError(402, body, response)
+        return error
+    return openai.APIStatusError("request rejected", response=response, body=body)
+
+
+@pytest.mark.parametrize("provider", ["openai", "google"])
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        ["agent", "user", "custom_header"],
+        # Production's policy also matches the agent's environment.
+        ["agent", "agent_environment", "user", "custom_header"],
+        # A gateway that reports the route-header matcher by name.
+        ["agent", "agent_environment", "user", "model_route"],
+    ],
+)
+@pytest.mark.parametrize(
+    ("windows", "expected"),
+    [
+        (["monthly"], "You've reached your Robin budget for the monthly window, "),
+        ([], "You've reached your Robin budget, "),
+    ],
+)
+async def test_a_robin_budget_limit_says_so_and_how_to_keep_going(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    scopes: list[str],
+    windows: list[str],
+    expected: str,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    catalog = Catalog(loop=LoopRules(routing=RoutingRules(mode="auto")))
+    run = Run(RunContext.model_validate({"__catalog": catalog.model_dump(mode="json")}))
+    run.requested = False
+    attempts = _Attempts(_gateway_spend_block(provider, windows=windows, scopes=scopes))
+    call = ModelCall(system_prompt="prompt")
+
+    answer = await BackendRunMiddleware(run.backend)._call_planned(
+        ModelRequest(
+            model=_ANTHROPIC,
+            messages=[],
+            state=cast(RunState, {"messages": [], "open_swe_call": call.model_dump()}),
+        ),
+        attempts,
+    )
+
+    text = answer.result[0].text
+    assert text.startswith(expected)
+    assert "pick a specific model" in text
+    # The policy is named after the person's user ID, which means nothing to them.
+    assert "user-1" not in text
+    assert is_model_failure_reply(answer.result[0])
+
+
+async def test_a_policy_named_after_a_person_goes_by_its_id() -> None:
+    # The gateway names each person's materialized policy after their user id.
+    policy = {
+        "id": "09d6469d-5709-42b2-ae31-9e546f889ceb",
+        "name": "3aadcd97-3355-48c6-a291-d0ae0dcc8904",
+        "policy_type": "spend_cap",
+    }
+    attempts = _Attempts(
+        _gateway_spend_block(
+            "openai",
+            windows=["monthly"],
+            policies=[policy],
+            scopes=["agent", "agent_environment", "user", "custom_header"],
+        )
+    )
+
+    answer = await _fallback_call(attempts)
+
+    text = answer.result[0].text
+    assert "policy ID 09d6469d-5709-42b2-ae31-9e546f889ceb; monthly window" in text
+    assert "3aadcd97" not in text
+
+
+@pytest.mark.parametrize(
+    ("windows", "expected"),
+    [
+        (["monthly"], "You've reached your own LangSmith model limit for the monthly window, "),
+        ([], "You've reached your own LangSmith model limit, "),
+    ],
+)
+@pytest.mark.parametrize("requested", [True, False], ids=["picked-model", "auto"])
+async def test_a_persons_own_limit_only_suggests_auto_for_a_picked_model(
+    monkeypatch: pytest.MonkeyPatch, windows: list[str], expected: str, requested: bool
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    catalog = Catalog(loop=LoopRules(routing=RoutingRules(mode="auto")))
+    run = Run(RunContext.model_validate({"__catalog": catalog.model_dump(mode="json")}))
+    run.requested = requested
+    attempts = _Attempts(_gateway_spend_block("openai", windows=windows, scopes=["user"]))
+    call = ModelCall(system_prompt="prompt")
+
+    answer = await BackendRunMiddleware(run.backend)._call_planned(
+        ModelRequest(
+            model=_ANTHROPIC,
+            messages=[],
+            state=cast(RunState, {"messages": [], "open_swe_call": call.model_dump()}),
+        ),
+        attempts,
+    )
+
+    text = answer.result[0].text
+    assert is_model_failure_reply(answer.result[0])
+    if requested:
+        assert text.startswith(expected)
+        assert "switch this thread to Auto" in text
+        assert "user-1" not in text
+    else:
+        assert "switch this thread to Auto" not in text
+        assert "Ask a LangSmith organization admin" in text
+
+
+async def test_a_robin_budget_block_on_a_picked_model_keeps_the_policy_details() -> None:
+    # The Robin budget only covers Auto calls, so a call on a picked model with the same
+    # scopes was blocked by some other per-person cap.
+    attempts = _Attempts(_gateway_spend_block("openai", windows=["monthly"]))
+
+    answer = await _fallback_call(attempts)
+
+    text = answer.result[0].text
+    assert "Robin budget" not in text
+    assert "spending limit was reached: policy `user-1` (ID pol-1)" in text
+
+
+@pytest.mark.parametrize(
+    ("policies", "scopes"),
+    [
+        # The Robin budget and the organization's cap together: another model is
+        # blocked too.
+        (
+            [
+                {"id": "pol-1", "name": "user-1", "policy_type": "spend_cap"},
+                {"id": "pol-2", "name": "Org cap", "policy_type": "spend_cap"},
+            ],
+            ["organization", "agent", "user", "custom_header"],
+        ),
+        # Robin's own cap and the person's: neither is the Robin budget.
+        (
+            [
+                {"id": "pol-1", "name": "Robin cap", "policy_type": "spend_cap"},
+                {"id": "pol-2", "name": "user-1", "policy_type": "spend_cap"},
+            ],
+            ["agent", "user"],
+        ),
+        # A per-person cap on Robin for every model, not only Auto.
+        ([{"id": "pol-1", "name": "user-1", "policy_type": "spend_cap"}], ["agent", "user"]),
+        # The Robin budget and a model restriction: picking the model is blocked too.
+        (
+            [
+                {"id": "pol-1", "name": "user-1", "policy_type": "spend_cap"},
+                {"id": "pol-2", "name": "Allowed models", "policy_type": "model_access"},
+            ],
+            ["agent", "user", "custom_header"],
+        ),
+        # The person's own limit and the organization's: Auto is blocked too.
+        (
+            [
+                {"id": "pol-1", "name": "user-1", "policy_type": "spend_cap"},
+                {"id": "pol-2", "name": "Org cap", "policy_type": "spend_cap"},
+            ],
+            ["organization", "user"],
+        ),
+    ],
+)
+async def test_other_caps_on_robin_calls_keep_the_policy_details(
+    policies: list[dict[str, str]], scopes: list[str]
+) -> None:
+    attempts = _Attempts(
+        _gateway_spend_block("openai", windows=["monthly"], policies=policies, scopes=scopes)
+    )
+
+    # On Auto, where the Robin budget applies.
+    route = RUN_GATEWAY._route.set("auto")
+    try:
+        answer = await _fallback_call(attempts)
+    finally:
+        RUN_GATEWAY._route.reset(route)
+
+    text = answer.result[0].text
+    assert "Robin budget" not in text
+    assert "spending limit was reached: policy `" in text
+    assert "admin" in text
 
 
 async def test_a_gateway_spend_limit_from_the_openai_client_names_the_policies_cleanly() -> None:
@@ -1726,6 +2460,8 @@ async def test_streamed_partial_output_is_superseded_on_retry_or_fallback(
         AnthropicTimeoutError(request=httpx2.Request("POST", "https://gateway")),
         # Streams that keep stalling are retried like any other transient failure.
         StreamChunkTimeoutError(120.0, model_name="gpt-6.2-sol", chunks_received=3),
+        # A retryable model error with no HTTP status, like a stream cut off mid-reply.
+        ModelAPIError("stream ended without a finish signal"),
     ],
     ids=type,
 )
@@ -1831,8 +2567,114 @@ async def test_credential_and_policy_failures_do_not_retry_models(
     if status == 402:
         assert "spending limit" in text
         # Spend-cap replies name the blocking policy so people know which cap to raise.
-        assert ("private-policy" in text) == (provider != "google")
+        assert "private-policy" in text
     else:
         assert "private-policy" not in text
     if status == 424:
         assert "ANTHROPIC_API_KEY" in text
+
+
+@pytest.mark.parametrize(
+    ("held", "routed"),
+    [
+        pytest.param({}, "auto", id="auto-model"),
+        pytest.param({"requested_model": "openai:gpt"}, "default", id="named-model"),
+        pytest.param(None, "default", id="subagent-without-parent-state"),
+    ],
+)
+async def test_a_resumed_call_counts_as_auto_only_when_the_model_choice_is_known(
+    monkeypatch: pytest.MonkeyPatch, held: dict[str, str] | None, routed: str
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    spec = ModelSpec(model_id="openai:gpt", kwargs={})
+    catalog = Catalog(
+        loop=LoopRules(routing=RoutingRules(mode="auto")),
+        models=RunModels(model=spec, subagent_model=spec, routes={"fast": spec}),
+    )
+    # A new run object, as after a drain: no hook ran on it.
+    run = Run(RunContext.model_validate({"__catalog": catalog.model_dump(mode="json")}))
+    seen: list[str] = []
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        seen.append(await RUN_GATEWAY.route())
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    request = ModelRequest(
+        model=_OPENAI,
+        messages=[HumanMessage("hi")],
+        state=cast(
+            RunState, {"messages": []} if held is None else {"messages": [], STATE_KEY: held}
+        ),
+    )
+    await RUN_GATEWAY.call(request, handler, run=run)
+    assert seen == [routed]
+
+
+@pytest.mark.parametrize(
+    ("held", "routed"),
+    [
+        pytest.param({}, "auto", id="auto-model"),
+        pytest.param({"requested_model": "openai:gpt"}, "default", id="named-model"),
+    ],
+)
+async def test_a_subagent_resumed_on_a_fresh_worker_bills_as_its_parent_chose(
+    monkeypatch: pytest.MonkeyPatch, held: dict[str, str], routed: str
+) -> None:
+    """The parent's ``task`` call carries its model choice to the subagent's calls."""
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    spec = ModelSpec(model_id="openai:gpt", kwargs={})
+    catalog = Catalog(
+        loop=LoopRules(routing=RoutingRules(mode="fast")),
+        models=RunModels(model=spec, subagent_model=spec, routes={"fast": spec}),
+    )
+    # A new run object, as after a drain: the parent's model hook has not run on it.
+    run = Run(RunContext.model_validate({"__catalog": catalog.model_dump(mode="json")}))
+    monkeypatch.setattr("rt.run_tools.current_run", lambda: run)
+    toolsets = MagicMock(ready=AsyncMock(return_value=MagicMock(runs_last=frozenset())))
+    parent = RunToolsMiddleware(toolsets)
+    seen: list[str] = []
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        seen.append(await RUN_GATEWAY.route())
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    async def subagent(request: ToolCallRequest) -> ToolMessage:
+        # The subagent's own state holds no model choice.
+        call = ModelRequest(
+            model=_OPENAI, messages=[HumanMessage("hi")], state=cast(RunState, {"messages": []})
+        )
+        await RUN_GATEWAY.call(call, handler, run=run)
+        return ToolMessage(content="done", tool_call_id="task-1", name="task")
+
+    monkeypatch.setattr(parent, "_call", lambda request, _handler, _tools: subagent(request))
+    request = ToolCallRequest(
+        tool_call={"name": "task", "args": {}, "id": "task-1", "type": "tool_call"},
+        tool=None,
+        state={"messages": [], STATE_KEY: held},
+        runtime=MagicMock(),
+    )
+    await parent.awrap_tool_call(request, AsyncMock())
+    assert seen == [routed]
+
+
+@pytest.mark.parametrize("fallback", [None, lambda: _OPENAI])
+async def test_a_login_that_lapses_inside_a_request_answers_how_to_sign_in(
+    fallback: Callable[[], BaseChatModel] | None,
+) -> None:
+    """The call's check passed on a kept credential, then a read replaced it with a
+    lapsed one before a request's own auth asked for the token."""
+    lapsed = anthropic.APIConnectionError(request=httpx2.Request("POST", "https://gateway"))
+    lapsed.__cause__ = GatewaySignInRequired("Sign in to Robin again.")
+    attempts = _Attempts(lapsed)
+
+    answer = await call_with_fallback(
+        ModelRequest(model=_ANTHROPIC, messages=[]),
+        attempts,
+        fallback,
+        backoff_schedule=(0.0, 0.0, 0.0),
+    )
+
+    reply = answer.result[0]
+    assert is_model_failure_reply(reply)
+    assert reply.text == "Sign in to Robin again."
+    assert attempts.models == [_ANTHROPIC]

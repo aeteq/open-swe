@@ -63,6 +63,10 @@ class QueueItemNotFound(ValueError):
     """The requested item does not exist in this queue."""
 
 
+class RecoveryMainAdvancePending(ValueError):
+    """The controller has not verified the rebuilt candidate on the new main."""
+
+
 @dataclass(frozen=True)
 class QueueEntry:
     request: MergeRequest
@@ -116,9 +120,13 @@ class ValidationWork:
 
 
 NATIVE_MAIN_ADVANCE_GRACE = timedelta(seconds=45)
+NATIVE_DISPATCH_DISCOVERY_GRACE = timedelta(minutes=5)
+# GitHub can take a couple of minutes after a landing to build the entries behind it.
+NATIVE_BUILD_GRACE = timedelta(minutes=3)
 SPENT_BATCH_RECOVERY_GRACE = timedelta(minutes=15)
 # Split this long before an attempt or batch deadline, whose expiry cancels live checks.
 SPENT_BATCH_DEADLINE_MARGIN = timedelta(minutes=5)
+REFUNDED_ATTEMPT = "refunded"
 
 
 class NativeSelection(BaseModel):
@@ -195,6 +203,7 @@ class NativeWork:
         if (
             not self.members
             or self.test_exception is not None
+            or self.request.coverage_source_attempt_id is not None
             or self.attempt.state not in {"running", "succeeded"}
         ):
             return None
@@ -561,6 +570,23 @@ class MergeQueue(Record):
             )
             queue.updated_by = None
 
+    @staticmethod
+    async def _awaiting_native_build(
+        session: AsyncSession,
+        queue_id: UUID,
+        snapshot: NativeQueueSnapshot,
+        selected: Sequence[NativeEntry],
+        now: datetime,
+    ) -> bool:
+        # A batch that just finished held GitHub's build window, so the entries behind it
+        # get merge-group commits only after main advances.
+        if not snapshot.building_after(len(selected)):
+            return False
+        advanced = await session.scalar(
+            select(func.max(Batch.finished_at)).where(Batch.queue_id == queue_id)
+        )
+        return advanced is not None and now < advanced + NATIVE_BUILD_GRACE
+
     async def _awaiting_native_main_advance(
         self,
         session: AsyncSession,
@@ -592,6 +618,7 @@ class MergeQueue(Record):
         main_advance_from: str | None = None,
         equivalent_candidates: tuple[str, str] | None = None,
         recovery_enabled: bool = False,
+        allow_test_exceptions: bool = False,
     ) -> NativeWork | None:
         configured = policy
         async with self._locked(lease) as (session, queue, now):
@@ -632,10 +659,18 @@ class MergeQueue(Record):
                     await self._invalidate(session, batch, now, None)
                     return None
                 if batch.deadline <= now:
-                    if (
-                        await session.scalar(select(Attempt.id).where(Attempt.batch_id == batch.id))
-                        is None
-                    ):
+                    spent = await session.scalar(
+                        select(Attempt.id).where(
+                            Attempt.batch_id == batch.id,
+                            ~select(Evidence.id)
+                            .where(
+                                Evidence.attempt_id == Attempt.id,
+                                Evidence.key == REFUNDED_ATTEMPT,
+                            )
+                            .exists(),
+                        )
+                    )
+                    if spent is None:
                         await self._invalidate(session, batch, now, None)
                     return None
                 policy = QueuePolicy.model_validate(batch.policy["policy"])
@@ -651,8 +686,9 @@ class MergeQueue(Record):
                 if not selected:
                     return None
                 oldest = min(entry.enqueued_at for entry in selected)
-                if len(selected) < policy.max_batch_size and now < oldest + timedelta(
-                    seconds=policy.collection_seconds
+                if len(selected) < policy.max_batch_size and (
+                    now < oldest + timedelta(seconds=policy.collection_seconds)
+                    or await self._awaiting_native_build(session, queue.id, snapshot, selected, now)
                 ):
                     return None
                 selection = NativeSelection(entries=tuple(selected))
@@ -758,6 +794,8 @@ class MergeQueue(Record):
                     and members
                     and work.members == members
                 ):
+                    if attempt is attempts[-1] and snapshot.main_sha != work.request.workflow_sha:
+                        batch.policy = {**batch.policy, "recovery_main_sha": snapshot.main_sha}
                     return None
                 reusable = (
                     attempt.state in {"running", "succeeded"}
@@ -806,6 +844,36 @@ class MergeQueue(Record):
                 return None
             validation = policy.validation
             assert validation is not None
+            coverage_source_attempt_id = None
+            if (
+                attempts
+                and attempts[-1].state == "failed"
+                and allow_test_exceptions
+                and members
+                and validation.suite == "services"
+            ):
+                previous = await session.scalar(
+                    select(Evidence.reference).where(
+                        Evidence.attempt_id == attempts[-1].id, Evidence.key == "native-request"
+                    )
+                )
+                if (
+                    previous is not None
+                    and previous.get("coverage_source_attempt_id") is None
+                    and await session.scalar(
+                        select(Decision.id)
+                        .where(
+                            Decision.batch_id == batch.id,
+                            Decision.plan["kind"].astext == "native-recovery",
+                            Decision.plan["status"].astext == "applied",
+                            Decision.plan["proposal"]["action"].astext == "defer",
+                            Decision.plan["proposal"]["attempt_id"].astext == str(attempts[-1].id),
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    coverage_source_attempt_id = attempts[-1].id
             batch.base_sha = snapshot.main_sha
             if attempts:
                 batch.policy = {**batch.policy, "superseded_attempts": attempts[-1].number}
@@ -829,6 +897,7 @@ class MergeQueue(Record):
                 candidate_sha=candidate.head_sha,
                 workflow_sha=batch.base_sha,
                 dispatch_actor_id=validation.dispatch_actor_id,
+                coverage_source_attempt_id=coverage_source_attempt_id,
             )
             await self._save_evidence(
                 session, attempt, "native-request", request.model_dump(mode="json")
@@ -975,21 +1044,141 @@ class MergeQueue(Record):
             await self._save_evidence(session, attempt, "validation-result", evidence)
             attempt.state, attempt.finished_at = "succeeded" if succeeded else "failed", now
 
+    async def record_native_dispatch(self, work: NativeWork, lease: Lease) -> None:
+        """Start a new discovery grace period before sending a dispatch."""
+        async with self._locked(lease) as (session, queue, now):
+            attempt = await self._attempt(session, work.attempt.id)
+            batch = await self._batch(session, attempt.batch_id)
+            if (
+                queue.paused
+                or now >= min(attempt.deadline, batch.deadline)
+                or not await self._unbound_running(session, batch, attempt)
+            ):
+                raise LeaseLost("Native dispatch no longer owns a live attempt")
+            marker = await session.scalar(
+                select(Evidence).where(
+                    Evidence.attempt_id == attempt.id, Evidence.key == "native-dispatch"
+                )
+            )
+            reference: dict[str, JsonValue] = {"sent_at": now.isoformat()}
+            if marker is None:
+                await self._save_evidence(session, attempt, "native-dispatch", reference)
+            else:
+                marker.reference = reference
+
+    async def retire_missing_native_run(self, work: NativeWork, lease: Lease) -> bool:
+        """Retire an unobserved dispatch and return whether to reconcile a replacement."""
+        async with self._locked(lease) as (session, queue, now):
+            attempt = await self._attempt(session, work.attempt.id)
+            batch = await self._batch(session, attempt.batch_id)
+            dispatch = await session.scalar(
+                select(Evidence.reference).where(
+                    Evidence.attempt_id == attempt.id, Evidence.key == "native-dispatch"
+                )
+            )
+            discovery_started = (
+                TypeAdapter(AwareDatetime).validate_python(dispatch["sent_at"])
+                if dispatch is not None
+                else attempt.created_at
+            )
+            if (
+                queue.paused
+                or now < discovery_started + NATIVE_DISPATCH_DISCOVERY_GRACE
+                or now >= min(attempt.deadline, batch.deadline)
+                or not await self._unbound_running(session, batch, attempt)
+                or await session.scalar(
+                    select(Attempt.id)
+                    .where(Attempt.batch_id == batch.id, Attempt.number > attempt.number)
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            await self._save_evidence(
+                session,
+                attempt,
+                "validation-result",
+                {"error": "No matching workflow run appeared"},
+            )
+            refund = batch.policy.get("missing_run_refunded") is not True
+            if not refund and attempt.number >= batch.max_attempts:
+                attempt.state, attempt.finished_at = "failed", now
+                return False
+            attempt.state, attempt.finished_at = "cancelled", now
+            batch.policy = {**batch.policy, "superseded_attempts": attempt.number}
+            if refund:
+                batch.policy = {**batch.policy, "missing_run_refunded": True}
+                batch.max_attempts += 1
+                await self._save_evidence(session, attempt, REFUNDED_ATTEMPT, {})
+            return True
+
     async def discard_undispatched_attempt(self, work: NativeWork, lease: Lease) -> bool:
         """Forget a running attempt that never started a run, returning its budget."""
         async with self._locked(lease) as (session, _, _):
             attempt = await self._attempt(session, work.attempt.id)
             batch = await self._batch(session, attempt.batch_id)
-            started = await session.scalar(
-                select(Evidence.id).where(
-                    Evidence.attempt_id == attempt.id,
-                    Evidence.key.in_(("validation-run", "validation-result")),
-                )
-            )
-            if batch.state != "active" or attempt.state != "running" or started is not None:
+            if not await self._unbound_running(session, batch, attempt):
                 return False
             await session.delete(attempt)
             return True
+
+    async def fallback_to_full_validation(
+        self, work: NativeWork, lease: Lease, *, status: int
+    ) -> bool:
+        async with self._locked(lease) as (session, _, _):
+            attempt = await self._attempt(session, work.attempt.id)
+            batch = await self._batch(session, attempt.batch_id)
+            if not await self._unbound_running(session, batch, attempt):
+                return False
+            request = await session.scalar(
+                select(Evidence).where(
+                    Evidence.attempt_id == attempt.id, Evidence.key == "native-request"
+                )
+            )
+            if (
+                work.request.coverage_source_attempt_id is None
+                or request is None
+                or request.reference != work.request.model_dump(mode="json")
+            ):
+                return False
+            await self._save_evidence(
+                session,
+                attempt,
+                "coverage-refused",
+                {"status": status, "request": request.reference},
+            )
+            request.reference = work.request.model_copy(
+                update={"coverage_source_attempt_id": None}
+            ).model_dump(mode="json")
+            await self._save_evidence(session, attempt, "dispatch-policy-deferred", {})
+            return True
+
+    async def retire_outdated_run_attempt(self, work: NativeWork, lease: Lease) -> bool:
+        """Cancel a running attempt whose run started on a newer main, returning its budget.
+
+        Its dispatch receipt and any checks it published remain, so the attempt is kept as a
+        superseded record for check cleanup instead of being deleted.
+        """
+        async with self._locked(lease) as (session, _, now):
+            attempt = await self._attempt(session, work.attempt.id)
+            batch = await self._batch(session, attempt.batch_id)
+            if not await self._unbound_running(session, batch, attempt):
+                return False
+            attempt.state, attempt.finished_at = "cancelled", now
+            batch.policy = {**batch.policy, "superseded_attempts": attempt.number}
+            batch.max_attempts += 1
+            await self._save_evidence(session, attempt, REFUNDED_ATTEMPT, {})
+            return True
+
+    @staticmethod
+    async def _unbound_running(session: AsyncSession, batch: Batch, attempt: Attempt) -> bool:
+        started = await session.scalar(
+            select(Evidence.id).where(
+                Evidence.attempt_id == attempt.id,
+                Evidence.key.in_(("validation-run", "validation-result")),
+            )
+        )
+        return batch.state == "active" and attempt.state == "running" and started is None
 
     async def active_native_batch(self, lease: Lease) -> Batch | None:
         """Read the active batch, which has no attempts after a raced dispatch is discarded."""
@@ -1027,10 +1216,9 @@ class MergeQueue(Record):
         *,
         main_advance_from: str | None = None,
         equivalent_candidates: tuple[str, str] | None = None,
-        attempt_id: UUID | None = None,
     ) -> AsyncIterator[NativeCheckUpdate | None]:
         """Acknowledge one report only after delivery; fence it against policy changes."""
-        async with asyncio.timeout(5), self._locked(lease) as (session, queue, now):
+        async with asyncio.timeout(5) as budget, self._locked(lease) as (session, queue, now):
             if queue.mode != "native" or snapshot.branch != queue.target_branch:
                 raise ValueError("Queue is not reporting this native target")
             rows = (
@@ -1039,7 +1227,7 @@ class MergeQueue(Record):
                     .join(Batch, Attempt.batch_id == Batch.id)
                     .where(
                         Batch.queue_id == queue.id,
-                        Attempt.id == attempt_id if attempt_id is not None else true(),
+                        or_(Batch.state != "landed", Attempt.deadline > now - timedelta(days=1)),
                         select(Evidence.id)
                         .where(Evidence.attempt_id == Attempt.id, Evidence.key == "native-request")
                         .exists(),
@@ -1059,15 +1247,16 @@ class MergeQueue(Record):
                 if snapshot.queue
                 else set()
             )
+            by_attempt: dict[UUID, dict[str, dict[str, JsonValue]]] = {}
+            if rows:
+                for row in await session.scalars(
+                    select(Evidence)
+                    .where(Evidence.attempt_id.in_([attempt.id for attempt, _ in rows]))
+                    .order_by(Evidence.created_at, Evidence.id)
+                ):
+                    by_attempt.setdefault(row.attempt_id, {})[row.key] = row.reference
             for attempt, batch in rows:
-                references = {
-                    row.key: row.reference
-                    for row in await session.scalars(
-                        select(Evidence)
-                        .where(Evidence.attempt_id == attempt.id)
-                        .order_by(Evidence.created_at, Evidence.id)
-                    )
-                }
+                references = by_attempt[attempt.id]
                 work = await NativeWork.restore(batch, attempt, references)
                 request = work.request
                 expired = min(attempt.deadline, batch.deadline) <= now
@@ -1145,7 +1334,7 @@ class MergeQueue(Record):
                     acceptance = targets[pending[-1]]
                 elif batch.state == "active" and attempt.state == "failed" and not queue.paused:
                     state = "recovering"
-                elif acceptance is not None and attempt.state in {"running", "succeeded"}:
+                elif acceptance is not None and attempt.state == "running":
                     state = "in_progress"
                 else:
                     continue
@@ -1177,6 +1366,7 @@ class MergeQueue(Record):
                         "members": [member.model_dump(mode="json") for member in work.members],
                     }
                 )
+                budget.reschedule(asyncio.get_running_loop().time() + 10)
                 yield NativeCheckUpdate(envelope, state, acceptance)
                 await self._save_evidence(
                     session,
@@ -1303,10 +1493,12 @@ class MergeQueue(Record):
             queue.updated_by = None
             return Lease(owner=owner, fence=queue.fence, configuration_generation=generation)
 
-    async def renew(self, lease: Lease, ttl: timedelta) -> None:
+    async def renew(
+        self, lease: Lease, ttl: timedelta, *, check_configuration: bool = True
+    ) -> None:
         if ttl <= timedelta(0):
             raise ValueError("Lease duration must be positive")
-        async with self._locked(lease) as (_, queue, now):
+        async with self._locked(lease, check_configuration=check_configuration) as (_, queue, now):
             queue.lease_until = now + ttl
             queue.updated_by = None
 
@@ -1963,7 +2155,7 @@ class MergeQueue(Record):
             batch = await self._batch(session, batch_id)
             if saved := batch.policy.get("recovery"):
                 result = RecoveryThread.model_validate(saved)
-                if result.settings != settings:
+                if not result.settings.same_binding_as(settings):
                     raise PermissionError("Recovery destination or operator changed")
                 return result
             failed = await session.scalar(
@@ -2001,7 +2193,9 @@ class MergeQueue(Record):
         async with self._locked(lease) as (session, _, _):
             batch = await self._batch(session, batch_id)
             saved = RecoveryThread.model_validate(batch.policy.get("recovery"))
-            if saved.thread_id != state.thread_id or saved.settings != state.settings:
+            if saved.thread_id != state.thread_id or not saved.settings.same_binding_as(
+                state.settings
+            ):
                 raise PermissionError("Recovery thread binding changed")
             batch.policy = {**batch.policy, "recovery": state.model_dump(mode="json")}
 
@@ -2072,7 +2266,8 @@ class MergeQueue(Record):
             .order_by(Attempt.number.desc())
             .limit(1)
         )
-        candidate = NativeSelection.model_validate(batch.candidate).candidate(snapshot)
+        selection = NativeSelection.model_validate(batch.candidate)
+        candidate = selection.candidate(snapshot)
         reference = await session.scalar(
             select(Evidence).where(
                 Evidence.attempt_id == proposal.attempt_id, Evidence.key == "native-request"
@@ -2084,24 +2279,20 @@ class MergeQueue(Record):
                 Evidence.attempt_id == proposal.attempt_id, Evidence.key == "native-members"
             )
         )
-        compatible_advance = (
+        compatible_rebuild = (
             batch.policy.get("allow_main_advance") is True
-            and batch.policy.get("observed_main_sha") == snapshot.main_sha
+            and candidate is not None
             and members is not None
             and members.reference.get("members")
-            == [
-                member.model_dump(mode="json")
-                for member in await NativeSelection.model_validate(batch.candidate).members(
-                    snapshot
-                )
-            ]
-            and candidate is not None
+            == [member.model_dump(mode="json") for member in await selection.members(snapshot)]
         )
+        observed = batch.policy.get("observed_main_sha") == snapshot.main_sha
+        advanced = snapshot.main_sha != batch.base_sha
+        pending_advance = advanced and compatible_rebuild and not observed
         if (
             batch.state != "active"
             or batch.deadline <= now
             or snapshot.branch != self.target_branch
-            or (snapshot.main_sha != batch.base_sha and not compatible_advance)
             or latest is None
             or latest.id != proposal.attempt_id
             or latest.state not in {"failed", "timed_out"}
@@ -2111,18 +2302,25 @@ class MergeQueue(Record):
             or reference.reference.get("repository") != snapshot.repository
             or reference.reference.get("candidate_sha") != proposal.candidate_sha
             or candidate is None
-            or (candidate.head_sha != proposal.candidate_sha and not compatible_advance)
+            or (
+                (advanced or candidate.head_sha != proposal.candidate_sha)
+                and not (compatible_rebuild and (observed or pending_advance))
+            )
         ):
             raise ValueError("Recovery does not match the current failed candidate")
         if proposal.action in {"retry", "defer"} and latest.number >= batch.max_attempts:
             raise ValueError("Validation attempt budget exhausted")
         for member in await proposal.targets():
-            selected = NativeSelection.model_validate(batch.candidate)
             current = snapshot.queue.entries.nodes if snapshot.queue else ()
-            if not any([await member.matches(entry) for entry in selected.entries]) or not any(
+            if not any([await member.matches(entry) for entry in selection.entries]) or not any(
                 [await member.matches(entry) for entry in current]
             ):
                 raise ValueError("Deferral does not match a current selected PR head")
+        if pending_advance:
+            raise RecoveryMainAdvancePending(
+                "Main advanced; the controller has not verified the rebuilt candidate yet. "
+                "Retry shortly."
+            )
         return batch, latest
 
     @staticmethod
@@ -2189,8 +2387,8 @@ class MergeQueue(Record):
                 raise ValueError("Queue is paused; operator resumption is required")
             if batch.policy.get("trust") != trust:
                 raise ValueError("Recovery policy changed")
-            batch, attempt = await self._recovery_attempt(session, proposal, snapshot, now)
             await self.require_recovery_budget(batch, decisions)
+            batch, attempt = await self._recovery_attempt(session, proposal, snapshot, now)
             selected_ids = {
                 entry.id for entry in NativeSelection.model_validate(batch.candidate).entries
             }
@@ -2225,6 +2423,13 @@ class MergeQueue(Record):
                     raise ValueError(
                         "Workflow exceptions require enabled policy and a failed attempt"
                     )
+                request = await session.scalar(
+                    select(Evidence.reference).where(
+                        Evidence.attempt_id == attempt.id, Evidence.key == "native-request"
+                    )
+                )
+                if request and request.get("coverage_source_attempt_id"):
+                    raise ValueError("A replacement with coverage exceptions must pass validation")
                 run = await session.scalar(
                     select(Evidence).where(
                         Evidence.attempt_id == attempt.id, Evidence.key == "validation-run"
@@ -2339,10 +2544,12 @@ class MergeQueue(Record):
             }
             survivors = [entry for entry in entries if entry.id in original]
             if error is None:
+                cutoff = max((entry.position for entry in survivors), default=0)
                 target = [
                     entry
                     for entry in entries
-                    if entry.id in removed_ids or entry.pull.number in removed_numbers
+                    if entry.id in removed_ids
+                    or (entry.position <= cutoff and entry.pull.number in removed_numbers)
                 ]
                 if (
                     saved.status != "applying"

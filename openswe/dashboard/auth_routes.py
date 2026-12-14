@@ -5,13 +5,23 @@ import logging
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlencode
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
+from openswe.config import ENV
 from openswe.dashboard.deps import SESSION_DEP, DashboardReadDep, session_is_admin
 from openswe.dashboard.dev_login import GhUnavailable, dev_login_enabled, gh_credentials
+from openswe.dashboard.embedded_connect import (
+    EmbeddedConnect,
+    EmbeddedConnectLaunch,
+    EmbeddedConnectRedeem,
+    EmbeddedConnectResult,
+    EmbeddedConnectStart,
+    EmbeddedRequesterDep,
+)
 from openswe.dashboard.github_link import GitHubLink
 from openswe.dashboard.langsmith_login import (
     LANGSMITH_LOGIN_CALLBACK_PATH,
@@ -51,13 +61,11 @@ from openswe.dashboard.oauth import (
     set_state_cookie,
     valid_handoff_challenge,
 )
-from openswe.dashboard.oauth_refresh import refresh_guard
 from openswe.dashboard.principal import DashboardPrincipal
 from openswe.dashboard.profiles import (
     upsert_access_token,
 )
 from openswe.dashboard.user_preferences import get_user_preferences
-from openswe.notifications.service import AppNotification
 from openswe.slack.oauth import slack_base_url, slack_oauth_configured
 from openswe.slack.recovery import SlackRecovery
 from openswe.users import User
@@ -147,12 +155,55 @@ async def github_link_login(
     )
 
 
+@router.post("/github/connect")
+async def github_connect_start(
+    body: EmbeddedConnectStart,
+    claims: EmbeddedRequesterDep,
+) -> EmbeddedConnectLaunch:
+    """Start linking GitHub from Robin mounted in LangSmith, which holds no Robin cookie."""
+    client_id = ENV.GITHUB_APP_CLIENT_ID.get()
+    if not client_id:
+        raise HTTPException(500, "GITHUB_APP_CLIENT_ID not configured")
+    if body.slack_recovery:
+        await SlackRecovery.read(body.slack_recovery, claims.user.id)
+    flow = await EmbeddedConnect.begin("github", body, claims.user)
+    return EmbeddedConnectLaunch(
+        url=GitHubLink.consent_url(GITHUB_AUTHORIZE_URL, client_id, flow.state())
+    )
+
+
+@router.post("/github/connect/redeem")
+async def github_connect_redeem(
+    body: EmbeddedConnectRedeem,
+    claims: EmbeddedRequesterDep,
+) -> EmbeddedConnectResult:
+    """Link the GitHub account a finished connect flow proved to the person who started it."""
+    result = EmbeddedConnect.redeem("github", body, claims.user)
+    recovery = result.get("slack_recovery")
+    slack_recovery = recovery if isinstance(recovery, str) else None
+    try:
+        await GitHubLink.from_handoff(result).join(
+            DashboardPrincipal.from_session(claims), slack_recovery=slack_recovery
+        )
+    except HTTPException as exc:
+        if not slack_recovery or exc.status_code not in {400, 409}:
+            raise
+        return EmbeddedConnectResult(
+            connected=False,
+            slack_recovery=slack_recovery,
+            error=EmbeddedConnect.failure_message(exc),
+        )
+    return EmbeddedConnectResult(connected=True)
+
+
 @router.post("/github/desktop/exchange")
 async def github_link_desktop_exchange(
     body: DesktopConnectExchange, response: Response, session: dict[str, Any] = SESSION_DEP
 ) -> dict[str, Any]:
     """Finish a desktop GitHub link with the app's own session."""
-    claims = redeem_connect_handoff(provider="github", code=body.code, verifier=body.verifier)
+    claims = redeem_connect_handoff(
+        provider="github", purpose="desktop", code=body.code, verifier=body.verifier
+    )
     principal = DashboardPrincipal.from_session(session)
     recovery = claims.get("slack_recovery")
     user = await GitHubLink.from_handoff(claims).join(
@@ -205,11 +256,20 @@ async def auth_callback(request: Request, state: str, code: str | None = None) -
     if not is_dashboard_state(state):
         # The GitHub App has this one callback, so MCP sign-ins return here too.
         return RedirectResponse(f"{MCP_SIGN_IN_CALLBACK_PATH}?{request.url.query}", 302)
-    if code is None:
-        raise HTTPException(400, "GitHub linking was cancelled — please retry")
     state_payload = decode_state(state)
     if state_payload.get("provider", "github") != "github":
         raise HTTPException(400, "oauth provider mismatch")
+    flow = EmbeddedConnect.resuming(state_payload, "github")
+    if flow is not None:
+        # The flow, not a Robin cookie this browser may hold, names who started it.
+        return RedirectResponse(
+            flow.finish({"failure": "GitHub linking was cancelled — please retry"})
+            if code is None
+            else await flow.settle(GitHubLink.from_code(code)),
+            status_code=302,
+        )
+    if code is None:
+        raise HTTPException(400, "GitHub linking was cancelled — please retry")
     state_nonce_hash = state_payload.get("nonce_hash")
     cookie_nonce = request.cookies.get(STATE_COOKIE_NAME)
     handoff = desktop_handoff_from_state(state_payload)
@@ -244,6 +304,7 @@ async def auth_callback(request: Request, state: str, code: str | None = None) -
         challenge, port = handoff
         handoff_code = issue_connect_handoff(
             provider="github",
+            purpose="desktop",
             challenge=challenge,
             claims={**link.handoff_claims(), "slack_recovery": slack_recovery},
         )
@@ -421,13 +482,44 @@ async def auth_langsmith_login(
     return response
 
 
+@router.post("/langsmith/connect")
+async def langsmith_connect_start(
+    body: EmbeddedConnectStart,
+    claims: EmbeddedRequesterDep,
+) -> EmbeddedConnectLaunch:
+    """Renew the LangSmith grant from Robin mounted in LangSmith, which holds no Robin cookie."""
+    if not langsmith_oauth_configured():
+        raise HTTPException(503, "LangSmith login is not configured")
+    if body.slack_recovery is not None:
+        raise HTTPException(400, "Slack recovery continues by connecting GitHub")
+    flow = await EmbeddedConnect.begin("langsmith", body, claims.user)
+    url = await LangSmithLogin().start(
+        redirect_uri=PublicOrigin.dashboard_api_base_url() + LANGSMITH_LOGIN_CALLBACK_PATH,
+        redirect_to=flow.return_url,
+        nonce=None,
+        handoff_challenge=None,
+        handoff_port=None,
+        connect_challenge=flow.challenge,
+        linking_user_id=flow.user_id,
+    )
+    return EmbeddedConnectLaunch(url=url)
+
+
+@router.post("/langsmith/connect/redeem")
+async def langsmith_connect_redeem(
+    body: EmbeddedConnectRedeem,
+    claims: EmbeddedRequesterDep,
+) -> EmbeddedConnectResult:
+    """Confirm a renewal flow the requester started; the callback already stored their grant."""
+    EmbeddedConnect.redeem("langsmith", body, claims.user)
+    return EmbeddedConnectResult(connected=True)
+
+
 @router.get("/langsmith/callback")
 async def auth_langsmith_callback(
     request: Request, state: str, code: str | None = None
 ) -> Response:
     """Finish LangSmith sign-in on the callback the LangSmith OAuth client registers."""
-    if not code:
-        raise HTTPException(400, "LangSmith sign-in was cancelled — please retry")
     payload = decode_state(state)
     if payload.get("provider") != "langsmith":
         raise HTTPException(400, "oauth provider mismatch")
@@ -436,6 +528,16 @@ async def auth_langsmith_callback(
         != PublicOrigin.dashboard_api_base_url() + LANGSMITH_LOGIN_CALLBACK_PATH
     ):
         raise HTTPException(400, "LangSmith sign-in used another callback — please retry")
+    login = LangSmithLogin()
+    flow = EmbeddedConnect.resuming(payload, "langsmith")
+    if flow is not None:
+        # The flow names whose grant this renews; no Robin session is issued.
+        return RedirectResponse(
+            flow.finish({"failure": "LangSmith sign-in was cancelled — please retry"})
+            if not code
+            else await flow.settle(login.renew(UUID(flow.user_id), payload, code)),
+            status_code=302,
+        )
     handoff = desktop_handoff_from_state(payload)
     nonce_hash = payload.get("nonce_hash")
     cookie_nonce = request.cookies.get(STATE_COOKIE_NAME)
@@ -445,7 +547,8 @@ async def auth_langsmith_callback(
         or not hmac.compare_digest(hash_state_nonce(cookie_nonce), nonce_hash)
     ):
         raise HTTPException(400, "oauth state mismatch — please retry login")
-    login = LangSmithLogin()
+    if not code:
+        raise HTTPException(400, "LangSmith sign-in was cancelled — please retry")
     account, tokens, token_endpoint, requested_at = await login.complete(payload, code)
     user = await User.sign_in(
         "langsmith",
@@ -455,23 +558,7 @@ async def auth_langsmith_callback(
         avatar_url=account.picture,
         authorization=account,
     )
-    key = f"user:{user.id}"
-    async with refresh_guard("langsmith_login", key):
-        await login.save(
-            key,
-            tokens,
-            token_endpoint,
-            email=account.email or None,
-            requested_at=requested_at,
-        )
-        try:
-            await AppNotification.resolve(user.id, key_prefix="langsmith-login-lost:")
-        except Exception:
-            logger.warning(
-                "Could not retire a recovered login warning",
-                extra={"robin_user_id": str(user.id)},
-                exc_info=True,
-            )
+    await login.keep(user, account, tokens, token_endpoint, requested_at)
     if handoff is None:
         session_jwt = issue_session(
             login=user.session_login,

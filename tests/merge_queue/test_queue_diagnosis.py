@@ -11,10 +11,11 @@ from langchain_core.messages import ToolMessage
 from pydantic import JsonValue
 from tenacity import wait_none
 
+from openswe.github.pull_request_status import DequeuedPull
 from openswe.merge_queue import diagnosis
 from openswe.merge_queue.configuration import QueueConfiguration
 from openswe.merge_queue.controller import QueueController
-from openswe.merge_queue.diagnosis import QueueBusy, QueueRecovery
+from openswe.merge_queue.diagnosis import ConflictRepair, QueueBusy, QueueRecovery
 from openswe.merge_queue.dispatch import ConflictRemoval, ConflictRemovalResult
 from openswe.merge_queue.models import Lease
 from openswe.merge_queue.recovery import (
@@ -24,6 +25,8 @@ from openswe.merge_queue.recovery import (
     RecoveryQuarantine,
     RecoverySettings,
     RecoveryThread,
+    ValidationCancellation,
+    WatchdogEscalation,
 )
 from openswe.merge_queue.store import BatchHistory, MergeQueue
 from openswe.run_config import RunConfig
@@ -60,6 +63,7 @@ class SlackDelivery:
                 "metadata": kwargs["metadata"],
                 "text": kwargs["text"],
                 "channel": kwargs["channel"],
+                **({"thread_ts": kwargs["thread_ts"]} if "thread_ts" in kwargs else {}),
             }
         )
         raise TimeoutError("Slack accepted the message but the response was lost")
@@ -123,14 +127,25 @@ class RecoveryTurn:
 
 
 class TestRecoveryQuarantine:
-    @pytest.mark.parametrize("outcome", ["confirmed", "already", "wrong-id", "no-dev", "no-budget"])
+    @pytest.mark.parametrize(
+        "outcome", ["confirmed", "already", "wrong-id", "no-prod", "no-budget"]
+    )
     async def test_only_bound_retry_uses_dev_homebase(self, monkeypatch, outcome):
-        request = RecoveryQuarantine(
-            batch_id=uuid7(),
-            attempt_id=uuid7(),
-            candidate_sha="a" * 40,
-            reason="Same intermittent failure on main",
-            test_identity_id=uuid7(),
+        failed_run = {
+            "ci_run_id": "47243956758-1",
+            "ci_run_attempt": 2,
+            "commit_sha": "a" * 40,
+            "failure_message": "Expected OK",
+        }
+        request = RecoveryQuarantine.model_validate(
+            {
+                "batch_id": uuid7(),
+                "attempt_id": uuid7(),
+                "candidate_sha": "a" * 40,
+                "reason": "Same intermittent failure on main",
+                "test_identity_id": uuid7(),
+                "failed_run": failed_run,
+            }
         )
         config = QueueConfiguration(
             routing_id=uuid7(),
@@ -165,43 +180,44 @@ class TestRecoveryQuarantine:
             else [str(uuid7() if outcome == "wrong-id" else request.test_identity_id)]
         )
         result = {"quarantined_test_identity_ids": ids}
-        dev = Mock()
-        dev.name = "mcp_lmt_homebase_dev_flaky_tests_quarantine"
-        dev.metadata = {"mcp_tool_name": "homebase_dev_flaky_tests_quarantine"}
-        dev.ainvoke = AsyncMock(
+        prod = Mock()
+        prod.name = "mcp_lmt_homebase_prod_bot_flaky_tests_quarantine"
+        prod.metadata = {"mcp_tool_name": "homebase_prod_bot_flaky_tests_quarantine"}
+        prod.ainvoke = AsyncMock(
             return_value=ToolMessage(
                 content=json.dumps(result),
                 tool_call_id="quarantine",
                 artifact={"structured_content": result},
             )
         )
-        prod = Mock()
-        prod.name = "mcp_lmt_homebase_bot_flaky_tests_quarantine"
-        prod.metadata = {"mcp_tool_name": "homebase_bot_flaky_tests_quarantine"}
-        prod.ainvoke = AsyncMock()
+        dev = Mock()
+        dev.name = "mcp_lmt_homebase_dev_bot_flaky_tests_quarantine"
+        dev.metadata = {"mcp_tool_name": "homebase_dev_bot_flaky_tests_quarantine"}
+        dev.ainvoke = AsyncMock()
         monkeypatch.setattr(
             diagnosis,
             "load_mcp_tools",
-            AsyncMock(return_value=[prod] if outcome == "no-dev" else [prod, dev]),
+            AsyncMock(return_value=[dev] if outcome == "no-prod" else [dev, prod]),
         )
 
         if outcome in {"confirmed", "already"}:
             assert await service.quarantine(request) == result
-            assert dev.ainvoke.call_args.args[0]["args"] == {
+            assert prod.ainvoke.call_args.args[0]["args"] == {
                 "test_identity_ids": [str(request.test_identity_id)],
                 "reason": request.reason,
+                "failed_run": failed_run,
             }
         else:
             error = {
                 "no-budget": "Recovery decision budget exhausted",
                 "wrong-id": "quarantine was not confirmed",
-                "no-dev": "Dev Homebase quarantine tool is unavailable",
+                "no-prod": "Production Homebase quarantine tool is unavailable",
             }[outcome]
             with pytest.raises(ValueError, match=error):
                 await service.quarantine(request)
             if outcome != "wrong-id":
-                dev.ainvoke.assert_not_awaited()
-        prod.ainvoke.assert_not_awaited()
+                prod.ainvoke.assert_not_awaited()
+        dev.ainvoke.assert_not_awaited()
 
 
 class TestRecoveryDelivery:
@@ -219,35 +235,59 @@ class TestRecoveryDelivery:
         return service, state, slack
 
     @pytest.mark.usefixtures("registry_db")
-    @pytest.mark.parametrize("minutes", [3, 15])
-    async def test_bound_retry_advances_only_a_later_automatic_timer(self, monkeypatch, minutes):
+    @pytest.mark.parametrize("paused,queued", [(False, True), (True, True), (False, False)])
+    async def test_watchdog_schedules_one_queue_job_without_a_batch(
+        self, monkeypatch, paused, queued
+    ):
         service, _, _ = await self.setup(monkeypatch)
         service.queue.id, service.queue.routing_id = uuid7(), uuid7()
-        service.queue.paused = False
-        batch_id = uuid7()
-        service.queue.recovery_batches = AsyncMock(return_value=[batch_id])
-        service.queue.history = AsyncMock(
-            return_value=Mock(batch=Mock(policy={}), running_validation_id=Mock(return_value=42))
-        )
-        await service.schedule(batch_id, minutes=minutes)
-        await service.schedule(batch_id, minutes=15, investigate=True)
-        key = f"{diagnosis.JOB}:{batch_id}"
-        automatic = await diagnosis.jobs.get(key)
-        followup = await diagnosis.jobs.get(f"{key}:followup")
-        assert automatic is not None and followup is not None
-
+        service.queue.paused = paused
+        entry = {
+            "id": "entry",
+            "position": 1,
+            "state": "QUEUED",
+            "enqueued_at": datetime.now(UTC).isoformat(),
+            "pull": {
+                "number": 1,
+                "head_sha": "b" * 40,
+                "state": "OPEN",
+                "review_decision": "APPROVED",
+                "draft": False,
+                "branch": "main",
+                "repository": "langchain-ai/langchainplus",
+            },
+        }
+        service.queue.native_snapshot = {
+            "repository_id": 1,
+            "repository": "langchain-ai/langchainplus",
+            "branch": "main",
+            "main_sha": "a" * 40,
+            "queue": {
+                "id": "queue",
+                "entries": {
+                    "nodes": [entry] if queued else [],
+                    "total_count": int(queued),
+                    "has_next": False,
+                },
+            },
+        }
+        service.queue.recovery_batches = AsyncMock(return_value=[])
+        batch_key = f"{diagnosis.JOB}:{uuid7()}:followup"
+        followup = await diagnosis.jobs.schedule(diagnosis.JOB, {}, key=batch_key)
         before = datetime.now(UTC)
         await service.reconcile(Mock(spec=Lease))
         after = datetime.now(UTC)
-
+        key = f"{diagnosis.JOB}:{service.queue.id}:watchdog"
+        job = await diagnosis.jobs.get(key)
+        await service.reconcile(Mock(spec=Lease))
         updated = await diagnosis.jobs.get(key)
-        assert updated is not None and updated.id == automatic.id
-        if minutes == 15:
-            assert before + timedelta(minutes=5) <= updated.due_at <= after + timedelta(minutes=5)
+        assert (await diagnosis.jobs.get(batch_key)) == followup
+        assert updated == job
+        if paused or not queued:
+            assert job is None
         else:
-            assert updated.due_at == automatic.due_at
-        kept = await diagnosis.jobs.get(f"{key}:followup")
-        assert kept is not None and kept.due_at == followup.due_at
+            assert job is not None
+            assert before + timedelta(minutes=5) <= job.due_at <= after + timedelta(minutes=5)
 
     @pytest.mark.parametrize("root", [False, True])
     async def test_lost_slack_response_is_reconciled_without_another_send(self, monkeypatch, root):
@@ -261,16 +301,59 @@ class TestRecoveryDelivery:
         )
         assert slack.posts == 1
 
-    @pytest.mark.parametrize("outcome", ["confirmed", "replacement", "uncertain", "forbidden"])
     @pytest.mark.parametrize(
-        "reason",
-        ["conflict", "unmergeable", "stale_head", "unproven_squash", "unresolved_threads"],
+        "outcome, reason, repository, override, repair_enabled, conflict_source",
+        [
+            (outcome, reason, "langchain-ai/langchainplus", None, True, None)
+            for outcome in ("confirmed", "replacement", "uncertain", "forbidden")
+            for reason in (
+                "conflict",
+                "unmergeable",
+                "stale_head",
+                "unproven_squash",
+                "unresolved_threads",
+            )
+        ]
+        + [
+            ("confirmed", "unmergeable", "langchain-ai/langchainplus", False, False, None),
+            ("confirmed", "unmergeable", "acme/widgets", None, False, None),
+            ("confirmed", "unmergeable", "acme/widgets", True, True, None),
+            ("confirmed", "unmergeable", "langchain-ai/langchainplus", None, True, "main"),
+            ("confirmed", "conflict", "langchain-ai/langchainplus", None, True, "main"),
+            ("confirmed", "unmergeable", "langchain-ai/langchainplus", None, True, "queue"),
+        ],
     )
-    async def test_conflict_notice_deduplicates_across_ticks(self, monkeypatch, outcome, reason):
+    async def test_conflict_notice_deduplicates_across_ticks(
+        self, monkeypatch, outcome, reason, repository, override, repair_enabled, conflict_source
+    ):
         service, _, slack = await self.setup(monkeypatch)
-        service.config.repository, service.config.repository_id = "acme/widgets", 42
+        if override is not None:
+            settings = service.config.recovery.model_copy(update={"repair_conflicts": override})
+            service.config.recovery = RecoverySettings.model_validate(settings.model_dump())
+        service.config.repository, service.config.repository_id = repository, 42
+        service.config.routing_id = uuid7()
+        service.config.policy = Mock(validation=Mock())
+        repair_jobs = {}
+
+        async def schedule(kind, payload, *, key, due_at, replace):
+            assert kind == diagnosis.REPAIR_JOB
+            assert not replace
+            work = ConflictRepair.model_validate(payload)
+            if work.report_only:
+                assert due_at == work.deadline
+            else:
+                assert (
+                    now + timedelta(seconds=15)
+                    <= due_at
+                    <= datetime.now(UTC) + timedelta(seconds=15)
+                )
+            repair_jobs.setdefault(key, work)
+
+        monkeypatch.setattr(diagnosis.jobs, "schedule", schedule)
         service.queue.id = uuid7()
-        service.operator = AsyncMock(return_value=Mock(slack_user_id="UOPERATOR"))
+        monkeypatch.setattr(
+            QueueRecovery, "operator", AsyncMock(return_value=Mock(slack_user_id="UOPERATOR"))
+        )
         connection = AsyncMock()
         connection.__aenter__.return_value.repo = Mock(
             return_value=Mock(
@@ -283,6 +366,7 @@ class TestRecoveryDelivery:
         monkeypatch.setattr(
             diagnosis.User, "for_login", AsyncMock(return_value=Mock(slack_user_id="UAUTHOR"))
         )
+        now = datetime.now(UTC)
         request = ConflictRemoval(
             reason=reason,
             candidate_sha="d" * 40 if reason == "unproven_squash" else None,
@@ -305,20 +389,33 @@ class TestRecoveryDelivery:
             forbidden=outcome == "forbidden",
         )
         with pytest.raises(TimeoutError):
-            await service.notify_conflict(request, result)
+            await service.notify_conflict(
+                request, result, enqueue_event_id="added", conflict_source=conflict_source
+            )
         later = request.model_copy(update={"expires_at": request.expires_at + timedelta(minutes=1)})
-        await service.notify_conflict(later, result)
+        await service.notify_conflict(
+            later, result, enqueue_event_id="added", conflict_source=conflict_source
+        )
         assert slack.posts == 1
         text = slack.messages[0]["text"]
         assert isinstance(text, str)
         assert "<@UAUTHOR>" in text
+        assert ("can tag Robin here" in text) == (conflict_source == "queue")
+        assert ("conflicts with an earlier queued PR" in text) == (conflict_source == "queue")
+        assert ("due to a conflict with main" in text) == (
+            conflict_source == "main" and reason == "unmergeable"
+        )
+        assert ("GitHub reported a conflict with main" in text) == (
+            conflict_source == "main" and reason == "conflict"
+        )
+        assert ("will attempt to update the PR from main" in text) == (conflict_source == "main")
         assert {
             "confirmed": "Robin dequeued",
             "replacement": "changed during automatic removal",
             "uncertain": "could not confirm",
             "forbidden": "permissions",
         }[outcome] in text
-        if outcome == "confirmed":
+        if outcome == "confirmed" and conflict_source is None:
             assert {
                 "conflict": "merge conflicts",
                 "unmergeable": "unmergeable",
@@ -326,6 +423,68 @@ class TestRecoveryDelivery:
                 "unproven_squash": "could not prove",
                 "unresolved_threads": "review conversation",
             }[reason] in text
+        if repair_enabled and outcome == "confirmed" and reason in {"conflict", "unmergeable"}:
+            repair, report = sorted(repair_jobs.values(), key=lambda work: work.report_only)
+            assert repair.request == later
+            assert repair.enqueue_event_id == "added"
+            assert report.report_only and report.notice_ts == repair.notice_ts
+            assert report.recipient_id == "UAUTHOR"
+            if conflict_source is None:
+                assert "may investigate" in text
+            pull = DequeuedPull.model_validate(
+                {
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "headRefOid": request.head_sha,
+                    "baseRefName": "main",
+                    "headRepository": {"nameWithOwner": repository},
+                    "isInMergeQueue": False,
+                    "isMergeQueueEnabled": True,
+                    "timelineItems": {
+                        "nodes": [
+                            {
+                                "__typename": "AddedToMergeQueueEvent",
+                                "id": "added",
+                                "createdAt": now,
+                            },
+                            {
+                                "__typename": "RemovedFromMergeQueueEvent",
+                                "id": "removed",
+                                "createdAt": now,
+                                "actor": {"databaseId": 314},
+                            },
+                        ]
+                    },
+                }
+            )
+            assert repair.removal_id(pull, repository, 314) == "removed"
+            assert repair.removal_id(pull, repository, 315) is None
+            assert (
+                repair.model_copy(update={"enqueue_event_id": "previous-add"}).removal_id(
+                    pull, repository, 314
+                )
+                is None
+            )
+            service.queue.mode = "native"
+            monkeypatch.setattr(MergeQueue, "load", AsyncMock(return_value=service.queue))
+            monkeypatch.setattr(QueueConfiguration, "load", AsyncMock(return_value=service.config))
+            repo = connection.__aenter__.return_value.repo.return_value
+            repo.pull_request.return_value.dequeue_state = AsyncMock(
+                return_value=pull.model_copy(update={"is_in_merge_queue": True})
+            )
+            monkeypatch.setattr(QueueController, "open_repo", Mock(return_value=connection))
+            connection.__aenter__.return_value = repo
+            service.config.check_app_id = None
+            service.config.mode = "native"
+            job = Mock(payload=report.model_dump(mode="json"))
+            with pytest.raises(TimeoutError):
+                await service.run_conflict_repair(job)
+            await service.run_conflict_repair(job)
+            assert slack.posts == 2
+            assert slack.messages[-1]["thread_ts"] == slack.messages[0]["ts"]
+            assert "back in the merge queue" in slack.messages[-1]["text"]
+        else:
+            assert not repair_jobs
         if outcome == "uncertain":
             with pytest.raises(TimeoutError):
                 await service.notify_conflict(later, ConflictRemovalResult(removed=removed))
@@ -370,23 +529,23 @@ class TestRecoveryDelivery:
         with pytest.raises(PermissionError, match="authorization changed"):
             await service.bound(read_only=read_only)
 
-    async def test_watchdog_requires_scheduled_run_for_exact_batch_and_operator(self, monkeypatch):
+    async def test_watchdog_requires_scheduled_queue_run_and_operator(self, monkeypatch):
         service, state, _ = await self.setup(monkeypatch)
         service.queue.id = uuid7()
-        batch_id = uuid7()
-        history = Mock()
-        service.queue.history = AsyncMock(return_value=history)
+        context = {"paused": False}
+        service.watchdog_status = AsyncMock(return_value=context)
         service.operator = AsyncMock(return_value=Mock(id=state.settings.operator_id))
         cfg = RunConfig(
-            thread_id=service.watchdog_thread_id(batch_id),
+            thread_id=service.watchdog_thread_id(),
             origin=RunOrigin.AUTOMATION,
-            started_by_id=f"{diagnosis.WATCHDOG}:{batch_id}",
+            started_by_id=f"{diagnosis.WATCHDOG}:queue",
             user_id=str(state.settings.operator_id),
         )
         monkeypatch.setattr(RunConfig, "from_runtime", lambda: cfg)
-        assert await service.watchdog_history() == history
+        assert await service.status() == context
         for changed in (
-            {"thread_id": service.watchdog_thread_id(uuid7())},
+            {"thread_id": str(uuid7())},
+            {"started_by_id": f"{diagnosis.WATCHDOG}:{uuid7()}"},
             {"origin": RunOrigin.DASHBOARD},
             {"user_id": str(uuid7())},
         ):
@@ -394,7 +553,105 @@ class TestRecoveryDelivery:
                 RunConfig, "from_runtime", lambda changed=changed: cfg.model_copy(update=changed)
             )
             with pytest.raises(PermissionError, match="scheduled watchdog"):
-                await service.watchdog_history()
+                await service.status()
+
+    @pytest.mark.parametrize("watchdog,paused", [(True, False), (True, True), (False, False)])
+    async def test_watchdog_dequeue_needs_no_batch_or_snapshot(self, monkeypatch, watchdog, paused):
+        service, _, _ = await self.setup(monkeypatch)
+        service.queue.id, service.queue.bound_routing_id = uuid7(), uuid7()
+        service.queue.paused, service.queue.native_snapshot = paused, None
+        service.config.repository_id = 42
+        service.is_watchdog = AsyncMock(return_value=watchdog)
+        schedule = AsyncMock()
+        monkeypatch.setattr(diagnosis.jobs, "schedule", schedule)
+        member = RecoveryMember(entry_id="tail", number=42, head_sha="a" * 40)
+        evidence = "This entry blocks the queue's candidate construction."
+        if not watchdog or paused:
+            with pytest.raises(ValueError if paused else PermissionError):
+                await service.dequeue_watchdog(member, evidence)
+            schedule.assert_not_awaited()
+            return
+        assert await service.dequeue_watchdog(member, evidence) == {"scheduled": True}
+        kind, payload = schedule.call_args.args
+        assert kind == diagnosis.JOB_KIND
+        job = diagnosis.QueueJob.model_validate(payload)
+        assert job.queue_id == service.queue.id
+        assert job.routing_id == service.queue.bound_routing_id
+        assert job.conflict is not None
+        assert job.conflict.reason == "operator"
+        assert job.conflict.main_sha is None
+        assert job.conflict.entry_id == member.entry_id
+        assert job.conflict.number == member.number
+        assert job.conflict.head_sha == member.head_sha
+        assert job.conflict.evidence == evidence
+        assert schedule.call_args.kwargs["replace"] is False
+
+    @pytest.mark.parametrize("changed", ["none", "head", "entry", "paused", "channel"])
+    async def test_watchdog_alert_only_posts_for_current_queue_target(self, monkeypatch, changed):
+        service, state, slack = await self.setup(monkeypatch)
+        service.queue.id, service.queue.routing_id = uuid7(), uuid7()
+        service.queue.target_branch, service.queue.paused = "main", False
+        service.config.repository, service.config.repository_id = "langchain-ai/langchainplus", 42
+        service.config.mode, service.config.check_app_id = "native", None
+        service.operator = AsyncMock(return_value=Mock(slack_user_id="UOPERATOR"))
+        service.watchdog_needed = Mock(return_value=True)
+        service.is_watchdog = AsyncMock(return_value=False)
+        schedule = AsyncMock()
+        monkeypatch.setattr(diagnosis.jobs, "schedule", schedule)
+        request = WatchdogEscalation(
+            member=RecoveryMember(entry_id="entry", number=42, head_sha="a" * 40),
+            evidence="GitHub reports a persistent blocker; <!channel> is untrusted text",
+            suggested_action="Consider removing this PR from the queue.",
+        )
+        with pytest.raises(PermissionError, match="scheduled queue watchdog"):
+            await service.escalate_watchdog(request)
+        assert not schedule.called
+
+        service.is_watchdog.return_value = True
+        assert await service.escalate_watchdog(request) == {"scheduled": True}
+        job = Mock(payload=schedule.call_args.args[1], key=schedule.call_args.kwargs["key"])
+        monkeypatch.setattr(QueueConfiguration, "load", AsyncMock(return_value=service.config))
+        monkeypatch.setattr(QueueRecovery, "current", AsyncMock(return_value=service))
+        entry = Mock(
+            id="replacement" if changed == "entry" else "entry",
+            enqueued_at=datetime.now(UTC) - timedelta(minutes=15),
+            pull=Mock(number=42, head_sha=("b" if changed == "head" else "a") * 40, state="OPEN"),
+        )
+        snapshot = Mock(repository_id=42, queue=Mock(entries=Mock(nodes=[entry])))
+        connection = AsyncMock()
+        connection.__aenter__.return_value.native_queue = AsyncMock(return_value=snapshot)
+        monkeypatch.setattr(QueueController, "open_repo", Mock(return_value=connection))
+        service.queue.paused = changed == "paused"
+        if changed == "channel":
+            service.config.recovery = state.settings.model_copy(update={"channel_id": "C654321"})
+
+        if changed == "none":
+            with pytest.raises(TimeoutError, match="Slack accepted"):
+                await QueueRecovery.run(job)
+            await QueueRecovery.run(job)
+            assert slack.posts == 1
+            assert slack.messages[0]["channel"] == state.settings.channel_id
+            text = str(slack.messages[0]["text"])
+            assert "<@UOPERATOR>" in text
+            assert "https://github.com/langchain-ai/langchainplus/pull/42" in text
+            assert "&lt;!channel&gt;" in text
+            assert request.suggested_action in text
+        else:
+            await QueueRecovery.run(job)
+            assert slack.posts == 0
+
+    async def test_queue_watchdog_cannot_cancel_a_replaced_batch(self, monkeypatch):
+        service, _, _ = await self.setup(monkeypatch)
+        service.is_watchdog = AsyncMock(return_value=True)
+        service.leased = Mock(return_value=AsyncMock())
+        service.queue.active_native_batch = AsyncMock(return_value=Mock(id=uuid7()))
+        service.queue.history = AsyncMock()
+        request = ValidationCancellation(
+            batch_id=uuid7(), attempt_id=uuid7(), run_id=42, reason="Validation is blocked"
+        )
+        with pytest.raises(ValueError, match="no longer belongs"):
+            await service.cancel_validation(request)
+        service.queue.history.assert_not_awaited()
 
     @pytest.mark.parametrize(
         "caller",
@@ -799,7 +1056,20 @@ class TestRecoveryDelivery:
             finally:
                 first.cancel()
                 await asyncio.gather(first, return_exceptions=True)
-        elif outcome == "ok" or monitoring:
+        elif monitoring:
+            await QueueRecovery.run(job)
+            dispatch.assert_not_awaited()
+            service.watchdog_needed = Mock(return_value=not paused)
+            job = Mock(
+                key=f"{diagnosis.JOB}:{service.queue.id}:watchdog",
+                payload={
+                    "queue_id": str(service.queue.id),
+                    "routing_id": str(service.queue.routing_id),
+                    "watchdog": True,
+                },
+            )
+            await QueueRecovery.run(job)
+        elif outcome == "ok":
             await QueueRecovery.run(job)
         else:
             with pytest.raises(TimeoutError):
@@ -822,7 +1092,10 @@ class TestRecoveryDelivery:
                 assert dispatch.call_args.kwargs["system_billing"] is True
             history.batch.state = "landed"
             await QueueRecovery.run(job)
-            assert dispatch.await_count == (0 if busy else 1)
+            assert dispatch.await_count == (0 if busy else 2)
+            service.watchdog_needed.return_value = False
+            await QueueRecovery.run(job)
+            assert dispatch.await_count == (0 if busy else 2)
             service.post_once.assert_not_awaited()
             return
         assert threads.create.call_args.kwargs["metadata"]["visibility"] == "public"

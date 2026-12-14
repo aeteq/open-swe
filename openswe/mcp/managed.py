@@ -34,13 +34,12 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 from urllib.parse import quote
 
 import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
 from openswe.config import ENV
@@ -53,13 +52,12 @@ from openswe.dashboard.langsmith_oauth import (
 )
 from openswe.encryption import EncryptionKeyMissingError
 from openswe.mcp.models import MCPConnection, MCPScope
-from openswe.mcp.runtime import MCPSource, MCPTools, refresh_mcp_catalog
+from openswe.mcp.runtime import (
+    MCPSource,
+    refresh_mcp_catalog,
+)
 from openswe.mcp.sealed import SealedListing
 from openswe.mcp.transport import MCPCredentialMissing, MCPDiscoveryError, mcp_http_client
-from openswe.slack.allowed_bots import authorized_slack_bot_run
-
-if TYPE_CHECKING:
-    from openswe.run_config import RunConfig
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +72,8 @@ CONSENT_SESSIONS_PATH = "/v1/agent-auth/oauth-authorization-sessions"
 # Slack access is the workspace server slack_user. LMT names a built-in's kit tools
 # langsmith_<key>_<tool>, and lists the built-in itself under its key.
 PERSONAL_HIDDEN_BUILTINS = ("slack",)
+# LMT names the tool that connects an unconnected server connect_<server slug>.
+LMT_CONNECT_TOOL_PREFIX = "connect_"
 _TIMEOUT_SECONDS = 30
 _MAX_PAGES = 5
 # A caller's LangSmith listings are answered from a cached copy, kept up to a day and read
@@ -152,6 +152,15 @@ class ManagedServer(BaseModel):
     icon_url: str | None = None
     icon_dark_url: str | None = None
 
+    connection_slug: str | None = None
+    """The Agent Auth connection the server's credential lives in; servers sharing one
+    connect once. None when it needs no credential, or LMT predates connection slugs."""
+    credential_status: str | None = None
+    """LMT's own word for the caller's credential: connected, needs_connect,
+    needs_reconnect or unavailable."""
+    credential_source: Literal["workspace", "caller", "none"] | None = None
+    upstream_url: str | None = None
+
     @classmethod
     def from_lmt(cls, item: object) -> ManagedServer | None:
         if not isinstance(item, dict):
@@ -162,6 +171,9 @@ class ManagedServer(BaseModel):
         connection = item.get("connection")
         kind = connection.get("type") if isinstance(connection, dict) else None
         icon_url, icon_dark_url = item.get("icon_url"), item.get("icon_dark_url")
+        slug = connection.get("slug") if isinstance(connection, dict) else None
+        status, source = item.get("credential_status"), item.get("credential_source")
+        upstream_url = item.get("upstream_url")
         return cls(
             id=server_id,
             name=name,
@@ -172,6 +184,10 @@ class ManagedServer(BaseModel):
             personal=item.get("scope") == "personal",
             icon_url=icon_url if isinstance(icon_url, str) else None,
             icon_dark_url=icon_dark_url if isinstance(icon_dark_url, str) else None,
+            connection_slug=slug if isinstance(slug, str) and slug else None,
+            credential_status=status if isinstance(status, str) and status else None,
+            credential_source=source if source in ("workspace", "caller", "none") else None,
+            upstream_url=upstream_url if isinstance(upstream_url, str) and upstream_url else None,
         )
 
     @property
@@ -317,11 +333,19 @@ class _KitConnection(_LMTConnection):
     def allows_tool(self, name: str) -> bool:
         return not any(name.startswith(f"langsmith_{key}_") for key in self.hidden_builtins)
 
-    async def unusable_tools(self) -> set[str]:
+    async def tool_filter(self) -> Callable[[str], bool]:
+        """With ``connected_only``, leaves out the tools of services the caller has not
+        connected and the connect tool LMT may list for one. A server the kit links whole
+        names no tools, so its tools are kept by default."""
         if not self.connected_only:
-            return set()
+            return lambda _name: True
         servers = await self._servers()
-        return {name for server in servers if not server.connected for name in server.tool_names}
+        unusable = {name for s in servers if not s.connected for name in s.tool_names}
+        linked = {name for s in servers if s.connected for name in s.tool_names}
+        return lambda name: (
+            name not in unusable
+            and (name in linked or not name.startswith(LMT_CONNECT_TOOL_PREFIX))
+        )
 
     async def _servers(self) -> list[_KitServer]:
         """The caller's connection to each server the kit uses. A failed read, or a status
@@ -461,10 +485,13 @@ class ManagedTools(ABC):
             }
         )
 
-    async def kit_servers(self, *, fresh: bool = False) -> list[ManagedServer]:
+    async def kit_servers(
+        self, *, fresh: bool = False, with_hidden: bool = False
+    ) -> list[ManagedServer]:
         """The servers whose tools the caller's runs load, the kit's and their own, with
         the caller's state of each; ``fresh`` asks LangSmith now rather than take the
-        cached copy."""
+        cached copy, and ``with_hidden`` keeps the built-ins left out of the caller's kit
+        (``hidden_builtins``)."""
         linked: set[str] | None = None
         if not self.built_per_caller:
             cached = await self._cached("kit", fresh=fresh)
@@ -472,7 +499,7 @@ class ManagedTools(ABC):
         return [
             server
             for server in await self.servers(fresh=fresh)
-            if server.id not in self.hidden_builtins
+            if (with_hidden or server.id not in self.hidden_builtins)
             and (linked is None or server.id in linked or self._loads_own(server))
         ]
 
@@ -876,31 +903,6 @@ class BotTools(ManagedTools):
         """Any run may call the bot's tools."""
         return
 
-    @staticmethod
-    def alert_only(tool: BaseTool) -> bool:
-        """Whether only alert runs may use ``tool``."""
-        name = (tool.metadata or {}).get("mcp_tool_name")
-        return isinstance(name, str) and any(
-            name.startswith(prefix) for prefix in ENV.LMT_BOT_ALERT_ONLY_TOOLS.get_list()
-        )
-
-    @staticmethod
-    async def alert_run(cfg: RunConfig) -> bool:
-        """Whether the run is an allowed bot's own thread in a channel
-        ``LMT_BOT_ALERT_TRIGGERS`` pairs it with, with no person behind the run."""
-        triggers = ENV.LMT_BOT_ALERT_TRIGGERS.get_list()
-        if not triggers or cfg.slack_thread is None:
-            return False
-        bot = await authorized_slack_bot_run(cfg)
-        return bot is not None and f"{cfg.slack_thread.channel_id}:{bot.bot_id}" in triggers
-
-    @classmethod
-    async def for_run(cls, tools: MCPTools, cfg: RunConfig) -> MCPTools:
-        """``tools`` less the alert-only ones, unless the run is an alert run."""
-        if not any(cls.alert_only(tool) for tool in tools) or await cls.alert_run(cfg):
-            return tools
-        return tools.where(lambda tool: not cls.alert_only(tool))
-
 
 class BotKitViewer(PersonalTools):
     """Robin's bot kit as one admin reads it, to show which services the bot can use.
@@ -945,16 +947,22 @@ class BotKitViewer(PersonalTools):
 
     async def _load_kit_servers(self) -> list[str]:
         """The servers the bot kit links, from the kit's record, which the admin may read
-        with ``mcp-servers:read`` alone; its connections would need them to invoke tools."""
+        with ``mcp-servers:read`` alone; its connections would need them to invoke tools.
+        A kit links a server through one of its tools or as a whole (``servers``)."""
         kit = self.kit()
         if kit is None:
             return []
         body = (await self._request("GET", f"{KITS_PATH}/{quote(kit, safe='')}")).json()
-        links = body.get("tools") if isinstance(body, dict) else None
+        links = [
+            link
+            for field in ("tools", "servers")
+            if isinstance(body, dict) and isinstance(listed := body.get(field), list)
+            for link in listed
+        ]
         return sorted(
             {
                 source
-                for link in (links if isinstance(links, list) else [])
+                for link in links
                 if isinstance(link, dict)
                 and isinstance(
                     source := link.get("server_id") or link.get("builtin_server_key"), str

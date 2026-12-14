@@ -82,9 +82,12 @@ class SurfaceModels:
 
     # Model routes the agent's model selection picks between, by route name.
     routes: Mapping[str, ModelChoice] = field(default_factory=dict)
-    fallback: ModelChoice | None = None
     # What a text-only model's call goes to once the conversation holds an image.
     vision: ModelChoice | None = None
+    # Whether a call that fails transiently retries on its provider's backup model.
+    falls_back: bool = True
+    # Whether a model a person asks for during the run falls back (``RunModels``).
+    requested_falls_back: bool = True
 
 
 @dataclass(frozen=True)
@@ -108,10 +111,15 @@ class ToolSurface:
     excluded: frozenset[str] = frozenset()
     tools: dict[str, BaseTool] = field(default_factory=dict)
     integration_names: list[str] = field(default_factory=list)
+    # Whether the run discovers MCP tools, which it finds with ``search_tools``.
+    mcp_search: bool = False
     # MCP servers whose credential is an MDA connection, which the MDA run connects to itself.
     mcp_servers: Sequence[McpServerSpec] = ()
     # A review's browser; None gives a review none. The coding agent always has its own.
     browser: BrowserSpec | None = None
+    # Whether a review offers the browser's tools and instructions even in a run without
+    # ``browser``, which refuses them, so its prompt stays the same from run to run.
+    browser_offered: bool = False
     models: SurfaceModels | None = None
     subagents: Sequence[SurfaceSubagent] = ()
     # Where the run's skills are in the thread's files, a later source's skill taking the
@@ -140,7 +148,12 @@ class ToolSurface:
 
     def catalog(self) -> list[ToolDescription]:
         """Every tool the run offers, the disabled ones too, by name."""
-        offered = {**{name: self.always_offered[name] for name in self.disabled()}, **self.tools}
+        return self.describe(
+            {**{name: self.always_offered[name] for name in self.disabled()}, **self.tools}
+        )
+
+    @staticmethod
+    def describe(offered: Mapping[str, BaseTool]) -> list[ToolDescription]:
         notes: dict[str, str] = {}
         catalog: list[ToolDescription] = []
         for name, tool in sorted(offered.items()):

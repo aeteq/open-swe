@@ -12,7 +12,7 @@ from openswe.github import http as github_http
 from openswe.github import pull_request_actions as actions
 from openswe.github import squash_message
 from openswe.github.http import GitHubClient
-from openswe.github.pull_request_status import PullRequestClient
+from openswe.github.pull_request_status import BackgroundMergeRefused, PullRequestClient
 
 
 def _pull(number: int) -> PullRequestClient:
@@ -263,6 +263,24 @@ async def test_merge_requires_github_confirmation(github, status, merged):
     }
 
 
+async def test_empty_thread_scope_does_not_fall_back_to_bulk_resolution() -> None:
+    def github(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "PUT"
+        assert request.url.path == "/repos/acme/app/pulls/1/merge"
+        return response({"merged": True})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as http:
+        pull = GitHubClient(http).repo("acme", "app").pull_request(1)
+        action = actions.MergeAction(
+            action="merge",
+            sha="a" * 40,
+            merge_method="merge",
+            resolve_conversations=True,
+            resolve_thread_ids=[],
+        )
+        assert (await actions.act_on_pull_request(pull, action)).done
+
+
 @pytest.mark.parametrize("status", [200, 403, 405, 409])
 async def test_explicit_bypass_merges_immediately_or_reports_refusal(status: int) -> None:
     requests: list[dict[str, object]] = []
@@ -493,6 +511,72 @@ async def test_merge_and_auto_merge_fall_back_to_each_other(
             assert calls == (["auto-merge", "merge"] if auto_merge else ["merge", "auto-merge"])
 
 
+@pytest.mark.parametrize(
+    ("below", "result", "expected"),
+    [
+        ("closed", {"status": "merged", "details": {"message": "Merged", "sha": "b" * 40}}, None),
+        ("closed", {"status": "failed", "details": {"message": "Checks failed"}}, "Checks failed"),
+        ("open", None, "stacked on open pull requests"),
+    ],
+)
+@pytest.mark.parametrize("dashboard", [True, False])
+async def test_a_stacked_pull_request_merges_through_githubs_asynchronous_merge(
+    below: str, result: dict[str, object] | None, expected: str | None, dashboard: bool
+) -> None:
+    merges: list[tuple[str, dict[str, object]]] = []
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.method == "PUT":
+            merges.append((path.rsplit("/", 1)[-1], json.loads(request.content)))
+            if path.endswith("/merge"):
+                return response(
+                    {
+                        "message": "Merging stacked PRs via this endpoint is not supported. "
+                        "Use the asynchronous merge endpoint instead."
+                    },
+                    405,
+                )
+            return response(
+                {"status": "pending", "details": {"message": "Enqueued", "uuid": "abc-123"}}, 202
+            )
+        if path == "/repos/acme/app/pulls/2":
+            return response({"stack": {"number": 9, "position": 2, "size": 3}})
+        if path == "/repos/acme/app/stacks/9":
+            return response(
+                {
+                    "pull_requests": [
+                        {"number": 1, "state": below},
+                        {"number": 2, "state": "open"},
+                        {"number": 3, "state": "open"},
+                    ]
+                }
+            )
+        assert path == "/repos/acme/app/pulls/2/merge-async/abc-123"
+        return response(result)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as http:
+        pull = GitHubClient(http).repo("acme", "app").pull_request(2)
+        if dashboard:
+            merge = actions.act_on_pull_request(
+                pull, actions.MergeAction(action="merge", sha="a" * 40, merge_method="merge")
+            )
+        else:
+            merge = pull.merge(sha="a" * 40, method="merge")
+        if expected is None:
+            assert await merge
+        else:
+            with pytest.raises((HTTPException, BackgroundMergeRefused), match=expected):
+                await merge
+    direct = {"sha": "a" * 40, "merge_method": "merge"}
+    assert merges[0] == ("merge", direct)
+    assert merges[1:] == (
+        []
+        if below == "open"
+        else [("merge-async", {**direct, "merge_action": "direct_merge", "bypass_rules": False})]
+    )
+
+
 async def test_a_refused_merge_reports_githubs_refusal_when_auto_merge_also_fails() -> None:
     def github(request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET":
@@ -529,8 +613,9 @@ async def test_auto_merge_refuses_a_changed_head() -> None:
 
 @pytest.mark.parametrize("refused", [set(), {"T2"}])
 @pytest.mark.parametrize("auto_merge", [False, True])
-async def test_merging_resolves_every_open_conversation_first(
-    refused: set[str], auto_merge: bool
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_merging_resolves_confirmed_conversations_first(
+    refused: set[str], auto_merge: bool, scoped: bool
 ) -> None:
     resolved: list[str] = []
     merged: list[str] = []
@@ -566,6 +651,8 @@ async def test_merging_resolves_every_open_conversation_first(
         thread_id = body["variables"].get("threadId")
         if thread_id is None:
             threads = [{"id": "T1", "isResolved": False}, {"id": "T2", "isResolved": False}]
+            if scoped:
+                threads.append({"id": "late", "isResolved": False})
             return response(
                 {
                     "data": {
@@ -589,8 +676,9 @@ async def test_merging_resolves_every_open_conversation_first(
         action="merge",
         sha="a" * 40,
         merge_method="merge",
-        resolve_conversations=True,
+        resolve_conversations=not scoped,
         auto_merge=auto_merge,
+        **({"resolve_thread_ids": ["T1", "T2", "T3", "other-pr"]} if scoped else {}),
     )
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as http:
         pull = GitHubClient(http).repo("acme", "app").pull_request(1)

@@ -6,55 +6,56 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 dependencies = [
-    "deepagents==0.7.44",
+    "deepagents==0.7.49",
     # The types of the event endpoint requests the MDA deployment's channels send (mda/),
-    # from the vendored SDK the deployment runs (vendor/README.md).
-    "managed-deepagents>=0.10.4",
+    # from the SDK the deployment runs.
+    "managed-deepagents==0.11.2",
     # Verifies the signature MDA puts on those requests (MDA_SERVICE_SECRET).
     "standardwebhooks>=1.1.0",
     "fastapi>=0.141.1",
     "uvicorn>=0.52.4",
     "httpx2>=2.12.0",
-    "orjson>=3.12.0",
     "PyJWT>=2.13.0",
-    # cryptography 49+ ships no Intel macOS wheels; matches langgraph-api's split.
-    "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "cryptography>=50.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "langgraph-sdk>=0.4.14",
-    "langchain[mcp]>=1.5.2",
-    "langgraph>=1.2.25",
+    # cryptography 49+ ships no Intel macOS wheels, so Intel Macs build it from the sdist, as langgraph-api requires.
+    "cryptography>=50.0.0",
+    "langgraph-sdk>=0.4.16",
+    "langchain[mcp]>=1.6.0",
+    # SealedStore and the mcp_oauth_entry check constraint enumerate FastMCP's OAuthProxy collections.
+    "fastmcp==4.2.8",
+    "langgraph>=1.3.2",
     "markdownify>=1.2.3",
     "markdown-it-py==4.3.0",
     "langchain-anthropic>=1.9.0",
-    "langsmith[sandbox-auth]>=0.16.8",
-    "langchain-openai>=1.8.7,<2.0.0",
+    "langsmith[sandbox-auth]>=0.16.12",
+    "langchain-openai>=1.8.8,<2.0.0",
     "openai>=3.10.0",
     "langchain-fireworks>=1.8.0",
     # langchain-fireworks 1.4.2 pins a pre-release fireworks-ai; opt in explicitly so uv resolves it.
     "fireworks-ai>=1.2.9",
-    "langchain-google-genai>=4.5.4",
+    "langchain-google-genai>=4.6.0",
     "websockets>=16.1.1",
     "slack-sdk>=3.44.1",
     "aiohttp>=3.14.3",
     "alembic==1.20.1",
     "croniter>=6.0.0",
-    "sqlalchemy[asyncio]==2.1.9",
+    "sqlalchemy[asyncio]==2.1.10",
     "asyncpg==0.32.0",
     "pillow>=13",
     "Pygments>=2.21.0",
     "pyyaml>=6.0.3",
     "githubkit[auth-app]==0.17.1",
-    "githubkit-schemas[2022-11-28]==26.11.19",
+    "githubkit-schemas[2022-11-28]==26.12.1",
     "jinja2>=3.1.6",
     "langchain-typesafe==0.1.0",
-    "langchain-quickjs==0.4.0",
+    "langchain-quickjs==0.4.1",
     "open-swe-runtime-api",
+    "publicsuffixlist==1.1.2.20261209",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "langgraph-cli[inmem]>=0.4.45",
-    "ty==0.0.95",
+    "langgraph-cli[inmem]>=0.5.1",
+    "ty==1.3.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-xdist>=3.8.0",
@@ -64,11 +65,10 @@ dev = [
 # Shared with mda/: the contract between the backend and its MDA runtime.
 [tool.uv.sources]
 open-swe-runtime-api = { path = "packages/runtime-api", editable = true }
-managed-deepagents = { path = "vendor/managed-deepagents-sdk/packages/pypi", editable = true }
 
 [tool.uv]
 constraint-dependencies = [
-    "langgraph-api==0.19.3",
+    "langgraph-api==0.20.2",
     "langgraph-runtime-inmem==0.39.0",
 ]
 
@@ -85,7 +85,7 @@ packages = ["openswe"]
 [tool.ruff]
 line-length = 100
 # Scripts copied into sandboxes run on whatever python3 the image ships.
-per-file-target-version = { "openswe/sandbox_scripts/*.py" = "py38", "mda/rt/sandbox_scripts/*.py" = "py38", "evals/trajectories/tasks/check-back/environment/bin/export-data" = "py312", "evals/trajectories/tasks/ci-check-back/environment/bin/ci" = "py312" }
+per-file-target-version = { "openswe/sandbox_scripts/*.py" = "py38", "mda/rt/sandbox_scripts/*.py" = "py38", "evals/trajectories/tasks/check-back/environment/bin/export-data" = "py312", "evals/trajectories/tasks/ci-check-back/environment/bin/ci" = "py312", "evals/trajectories/tasks/long-build/environment/bin/log" = "py312", "evals/trajectories/tasks/repo-search/environment/bin/log" = "py312" }
 # Vendored upstream code keeps its own style.
 extend-exclude = ["vendor"]
 
@@ -147,7 +147,7 @@ error-on-warning = false
 include = ["openswe/tasks/schemas.py"]
 
 [tool.ty.overrides.rules]
-invalid-mutable-override = "ignore"
+incompatible-mutable-override = "ignore"
 
 [[tool.ty.overrides]]
 include = ["tests/**"]
@@ -155,8 +155,9 @@ include = ["tests/**"]
 [tool.ty.overrides.rules]
 invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
-invalid-key = "ignore"
-invalid-return-type = "ignore"
+invalid-explicit-return = "ignore"
 invalid-type-form = "ignore"
+invalid-typed-dict-key = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
 not-subscriptable = "ignore"
-unresolved-attribute = "ignore"

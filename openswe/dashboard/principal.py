@@ -86,6 +86,7 @@ class DashboardPrincipal:
             "profile",
             "my-mcps",
             "my-managed-tools",
+            "my-connections",
             "my-credentials/langsmith",
             "threads",
             "projects",
@@ -120,8 +121,10 @@ class DashboardPrincipal:
                 "settings",
                 "team-settings",
                 "routing",
+                "slack/personal-listening-channels",
                 "organization-skills",
                 "analytics/gateway-spend",
+                "analytics/gateway-spend/history",
             }:
                 return
             parts = relative.split("/")
@@ -159,3 +162,16 @@ class DashboardPrincipal:
         if not self.holds_langsmith_grant:
             return
         await LangSmithLogin().authorize_user(user)
+
+    async def langsmith_caller(self) -> tuple[str, str] | None:
+        """The person's current LangSmith token and LangSmith user ID, or None when they have
+        not signed in with LangSmith. Raises HTTPException when their login can't authorize."""
+        from openswe.dashboard.langsmith_login import LangSmithLogin
+
+        user = await self.user()
+        if user is None:
+            return None
+        identity = next((item for item in user.identities if item.provider == "langsmith"), None)
+        if identity is None:
+            return None
+        return await LangSmithLogin().authorize_user(user), identity.external_id

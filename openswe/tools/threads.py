@@ -19,9 +19,8 @@ from runtime_api.provenance import Provenance
 from openswe.audit_logs.tools import audit_tool
 from openswe.dashboard.admin import is_admin
 from openswe.dashboard.oauth import enforce_github_login_gate
-from openswe.dashboard.options import SUPPORTED_MODEL_IDS, model_supports_effort
+from openswe.dashboard.options import SUPPORTED_MODEL_IDS, SUPPORTED_MODELS, model_supports_effort
 from openswe.github.pull_requests import PullRequest
-from openswe.input_messages import input_message_text
 from openswe.invocation import resolve_invocation_id
 from openswe.message_queue import QueuedMessage
 from openswe.prompts import prompt
@@ -31,8 +30,12 @@ from openswe.slack.allowed_bots import authorized_slack_bot_run
 from openswe.slack.client import parse_github_pr_url, parse_slack_thread_url
 from openswe.slack.records import lookup_slack_link_thread_id
 from openswe.slack.workflow_approval_cards import share_workflow_approval
-from openswe.threads import plan_api
+from openswe.threads import final_message, plan_api
 from openswe.threads import routes as thread_routes
+from openswe.threads.final_message import message_content as _message_content
+from openswe.threads.final_message import message_kind as _message_kind
+from openswe.threads.final_message import plain_message_text as _plain_message_text
+from openswe.threads.final_message import value as _value
 from openswe.threads.handlers import (
     admin_cancel_dashboard_thread,
     cancel_dashboard_thread,
@@ -71,6 +74,7 @@ from openswe.utils.dashboard_links import (
     dashboard_thread_id,
     dashboard_thread_url,
 )
+from openswe.utils.html_artifact import HtmlArtifact
 from openswe.utils.json_types import as_json_object, thread_metadata
 from openswe.utils.langsmith import (
     LangSmithCostUnavailable,
@@ -278,26 +282,19 @@ async def _compact_list_item(item: Mapping[str, object]) -> dict[str, object]:
         else None
     )
     messages = item.get("messages")
-    final_message = item.get("final_message")
+    listed = item.get("finalMessage")
     outcome = (
-        final_message
-        if isinstance(final_message, str) and final_message
-        else _last_assistant_outcome(messages if isinstance(messages, list) else [])
+        listed
+        if isinstance(listed, str) and listed
+        else final_message.of(messages if isinstance(messages, list) else [])
     )
     thread_id = item.get("id")
     if outcome is None and isinstance(thread_id, str):
+        # Recorded as a run settles; only a thread none has settled since reads its history.
         thread_state = await THREADS.state(thread_id, select=["values.messages"])
-        outcome = _last_assistant_outcome(_state_messages(thread_state))
-    result["final_message"] = outcome[:500] if outcome else None
+        outcome = final_message.of(_state_messages(thread_state))
+    result["final_message"] = outcome[: final_message.LIMIT] if outcome else None
     return result
-
-
-def _last_assistant_outcome(messages: list[object]) -> str | None:
-    for message in reversed(messages):
-        if _message_kind(message) in {"ai", "assistant"} and not _value(message, "tool_calls"):
-            if text := _plain_message_text(_message_content(message)):
-                return text
-    return None
 
 
 def _exact_locator_filters(
@@ -501,19 +498,6 @@ async def list_threads(
     }
 
 
-def _value(record: Any, key: str) -> Any:
-    return record.get(key) if isinstance(record, Mapping) else getattr(record, key, None)
-
-
-def _message_content(message: Any) -> Any:
-    return _value(message, "content")
-
-
-def _message_kind(message: Any) -> str:
-    value = _value(message, "type") or _value(message, "role")
-    return value.lower() if isinstance(value, str) else ""
-
-
 def _message_timestamp(message: Any) -> str | None:
     created_at = _value(message, "created_at")
     if created_at is not None:
@@ -524,32 +508,6 @@ def _message_timestamp(message: Any) -> str | None:
         if metadata_created_at is not None:
             return str(metadata_created_at)
     return None
-
-
-def _plain_message_text(content: Any) -> str | None:
-    structured = input_message_text(content)
-    if structured:
-        return structured
-    values = content if isinstance(content, list) else [content]
-    texts: list[str] = []
-    for value in values:
-        if isinstance(value, Mapping):
-            block_type = value.get("type")
-            if block_type not in {None, "text"}:
-                continue
-            text = value.get("text")
-        else:
-            text = value
-        if not isinstance(text, str):
-            continue
-        stripped = text.strip()
-        if not stripped or stripped.startswith(("<dynamic-context", "<system-instructions")):
-            continue
-        if stripped.startswith("<input-message"):
-            continue
-        texts.append(stripped)
-    combined = "\n\n".join(texts).strip()
-    return combined or None
 
 
 def _state_messages(state: Any) -> list[Any]:
@@ -779,8 +737,17 @@ async def _queued_message_count(thread_id: str) -> int:
 
 def _compact_plan(content: Mapping[str, Any], comments: list[dict[str, Any]]) -> dict[str, Any]:
     approved_by = content.get("approved_by")
-    raw_content = content.get("html") or content.get("markdown")
-    plan_content = raw_content if isinstance(raw_content, str) else None
+    html_content = content.get("html")
+    markdown_content = content.get("markdown")
+    if isinstance(html_content, str) and html_content:
+        plan_format: PlanFormat | None = "html"
+        plan_content: str | None = HtmlArtifact.compact_for_inspection(html_content)
+    elif isinstance(markdown_content, str) and markdown_content:
+        plan_format = "markdown"
+        plan_content = markdown_content
+    else:
+        plan_format = None
+        plan_content = None
     returned_comments = [
         {
             "id": comment.get("id"),
@@ -795,11 +762,7 @@ def _compact_plan(content: Mapping[str, Any], comments: list[dict[str, Any]]) ->
     ]
     return {
         "status": content.get("status"),
-        "format": "html"
-        if content.get("html")
-        else "markdown"
-        if content.get("markdown")
-        else None,
+        "format": plan_format,
         "content": plan_content[:_MAX_INSPECTION_CONTENT_CHARS] if plan_content else None,
         "content_truncated": bool(
             plan_content and len(plan_content) > _MAX_INSPECTION_CONTENT_CHARS
@@ -1136,6 +1099,7 @@ async def _send_message(
     *,
     model_id: str | None,
     effort: str | None,
+    expect_result: bool,
 ) -> dict[str, Any]:
     # The dashboard's own send: a busy thread gets the message as a follow-up run queued
     # behind the live one, which the live run may take into its conversation.
@@ -1173,22 +1137,34 @@ async def _send_message(
     if isinstance(caller_thread_id, str) and caller_thread_id != thread_id:
         from openswe.slack.routed_work import RoutedWork
 
-        work = RoutedWork(caller_thread_id)
         try:
-            await work.track(thread_id)
-            await work.sync_slack_status()
+            # A steerable message reports when its queued run ends. If the live run takes
+            # it instead, the queued run reports nothing, and the live run can't yet be
+            # tied to the message.
+            await RoutedWork(caller_thread_id).hand_off(
+                thread_id, result.run_id if expect_result else None
+            )
         except Exception:
             logger.exception(
                 "Could not track routed thread progress",
                 extra={"origin_thread_id": caller_thread_id, "destination_thread_id": thread_id},
             )
-    return {
+    sent: dict[str, Any] = {
         "success": True,
         "mode": mode,
         "run_id": result.run_id,
         "recipient_thread_id": thread_id,
         "web_url": dashboard_thread_url(thread_id),
     }
+    if result.steered and expect_result:
+        sent["note"] = _STEERED_NOTE
+    return sent
+
+
+_STEERED_NOTE = (
+    "The thread is busy and may take this message into its current run. If it does, "
+    "no result comes back here: check with get_thread before telling the person it is done."
+)
 
 
 class _CommandResult(BaseModel):
@@ -1316,6 +1292,7 @@ async def manage_thread(
     model_id: str | None = None,
     effort: str | None = None,
     title: str | None = None,
+    expect_result: bool = True,
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
 ) -> dict[str, Any]:
     """Implement the `manage_thread` tool."""
@@ -1339,6 +1316,8 @@ async def manage_thread(
     )
     if unexpected:
         return _failure(f"Unexpected arguments for {action}: {', '.join(unexpected)}")
+    if action != "send_message" and not expect_result:
+        return _failure("expect_result is only supported for send_message")
     if action == "admin_cancel" and not actor.admin:
         return _failure("Only workspace admins can cancel another user's thread")
     if action == "send_message":
@@ -1373,6 +1352,7 @@ async def manage_thread(
                 message or "",
                 model_id=model_id,
                 effort=effort,
+                expect_result=expect_result,
             )
         if action == "rename":
             try:
@@ -1477,9 +1457,13 @@ async def start_thread(
     instructions: str,
     repos: list[str] | None = None,
     visibility: Literal["workspace", "private"] = "workspace",
+    model_id: str | None = None,
+    effort: str | None = None,
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
 ) -> dict[str, Any]:
     """Implement the `start_thread` tool."""
+    from openswe.tasks.service import model_choice
+
     actor = await _actor(state)
     if actor is None:
         return _failure(_NO_WRITER)
@@ -1492,6 +1476,14 @@ async def start_thread(
     if len(instructions) > _MAX_MESSAGE_CHARS:
         return _failure(f"instructions must be at most {_MAX_MESSAGE_CHARS} characters")
     clean_repos = list(dict.fromkeys(repo.strip() for repo in repos or () if repo.strip()))
+    if model_id and not effort:
+        # A named model runs at its own default effort, even the workspace default model.
+        effort = next((m["default_effort"] for m in SUPPORTED_MODELS if m["id"] == model_id), None)
+    try:
+        # Checked as a worker's pick is, but with no thread to inherit from.
+        picked = await model_choice({}, model_id, effort) if model_id or effort else None
+    except ValueError as exc:
+        return _failure(str(exc))
     try:
         thread_id = await start_dashboard_thread(
             actor.login,
@@ -1502,6 +1494,9 @@ async def start_thread(
             ),
             repos=clean_repos,
             visibility="private" if visibility == "private" else "public",
+            handed_off_from=RunConfig.from_config(_config()).thread_id,
+            model_choice=picked,
+            use_personal_model=True,
         )
     except HTTPException as exc:
         return _http_failure(exc)

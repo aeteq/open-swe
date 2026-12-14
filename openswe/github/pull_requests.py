@@ -60,6 +60,7 @@ from openswe.database.orm import NOW, Base
 from openswe.dispatch import dispatch_agent_run
 from openswe.github.comments import PrState, derive_pr_state
 from openswe.github.http import or_none
+from openswe.github.metering import MeteredTransport
 from openswe.github.org_membership import INTERNAL_BOT_LOGINS, OPEN_SWE_GITHUB_LOGINS
 from openswe.github.pull_request_key import PullRequestKey
 from openswe.github.pull_request_status import PullRequestClient, pull_request_identity
@@ -533,6 +534,26 @@ class PullRequest(Base):
             )
 
     @classmethod
+    async def record_state(
+        cls, pull_request_id: UUID, state: PrState, *, unless_changed_since: datetime
+    ) -> bool:
+        """Correct the stored PR state unless the row changed during the read."""
+        async with postgres.session() as session:
+            updated = await session.scalar(
+                update(cls)
+                .where(
+                    cls.id == pull_request_id,
+                    cls.state != state,
+                    or_(cls.updated_at.is_(None), cls.updated_at < unless_changed_since),
+                )
+                .values(state=state, updated_at=func.clock_timestamp())
+                .returning(cls.id)
+            )
+            return updated is not None or state == await session.scalar(
+                select(cls.state).where(cls.id == pull_request_id)
+            )
+
+    @classmethod
     async def record_approval_check(
         cls, owner: str, repo: str, number: int, *, head_sha: str, verdict: str, note_id: int | None
     ) -> None:
@@ -900,9 +921,10 @@ class ReviewActivity(BaseModel):
 
     @classmethod
     async def read(cls, pull: PullRequestClient, opened_for: tuple[set[str], set[int]]) -> Self:
-        inline, conversation, reviews = await asyncio.gather(
-            pull.review_comments(), pull.issue_comments(), pull.reviews()
-        )
+        with MeteredTransport.attributed():
+            inline, conversation, reviews = await asyncio.gather(
+                pull.review_comments(), pull.issue_comments(), pull.reviews()
+            )
         comments = Counter(
             cls.author(item.get("user"), opened_for) for item in inline + conversation
         )

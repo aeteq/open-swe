@@ -53,7 +53,7 @@ def _stub_purge(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(wakeup_tool, "_purge_expired_wakeups_best_effort", _noop)
     monkeypatch.setattr(wakeup_tool, "get_active_slack_thread", _active)
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: _FakeClient([]))
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: _FakeClient([]))
 
 
 class _FakeCrons:
@@ -165,7 +165,7 @@ async def test_cancel_thread_wakeups_removes_every_timer_only_for_that_thread(
         {"cron_id": "background", "thread_id": "worker", "metadata": {"kind": "background_tasks"}},
     ]
     client = _FakeClient([*timers, *unrelated])
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: client)
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: client)
     monkeypatch.setattr(wakeup_tool, "_PURGE_PAGE_SIZE", 2)
 
     await wakeup_tool.cancel_thread_wakeups("worker")
@@ -191,20 +191,41 @@ def _input_message(message_id: str, *, kind: str, sender: str) -> dict[str, str]
     }
 
 
-async def test_schedule_thread_wakeup_rejects_zero_delay(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("openswe.run_config.get_config", _config)
-    result = await wakeup_tool.schedule_thread_wakeup(0)
+@pytest.mark.parametrize(
+    ("delay_minutes", "wake_at", "error"),
+    [
+        (0, None, "integer from 1"),
+        (43_201, None, "43200"),
+        (None, None, "exactly one"),
+        (10, "2030-01-01T09:00:00Z", "exactly one"),
+        (None, "2030-01-01T09:00:00", "UTC offset"),
+        (None, "not a timestamp", "ISO 8601"),
+        (None, "2000-01-01T09:00:00Z", "next 30 days"),
+        (None, "9999-12-31T23:59:59-06:00", "next 30 days"),
+    ],
+)
+async def test_schedule_thread_wakeup_rejects_invalid_time(
+    delay_minutes: int | None, wake_at: str | None, error: str, fake_jobs: _FakeJobs
+) -> None:
+    result = await wakeup_tool.schedule_thread_wakeup(delay_minutes, wake_at=wake_at)
     assert result["success"] is False
-    assert "positive" in result["error"].lower()
+    assert error in result["error"]
+    assert not fake_jobs.scheduled
 
 
-async def test_schedule_thread_wakeup_rejects_delay_over_24h(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_schedule_thread_wakeup_queues_absolute_time(
+    monkeypatch: pytest.MonkeyPatch, fake_jobs: _FakeJobs
 ) -> None:
     monkeypatch.setattr("openswe.run_config.get_config", _config)
-    result = await wakeup_tool.schedule_thread_wakeup(1441)
-    assert result["success"] is False
-    assert "1440" in result["error"]
+    requested = (datetime.now(UTC) + timedelta(days=7)).replace(second=30, microsecond=0)
+    expected = requested.replace(second=0) + timedelta(minutes=1)
+    wake_at = (requested - timedelta(hours=6)).replace(tzinfo=None).isoformat() + "-06:00"
+
+    result = await wakeup_tool.schedule_thread_wakeup(wake_at=wake_at)
+
+    assert result["success"] is True
+    assert result["scheduled_for"] == expected.isoformat()
+    assert fake_jobs.scheduled[0]["due_at"] == expected
 
 
 async def test_schedule_thread_wakeup_schedules_a_wakeup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,7 +294,7 @@ async def test_new_human_message_resets_wakeup_limit(monkeypatch: pytest.MonkeyP
         ]
     )
     monkeypatch.setattr("openswe.run_config.get_config", _config)
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: client)
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: client)
 
     result = await wakeup_tool.schedule_thread_wakeup(5)
 
@@ -298,7 +319,7 @@ async def test_system_wakeup_does_not_reset_wakeup_limit(
         },
     )
     monkeypatch.setattr("openswe.run_config.get_config", _config)
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: client)
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: client)
 
     result = await wakeup_tool.schedule_thread_wakeup(5)
 
@@ -319,7 +340,7 @@ async def test_schedule_does_not_create_cron_when_budget_cannot_be_recorded(
 
     monkeypatch.setattr(client.threads, "update", fail_update)
     monkeypatch.setattr("openswe.run_config.get_config", _config)
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: client)
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: client)
 
     result = await wakeup_tool.schedule_thread_wakeup(5)
 
@@ -342,7 +363,7 @@ async def test_parallel_schedules_share_one_wakeup_budget(
         },
     )
     monkeypatch.setattr("openswe.run_config.get_config", _config)
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: client)
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: client)
 
     results = await asyncio.gather(
         wakeup_tool.schedule_thread_wakeup(5),
@@ -386,7 +407,7 @@ async def test_queued_wakeups_run_even_when_late(
             started.append({"thread_id": thread_id, "assistant_id": assistant_id, **kwargs})
             return {"run_id": "run-1"}
 
-    monkeypatch.setattr(wakeup_tool, "get_client", lambda url: SimpleNamespace(runs=_Runs()))
+    monkeypatch.setattr(wakeup_tool, "get_client", lambda: SimpleNamespace(runs=_Runs()))
     monkeypatch.setattr(wakeup_tool, "COMPLETION_WEBHOOK_URL", "https://example.com/complete")
     actor = User(
         id=UUID("00000000-0000-4000-8000-000000000001"),

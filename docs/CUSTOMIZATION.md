@@ -26,7 +26,7 @@ Managed Deep Agents creates it; the backend connects to it through `openswe/sand
 ### Using a custom sandbox snapshot
 
 New sandboxes use Robin's global execution image, falling back to the configured base or LangSmith's root snapshot when no image is set.
-Admins configure the base snapshot, shared instructions, preloads, scripts, and resources under **Defaults** (`/settings`) or with `configure_execution_defaults`.
+Admins configure the base snapshot, shared instructions, preloads, scripts, and resources under **Defaults** (`/admin`) or with `configure_execution_defaults`.
 Use `rebuild_execution_image` to build the image or `publish_execution_image()` to capture an explicitly provisioned thread sandbox; saving configuration alone does neither.
 Setup and update scripts receive space-delimited preload repository names in `ROBIN_REPOS`; `OPENSWE_REPOS` and `OPENSWE_WORKSPACE_REPOS` remain aliases for already-stored scripts.
 See [Defaults, routing, and sandbox images](reference/execution.md) for authorization and build details.
@@ -61,10 +61,11 @@ An instance admin meters those calls under **Sandbox GitHub API budget** in **De
   The backend counts each call against the thread over a rolling hour, logs it (`Sandbox GitHub API call`), and answers with the same scoped token.
   Nothing is refused, and git, which spends no API quota, is never metered.
 - `enforce`: as `observe`, and a call is refused once the thread made the per-thread limit (500 by default) in the last hour, or while less than the brake percentage (20 by default) of the installation's core or GraphQL quota is left, until it resets.
-  The proxy reports a refusal as `502 callback resolution failed`; the thread gets a note saying why and when calls work again.
+  The callback answers a refusal with a `deny` the proxy returns to the sandbox: `429`, a JSON `message` saying why, and a `Retry-After` of when calls work again (an older sandbox proxy returns `502 callback resolution failed` instead); the thread also gets a note saying why and until when.
 
 If counting fails, such as when the database is unavailable, the call goes through.
 A mode change reaches a sandbox's proxy config at its thread's next run.
+The sandbox of a private thread that reaches GitHub as its owner is not on the installation's token: its calls are never metered, and `api.github.com` is answered there as under `off`.
 
 ### Who creates sandboxes
 

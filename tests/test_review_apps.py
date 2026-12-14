@@ -712,13 +712,9 @@ class _Preview:
         # The review thread's runs, newest first, as LangGraph lists them.
         self.runs: list[dict[str, JsonValue]] = []
         self.cancel_each_run = False
-        runs = Mock()
-        runs.list = AsyncMock(side_effect=self._list)
-        runs.cancel = AsyncMock()
-        self.cancelled = runs.cancel
-        monkeypatch.setattr(
-            thread_runtimes.RUNTIMES, "runs_on", lambda _runtime: Mock(client=Mock(runs=runs))
-        )
+        runs = Mock(runs=AsyncMock(side_effect=self._list), cancel_run=AsyncMock())
+        self.cancelled = runs.cancel_run
+        monkeypatch.setattr(thread_runtimes.RUNTIMES, "runs_on", lambda _runtime: runs)
         self.dispatch = AsyncMock(side_effect=self._dispatch)
         monkeypatch.setattr(webhook_common, "dispatch_agent_run", self.dispatch)
         self.jobs: dict[str | None, Job] = {}
@@ -1186,12 +1182,8 @@ async def test_a_run_queued_on_a_successor_thread_is_cancelled_where_it_runs(
             )
         ),
     )
-    mda_runs = Mock(cancel=AsyncMock())
-    monkeypatch.setattr(
-        type(thread_runtimes.RUNTIMES),
-        "mda",
-        property(lambda _runtimes: Mock(client=Mock(runs=mda_runs))),
-    )
+    mda_runs = Mock(cancel_run=AsyncMock())
+    monkeypatch.setattr(type(thread_runtimes.RUNTIMES), "mda", property(lambda _runtimes: mda_runs))
     queue_run = preview._dispatch
 
     async def closing(*args: object, **kwargs: object) -> dict[str, JsonValue]:
@@ -1202,7 +1194,7 @@ async def test_a_run_queued_on_a_successor_thread_is_cancelled_where_it_runs(
     await PreviewReady.run(_check_passed())
     await preview.work()
 
-    mda_runs.cancel.assert_awaited_once_with("successor", "run-1")
+    mda_runs.cancel_run.assert_awaited_once_with("successor", "run-1")
     preview.cancelled.assert_not_awaited()
 
 
@@ -1750,6 +1742,42 @@ async def test_only_a_review_that_works_for_apps_gets_their_tools_and_browser(
 
 
 @pytest.mark.usefixtures("registry_db", "saved_thread_scope")
+async def test_every_run_of_a_review_thread_offers_its_apps_tools_and_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run whose apps do no work offers the same tools, disabled, so the prompt cache holds."""
+    _instance_settings(monkeypatch, review_browser_session_tool="hub_mint_session")
+    configured = _apps()
+    monkeypatch.setattr(ReviewApps, "configured", AsyncMock(return_value=configured))
+    monkeypatch.setattr(reviewer, "cached_settings", AsyncMock(return_value=Settings({})))
+    loaded = MCPTools([_mcp_tool("mcp_lmt_hub_mint_session", "hub_mint_session")])
+    monkeypatch.setattr(review_browser_module, "load_mcp_tools", AsyncMock(return_value=loaded))
+    config = _base_config()
+    config["configurable"].update(
+        {"repo": {"owner": "acme", "name": "widgets"}, "pr_number": 7, "head_sha": "b" * 40}
+    )
+    app_tools = {"record_app_review_outcome", "save_app_document", "mcp_lmt_hub_mint_session"}
+    surfaces: dict[bool, ToolSurface] = {}
+    for works in (True, False):
+        monkeypatch.setattr(ReviewApps, "of", AsyncMock(return_value=configured if works else None))
+        surface = surfaces[works] = ToolSurface()
+        await reviewer.reviewer_catalog(config, surface)
+        await surface.prepare()
+
+    offered = {
+        works: [tool.name for tool in surface.catalog()] for works, surface in surfaces.items()
+    }
+    assert offered[True] == offered[False]
+    assert app_tools <= set(offered[True])
+    assert surfaces[True].disabled() == frozenset()
+    assert surfaces[False].disabled() == app_tools
+    # The browser is offered to both, but only the run whose apps browse may use it.
+    assert surfaces[True].browser_offered and surfaces[False].browser_offered
+    assert surfaces[True].browser is not None
+    assert surfaces[False].browser is None
+
+
+@pytest.mark.usefixtures("registry_db", "saved_thread_scope")
 @pytest.mark.parametrize("event", [None, "preview_ready"])
 async def test_a_run_for_a_deployed_preview_cannot_change_the_reviews_findings(
     monkeypatch: pytest.MonkeyPatch, event: str | None
@@ -1865,3 +1893,70 @@ async def test_closing_a_pull_request_deletes_what_reviews_saved_for_it(
         (other, "captures", "pulls/7/x"),
     ]:
         assert await documents.get(collection, scope, key) is not None, key
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_sweep_candidates_skip_oversized_pull_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALLOWED_GITHUB_USERS", "ada")
+    monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
+    collections = {"captures": {"write": "app"}}
+    app = (await _published({"instructions": "Capture.", "writes": ["captures"]}, collections)).app
+    documents = PluginDocuments(app)
+    scope = DocumentScope(repository="acme/widgets")
+    for segment in ("7", "2147483647", "2147483648", "99999999999999999999", "not-a-number"):
+        await documents.put("captures", scope, f"pulls/{segment}/capture", {}, by=None)
+
+    assert await PluginDocuments.unattended_pull_requests_before(datetime.now(UTC)) == [
+        ("acme/widgets", 7),
+        ("acme/widgets", 2147483647),
+    ]
+
+
+async def test_sweep_closed_confirms_live_github_state_and_preserves_reopened_prs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from openswe.review_apps import cleanup as cleanup_module
+
+    monkeypatch.setattr(cleanup_module, "skip_on_preview", lambda _name: False)
+    monkeypatch.setattr(
+        PluginDocuments,
+        "unattended_pull_requests_before",
+        AsyncMock(return_value=[("acme/widgets", 7), ("acme/widgets", 8), ("acme/widgets", 9)]),
+    )
+
+    class _FakeRepo:
+        async def pull_states(self, numbers: list[int]):
+            assert numbers == [7, 8, 9]
+            return {
+                7: SimpleNamespace(state="open", merged=False, draft=False),
+                8: SimpleNamespace(state="closed", merged=False, draft=False),
+                9: SimpleNamespace(state="closed", merged=True, draft=False),
+            }
+
+    class _FakeGitHub:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc: object):
+            return None
+
+        def repo(self, _owner: str, _repo: str):
+            return _FakeRepo()
+
+    monkeypatch.setattr(cleanup_module.GitHubClient, "as_app", lambda _o, _r: _FakeGitHub())
+    deleted_calls: list[tuple[str, int]] = []
+
+    async def fake_delete(repository: str, number: int, *, writes=None) -> int:
+        deleted_calls.append((repository, number))
+        return 2
+
+    monkeypatch.setattr(ReviewAppData, "delete_for_pull_request", fake_delete)
+
+    total = await ReviewAppData.sweep_closed()
+
+    assert total == 4
+    assert deleted_calls == [("acme/widgets", 8), ("acme/widgets", 9)]

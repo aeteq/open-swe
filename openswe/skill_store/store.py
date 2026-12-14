@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -62,6 +63,14 @@ class SkillCreate(SkillUpdate):
             if yaml.safe_load(frontmatter) == metadata:
                 break
         return f"---\n{frontmatter}---\n\n{self.instructions.strip()}\n"
+
+    def file_payload(self, content: str) -> dict[str, JsonValue]:
+        return {
+            **self.model_dump(),
+            "content": content,
+            "encoding": "utf-8",
+            "sha256": sha256(content.encode()).hexdigest(),
+        }
 
     @field_validator("name")
     @classmethod
@@ -122,13 +131,10 @@ class HubSkills:
 
     @staticmethod
     def repo(owner: UUID | None = None) -> str:
-        """The Context Hub repository holding the organization's skills, or ``owner``'s.
-
-        Robin's deployments share one LangSmith workspace, so each environment gets its own
-        repositories unless ``ROBIN_SKILLS_HUB_PREFIX`` says otherwise: editing staging's or
-        a preview's skills never changes production's.
-        """
-        prefix = ENV.ROBIN_SKILLS_HUB_PREFIX.optional()
+        """Resolve the appropriate shared or per-owner Context Hub repository."""
+        prefix = ENV.ROBIN_ORG_SKILLS_HUB_PREFIX.optional() if owner is None else None
+        if prefix is None:
+            prefix = ENV.ROBIN_SKILLS_HUB_PREFIX.optional()
         if prefix is None:
             environment = (ENV.OPENSWE_ENV.optional() or "local").strip().lower()
             prefix = (
@@ -162,7 +168,7 @@ class HubSkills:
             )
         except (UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
             raise HTTPException(409, f"Invalid skill file: {name}/SKILL.md") from exc
-        return {**body.model_dump(), "content": content, "encoding": "utf-8"}
+        return body.file_payload(content)
 
     async def listed(self) -> list[dict[str, JsonValue]]:
         listing = await self.backend.als("/")
@@ -185,9 +191,22 @@ class HubSkills:
                     found.append(skill)
         return found
 
+    @property
+    def read_only(self) -> bool:
+        return (
+            self.owner is None
+            and ENV.ROBIN_ORG_SKILLS_HUB_PREFIX.optional() is not None
+            and (ENV.OPENSWE_ENV.optional() or "").strip().lower() not in {"production", "prod"}
+        )
+
+    def require_write_access(self) -> None:
+        if self.read_only:
+            raise HTTPException(403, "Shared organization skills can only be edited in production")
+
     async def save(
         self, body: SkillCreate, *, create: bool, files: SkillFiles | None = None
     ) -> dict[str, JsonValue]:
+        self.require_write_access()
         old = await self.get(body.name)
         if (old is None) != create:
             raise HTTPException(
@@ -208,9 +227,10 @@ class HubSkills:
         )
         if result.error:
             raise HTTPException(409, "Cannot save skill; reload and retry")
-        return {**body.model_dump(), "content": content, "encoding": "utf-8"}
+        return body.file_payload(content)
 
     async def delete(self, name: str) -> None:
+        self.require_write_access()
         existing = await self.get(name)
         if existing is None:
             raise HTTPException(404, "Skill not found")

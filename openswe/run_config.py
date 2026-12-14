@@ -128,6 +128,24 @@ _WAKE_KEYS = (
 )
 
 
+class PrHandoffTarget(BaseModel):
+    """The pushed branch a teammate's **Open draft PR** click approved opening."""
+
+    owner: str
+    repo: str
+    head: str
+    base: str
+
+    def allows(self, *, owner: str, repo: str, head: str, base: str) -> bool:
+        """Whether a PR from ``head`` into ``base`` on ``owner/repo`` is the approved one."""
+        return (self.owner.lower(), self.repo.lower(), self.head, self.base) == (
+            owner.lower(),
+            repo.lower(),
+            head,
+            base,
+        )
+
+
 class AutomationSlackReply(BaseModel):
     """The immutable reply destination of a verified Slack automation event."""
 
@@ -188,6 +206,7 @@ class RunConfig(BaseModel):
     pr_url: str | None = None
     # The review page a dashboard message was sent from; unset for every other origin.
     review_page_pr_url: str | None = None
+    review_page_message_id: str | None = None
     pr_title: str | None = None
     head_sha: str | None = None
     base_sha: str | None = None
@@ -226,6 +245,8 @@ class RunConfig(BaseModel):
     slack_ask: bool | None = None
     slack_kickoff_eligible: bool | None = None
     slack_option_selection: StrictBool = False
+    # Set by an Open draft PR click: the only PR this run may open, always as a draft.
+    slack_pr_handoff: PrHandoffTarget | None = None
     # First run of a thread broken out from another Slack thread.
     slack_breakout: bool | None = None
     # Slash command callback the `/oswe` acknowledgement is replaced through.
@@ -361,7 +382,8 @@ class RunConfig(BaseModel):
         """The configurable stored now to wake ``thread_id`` later as this run's source."""
         dumped = self.dump()
         result = {key: dumped[key] for key in _WAKE_KEYS if dumped.get(key) is not None}
-        if self.github_issue and isinstance(dumped.get("repo"), Mapping):
+        started_on_github = self.github_issue is not None or self.pr_number is not None
+        if started_on_github and isinstance(dumped.get("repo"), Mapping):
             result["source_repo"] = dumped["repo"]
             if source_installation_id is not None:
                 result["source_installation_id"] = source_installation_id

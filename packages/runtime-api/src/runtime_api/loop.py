@@ -17,7 +17,7 @@ how its catalog says to read the inbox; the backend keeps what each thread is ow
 until a run receives it.
 """
 
-from typing import Final, Literal
+from typing import Final, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, Field, JsonValue
@@ -29,12 +29,32 @@ from runtime_api.operations import RunRequest
 # Held state a call carries once summarization replaced the conversation's start: the
 # index of the first message the model still sees.
 VISIBLE_FROM: Final = "visible_from"
+# Where an agent's reply says its call's planned model failed and the fallback answered.
+MODEL_FALLBACK_KEY: Final = "open_swe_model_fallback"
+
+
+class ModelFallback(TypedDict):
+    """The models a reply's call was planned for and answered by, as their catalog ids."""
+
+    planned: str
+    answered: str
+
+
 # Where an agent's reply says when its model call first streamed, in epoch ms: its
 # opening (the first chunk, sent as the provider opens its message), and its first text.
 # A call that streamed nothing gave both as it returned. The run-complete webhook times a
 # dashboard send by them.
 FIRST_OUTPUT_AT_KEY: Final = "open_swe_first_output_at_ms"
 FIRST_TEXT_AT_KEY: Final = "open_swe_first_text_at_ms"
+REPLY_MODEL_ID_KEY: Final = "open_swe_reply_model_id"
+MODEL_SELECTION_KEY: Final = "open_swe_model_selection"
+# Where an agent's reply says which attempt of its run made it, when not the first: Agent
+# Server starts a run again when a deploy drains it or its worker is lost, so a first
+# reply from a later attempt waited through that restart, not the run's startup.
+RUN_ATTEMPT_KEY: Final = "open_swe_run_attempt"
+# Where an agent's reply says when its run's attempt began, in epoch ms: a follow-up queued
+# behind a live run is timed from here, since its wait for that run is not its own startup.
+RUN_STARTED_AT_KEY: Final = "open_swe_run_started_at_ms"
 
 
 class RunCall(RunRequest):
@@ -152,6 +172,13 @@ class Prepared(PhaseResult):
     # Who the turn is attributed to, which the run hands back with ``run_started``: a later
     # run, with a token of its own, may send that report for it.
     sender: RunSender | None = None
+    # Opening route pre-classified on the backend while the run started, if ready in time.
+    preclassified_route: str | None = None
+    preclassified_persist: bool = True
+    preclassified_answers: dict[str, str] = {}
+    # Current execution instructions section when pre-prepared, to detect admin edits against
+    # the checkpoint's ``rendered_execution_prompt``.
+    execution_prompt: str | None = None
 
 
 class ModelCall(BaseModel):

@@ -137,10 +137,9 @@ test("a new tab draws out of sight and only then covers the page", async () => {
   await tabs.activate(first);
   await settle();
   assert.deepEqual(window.views, [strips[0], first]);
-  // Hidden under one tab, or its drag region catches the page's header clicks.
-  assert.equal(strips[0].visible, false);
-  assert.deepEqual(strips[0].bounds, { x: 0, y: 0, width: 1200, height: 40 });
-  assert.deepEqual(first.bounds, { x: 0, y: 0, width: 1200, height: 800 });
+  assert.equal(strips[0].visible, true);
+  assert.deepEqual(strips[0].bounds, { x: 0, y: 0, width: 1200, height: 44 });
+  assert.deepEqual(first.bounds, { x: 0, y: 44, width: 1200, height: 756 });
 
   tabs.setTheme(first, {
     "--page-background": "#101114",
@@ -151,12 +150,12 @@ test("a new tab draws out of sight and only then covers the page", async () => {
   assert.equal(second.background, "#101114");
   tabs.activateWhenLoaded(second);
   await settle();
-  // Loading beneath the current page, which stays in front and moves down.
+  // Loading beneath the current page, which stays in front.
   assert.deepEqual(window.views, [strips[0], second, first]);
   assert.equal(second.visible, true);
   assert.equal(strips[0].visible, true);
-  assert.deepEqual(first.bounds, { x: 0, y: 40, width: 1200, height: 760 });
-  assert.deepEqual(first.webContents.sent.at(-1), ["desktop:tabbed", true]);
+  assert.deepEqual(first.bounds, { x: 0, y: 44, width: 1200, height: 756 });
+  assert.deepEqual(first.webContents.sent.at(-1), ["desktop:tabbed", true, 44]);
 
   // Loaded but still empty: the current page stays in front.
   second.webContents.emit("did-finish-load");
@@ -173,9 +172,38 @@ test("a new tab draws out of sight and only then covers the page", async () => {
   assert.equal(tabs.active, first);
   assert.equal(second.webContents.destroyed, true);
   assert.deepEqual(window.views, [strips[0], first]);
+  assert.deepEqual(first.bounds, { x: 0, y: 44, width: 1200, height: 756 });
+  assert.equal(strips[0].visible, true);
+});
+
+test("the tab strip follows the active docked sidebar without moving the page down", async () => {
+  const { tabs, window, strips, lastState } = harness();
+  const first = tabs.add();
+  await tabs.activate(first);
+  tabs.setSidebarInset(first, 280);
+  const second = tabs.add(first);
+  await settle();
+
   assert.deepEqual(first.bounds, { x: 0, y: 0, width: 1200, height: 800 });
-  assert.deepEqual(first.webContents.sent.at(-1), ["desktop:tabbed", false]);
-  assert.equal(strips[0].visible, false);
+  assert.deepEqual(strips[0].bounds, { x: 280, y: 0, width: 920, height: 44 });
+  assert.deepEqual(window.views, [second, first, strips[0]]);
+  assert.equal(lastState().inset, 8);
+
+  tabs.setSidebarInset(first, 320);
+  assert.equal(strips[0].bounds.x, 320);
+  const third = tabs.add(first);
+  assert.deepEqual(window.views, [third, second, first, strips[0]]);
+
+  await tabs.activate(second);
+  await settle();
+  assert.equal(strips[0].bounds.x, 0);
+  assert.equal(second.bounds.y, 44);
+  assert.equal(lastState().inset, 92);
+
+  await tabs.activate(first);
+  assert.equal(strips[0].bounds.x, 320);
+  assert.equal(first.bounds.y, 0);
+  assert.equal(window.views.at(-1), strips[0]);
 });
 
 test("a link opened in a new tab stays behind the current page", async () => {
@@ -194,6 +222,95 @@ test("a link opened in a new tab stays behind the current page", async () => {
     [true, false],
   );
   assert.equal(strips.length, 1);
+});
+
+test("finding a thread prefers an existing split and keeps its layout on focus", () => {
+  const { tabs } = harness();
+  const split = tabs.add();
+  split.webContents.url =
+    "robin://app/agents/a?panes=a%2Cb&widths=1%2C2&expanded=true&draft=true&draftFocused=true&subagent=old";
+  const standalone = tabs.add(split);
+  standalone.webContents.url = "robin://app/agents/b";
+  const target = new URL(standalone.webContents.url);
+  const match = tabs.findThread(target, () => undefined, split);
+  assert.equal(match?.tab, split);
+  assert.equal(
+    tabs.findThread(target, () => undefined, split, true)?.tab,
+    standalone,
+  );
+  assert.equal(
+    tabs.findThread(
+      new URL("robin://app/agents/a"),
+      () => undefined,
+      split,
+      true,
+    ),
+    undefined,
+  );
+  assert.equal(
+    match?.focusHref,
+    "/agents/b?panes=a%2Cb&widths=1%2C2&expanded=true&draft=true",
+  );
+  const parent = tabs.findThread(
+    new URL("robin://app/agents/a"),
+    () => undefined,
+  );
+  assert.equal(
+    parent?.focusHref,
+    "/agents/a?panes=a%2Cb&widths=1%2C2&expanded=true&draft=true",
+  );
+  assert.equal(
+    tabs.findThread(new URL("robin://app/agents/c"), () => undefined),
+    undefined,
+  );
+  assert.equal(tabs.tabs.length, 2);
+});
+
+test("findThread uses only rendered panes and preserves a requested subagent during load", () => {
+  const { tabs } = harness();
+  const tab = tabs.add();
+  const pending = () =>
+    "robin://app/o/ws/robin/agents/a?panes=bad%2Fid,a,a,b,c,d";
+  const match = tabs.findThread(
+    new URL("robin://app/o/ws/robin/agents/b?subagent=call-1"),
+    pending,
+  );
+  assert.equal(match?.tab, tab);
+  assert.equal(match?.loaded, false);
+  assert.equal(
+    match?.focusHref,
+    "/o/ws/robin/agents/b?panes=a%2Cb%2Cc&subagent=call-1",
+  );
+  assert.equal(
+    tabs.findThread(new URL("robin://app/o/ws/robin/agents/d"), pending),
+    undefined,
+  );
+  tab.webContents.url = "robin://app/o/ws/robin/agents/a?panes=a,b";
+  assert.equal(
+    tabs.findThread(
+      new URL("robin://app/o/ws/robin/agents/b"),
+      () => undefined,
+      tab,
+    )?.focusHref,
+    "/agents/b?panes=a%2Cb",
+  );
+  tab.webContents.url = "robin://app/agents/a?panes=a,a";
+  assert.equal(
+    tabs.findThread(new URL("robin://app/agents/a"), () => undefined, tab, true)
+      ?.tab,
+    tab,
+  );
+});
+
+test("an Automations Runs link is not reused as a thread", () => {
+  const { tabs } = harness();
+  const tab = tabs.add();
+  tab.webContents.url = "robin://app/agents/automations";
+  const target = new URL("robin://app/agents/automations?tab=runs&view=all");
+  assert.equal(
+    tabs.findThread(target, () => undefined),
+    undefined,
+  );
 });
 
 test("new tabs open after their opener and cycling wraps", () => {
@@ -257,6 +374,8 @@ test("renaming a background thread tab brings it forward and opens its title edi
   const threadUrl = thread.webContents.url;
   thread.webContents.url = threadUrl + "?subagent=call_123";
   assert.equal(findRename(thread), undefined);
+  thread.webContents.url = threadUrl + "?draft=true&draftFocused=true";
+  assert.equal(findRename(thread), undefined);
   thread.webContents.url = threadUrl;
   const rename = findRename(thread);
   assert.ok(rename);
@@ -303,7 +422,10 @@ test("the strip lists tabs, takes clicks, and keeps only safe theme values", () 
   const { tabs, strips, events, lastState } = harness();
   const a = tabs.add();
   a.webContents.title = "refactor(skills): docs router · Robin";
+  a.webContents.url = "robin://app/agents/example";
   const b = tabs.add(a);
+  b.webContents.url = "robin://app/o/workspace/robin/agents?project=example";
+  b.webContents.title = "Agents · Robin";
   tabs.activate(a);
   tabs.setTheme(a, {
     "--text-primary": "oklch(0.2 0 0)",
@@ -319,7 +441,7 @@ test("the strip lists tabs, takes clicks, and keeps only safe theme values", () 
     ]),
     [
       ["refactor(skills): docs router", true],
-      ["Robin", false],
+      ["New Chat", false],
     ],
   );
   assert.deepEqual(state.theme, { "--text-primary": "oklch(0.2 0 0)" });

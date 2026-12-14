@@ -7,9 +7,11 @@ from pydantic import JsonValue
 from openswe.audit_logs.tools import audit_tool
 from openswe.merge_queue.diagnosis import QueueRecovery
 from openswe.merge_queue.recovery import (
+    RecoveryMember,
     RecoveryProposal,
     RecoveryQuarantine,
     ValidationCancellation,
+    WatchdogEscalation,
 )
 
 
@@ -27,6 +29,20 @@ async def merge_queue_cancel_validation(request: ValidationCancellation) -> dict
 
 
 @audit_tool()
+async def merge_queue_dequeue(member: RecoveryMember, evidence: str) -> dict[str, JsonValue]:
+    """Queue removal of any exact live entry identified as a blocker by the scheduled watchdog."""
+    service = await QueueRecovery.current()
+    return await service.dequeue_watchdog(member, evidence)
+
+
+@audit_tool()
+async def merge_queue_escalate_watchdog(request: WatchdogEscalation) -> dict[str, JsonValue]:
+    """Ask the queue operator to investigate a persistent blocker; does not mutate GitHub."""
+    service = await QueueRecovery.current()
+    return await service.escalate_watchdog(request)
+
+
+@audit_tool()
 async def merge_queue_recover(proposal: RecoveryProposal) -> dict[str, JsonValue]:
     """Submit one bounded recovery proposal for the current failed candidate."""
     service = await QueueRecovery.current()
@@ -35,7 +51,7 @@ async def merge_queue_recover(proposal: RecoveryProposal) -> dict[str, JsonValue
 
 @audit_tool()
 async def merge_queue_quarantine_test(request: RecoveryQuarantine) -> dict[str, JsonValue]:
-    """Quarantine one high-confidence pre-existing flake in dev Homebase for the bound queue."""
+    """Quarantine one high-confidence pre-existing flake in production Homebase for the bound queue."""
     service = await QueueRecovery.current()
     return await service.quarantine(request)
 

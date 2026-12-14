@@ -38,6 +38,19 @@ test("keeps only well-formed dashboard origins", () => {
   assert.deepEqual(DesktopEnvironments.parseDashboardOrigins(null), []);
 });
 
+test("puts the link base URL before the dashboard origins", async () => {
+  const { environments } = backend([
+    {
+      dashboard_origins: ["https://robin.example"],
+      dashboard_link_base_url: "https://smith.example/o/ws-1/robin",
+    },
+  ]);
+  assert.deepEqual(
+    await environments.dashboardOrigins("https://robin.example"),
+    ["https://smith.example/o/ws-1/robin", "https://robin.example"],
+  );
+});
+
 test("asks a backend once, then again after the answer ages out", async () => {
   const { environments, requests, advance } = backend([
     { dashboard_origins: ["https://openswe.example"] },
@@ -94,6 +107,14 @@ test("builds dashboard page links on the advertised base URL", () => {
     "https://robin.example/robin/agents/abc",
   );
   assert.equal(
+    page(
+      { dashboard_base_url: "https://smith.example/o/ws/robin" },
+      "https://api.example/",
+      "/o/ws/robin/agents/abc?x=1",
+    ),
+    "https://smith.example/o/ws/robin/agents/abc?x=1",
+  );
+  assert.equal(
     page(null, "https://api.example/mount/", "/agents/abc"),
     "https://api.example/mount/agents/abc",
   );
@@ -103,6 +124,39 @@ test("builds dashboard page links on the advertised base URL", () => {
   );
   assert.throws(() => page(null, "https://api.example", "//evil.example/x"));
   assert.throws(() => page(null, "https://api.example", "agents/abc"));
+});
+
+test("builds dashboard page links on the advertised link base URL", () => {
+  const page = DesktopEnvironments.dashboardPageUrl;
+  const payload = {
+    dashboard_base_url: "https://robin.example",
+    dashboard_link_base_url: "https://smith.example/o/inc/robin",
+  };
+  assert.equal(
+    page(payload, "https://api.example/", "/o/ws/robin/agents/abc?x=1#y"),
+    "https://smith.example/o/ws/robin/agents/abc?x=1#y",
+  );
+  assert.equal(
+    page(payload, "https://api.example/", "/agents/abc"),
+    "https://smith.example/o/inc/robin/agents/abc",
+  );
+  assert.equal(
+    page(
+      { ...payload, dashboard_link_base_url: "https://links.example/robin" },
+      "https://api.example/",
+      "/o/ws/robin/agents/abc",
+    ),
+    "https://links.example/robin/o/ws/robin/agents/abc",
+  );
+  assert.equal(
+    page(
+      { ...payload, dashboard_link_base_url: "javascript:alert(1)" },
+      "https://api.example/",
+      "/o/ws/robin/agents/abc",
+    ),
+    "https://robin.example/o/ws/robin/agents/abc",
+  );
+  assert.throws(() => page(payload, "https://api.example/", "//evil.example"));
 });
 
 test("falls back to the backend when the environments request fails", async () => {

@@ -39,6 +39,7 @@ from openswe.sandboxes.errors import (
     SandboxUnreachableError,
 )
 from openswe.sandboxes.paths import declared_work_dir, remember_work_dir
+from openswe.sandboxes.personal_access import personal_thread
 from openswe.sandboxes.providers.langsmith import (
     LangSmithCreateOptions,
     get_sandbox_proxy_config,
@@ -73,13 +74,20 @@ class SandboxCredentialPolicy:
 
     metadata: ThreadMetadata
 
-    async def allows_github(self) -> bool:
+    async def external(self) -> bool:
+        """Whether the sandbox is one someone brought, which keeps its own proxy config and
+        never carries Robin's GitHub credentials."""
         if self.metadata.sandbox_owner == "external":
-            return False
+            return True
         if self.metadata.task_id is not None and self.metadata.sandbox_host_thread_id:
             host = await get_sandbox_metadata(self.metadata.sandbox_host_thread_id)
             if host.get("sandbox_owner") == "external":
-                return False
+                return True
+        return False
+
+    async def allows_github(self) -> bool:
+        if await self.external():
+            return False
         if self.metadata.owner_type != "user":
             return True
         owner = await self.metadata.owner()
@@ -110,8 +118,15 @@ class SandboxCredentialPolicy:
         """Whether requests from ``thread_id``'s sandbox to GitHub carry a token
         (``proxy_token``): the thread may use GitHub, and its scope names the whole
         installation or some repository a recent lookup did not find missing from it. Worked
-        out without minting one; when the lookup cannot be read, a token is assumed."""
-        if not await cls(ThreadMetadata.model_validate(metadata)).allows_github():
+        out without minting one; when the lookup cannot be read, a token is assumed. A private
+        thread's requests carry its owner's own token where they have linked GitHub, as it is
+        now, not when the thread was made (``personal_thread``)."""
+        policy = cls(ThreadMetadata.model_validate(metadata))
+        if personal_thread(metadata):
+            return not await policy.external() and bool(
+                (await policy.metadata.owner()).github_login
+            )
+        if not await policy.allows_github():
             return False
         repositories, _permissions = await _thread_proxy_scope(thread_id, metadata)
         if repositories is None:
@@ -234,7 +249,12 @@ class SandboxCreateConfig:
         options = self.langsmith_options()
         if options.snapshot_id is None:
             return options
-        snapshot_id = (await EXECUTION_DEFAULTS.load()).snapshot_id
+        current = ExecutionProfile.current()
+        snapshot_id = (
+            current.create.snapshot_id
+            if current is not None and current.uses_defaults
+            else (await EXECUTION_DEFAULTS.load()).snapshot_id
+        )
         return options.model_copy(update={"snapshot_id": snapshot_id})
 
     def record_boot(self, thread_id: str) -> None:
@@ -268,6 +288,11 @@ async def _proxy_token(
 
 
 _STALE_BOOTS: dict[str, ExecutionProfile] = {}
+
+
+def has_stale_boot(thread_id: str) -> bool:
+    """Whether ``thread_id`` has an unreported stale-image boot waiting."""
+    return thread_id in _STALE_BOOTS
 
 
 def take_stale_boot(thread_id: str) -> ExecutionProfile | None:
@@ -443,9 +468,7 @@ class TaskWorkerSandbox:
                 )
             for target_id, binding in ((thread_id, worker), (host_id, host)):
                 if binding.owner_user_id is None:
-                    await client.threads.update(
-                        target_id, metadata={"owner_user_id": str(owner.id)}
-                    )
+                    await THREADS.update(target_id, {"owner_user_id": str(owner.id)})
         return host_id
 
     async def attach(self) -> SandboxBackendProtocol:
@@ -455,9 +478,9 @@ class TaskWorkerSandbox:
         current_host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
         if current_host.sandbox_id != backend.id:
             raise RuntimeError("The coordinator's sandbox changed while the worker was attaching")
-        await client.threads.update(
-            thread_id=self.thread_id,
-            metadata={
+        await THREADS.update(
+            self.thread_id,
+            {
                 "sandbox_id": backend.id,
                 SANDBOX_PROXY_CONFIG_METADATA_KEY: current_host.sandbox_base_proxy_config,
             },
@@ -609,6 +632,15 @@ async def bind_mda_sandbox(
     """
     raw = await get_sandbox_metadata(thread_id)
     metadata = ThreadMetadata.model_validate(raw)
+    if "user_mount_scope" in raw and (
+        metadata.task_id is not None or metadata.sandbox_owner != "mda"
+    ):
+        raise SandboxUnreachableError(
+            thread_id,
+            sandbox_id,
+            "Private mount authority changed",
+            reason="Cannot reuse a mounted sandbox under a different authority.",
+        )
     if metadata.task_id is not None:
         return
     if metadata.sandbox_owner == "external":
@@ -647,6 +679,22 @@ async def bind_mda_sandbox(
         )
     if not (metadata.sandbox_owner == "mda" and sandbox_id in (None, metadata.sandbox_id)):
         await _bind_mda_sandbox(thread_id, sandbox_id, raw)
+    from openswe.sandboxes.user_mount import UserMount, eligible
+
+    if "user_mount_scope" in raw or (raw.get("user_files_owner") and eligible(raw)):
+        try:
+            bound = sandbox_id or metadata.sandbox_id
+            if not bound:
+                raise PermissionError("Missing user sandbox binding")
+            async with asyncio.timeout(255):
+                await UserMount.attach(thread_id, bound)
+        except Exception as exc:
+            raise SandboxUnreachableError(
+                thread_id,
+                sandbox_id,
+                "Private mount unavailable",
+                reason="Could not mount /mnt/user; refusing to use a local directory instead.",
+            ) from exc
     if sandbox_id is None and metadata.sandbox_id is None:
         raise SandboxUnreachableError(
             thread_id,

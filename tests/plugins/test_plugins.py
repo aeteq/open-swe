@@ -5,8 +5,9 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException, Request
@@ -769,10 +770,9 @@ async def test_people_cannot_change_a_collection_the_app_writes_even_over_http(
     for person, installation in ((ada, adas), (bob, bobs)):
         await PluginInstallations.share(installation, person, ["acme/app"])
 
-    async def readable(_user: User, repository: str) -> bool:
-        return repository == "acme/app"
-
-    monkeypatch.setattr(User, "can_read_repository", readable)
+    monkeypatch.setattr(
+        repo_access, "require_repo_access_for_user", AsyncMock(return_value="token")
+    )
     shared = DocumentScope(repository="acme/app")
     docs = PluginDocuments(older.app)
     await docs.put("captures", shared, "pulls/7/c1", {"status": "complete"}, by=ada)
@@ -813,8 +813,15 @@ async def test_people_cannot_change_a_collection_the_app_writes_even_over_http(
             "captures", "pulls/7/c1", plugin, "acme/app"
         )
         assert read.document == {"status": "complete"}
+        from fastapi import Request
+
         shot = await plugin_routes.api_get_plugin_attachment(
-            "captures", "a.png", plugin, key="pulls/7/c1", repository="acme/app"
+            Request({"type": "http", "method": "GET", "path": "/att", "headers": []}),
+            "captures",
+            "a.png",
+            plugin,
+            key="pulls/7/c1",
+            repository="acme/app",
         )
         assert shot.body == b"png"
         # Collections without a rule stay the people's.
@@ -822,6 +829,39 @@ async def test_people_cannot_change_a_collection_the_app_writes_even_over_http(
         await plugin_routes.api_put_plugin_document("notes", f"n-{person}", note, plugin)
 
     assert await docs.get("captures", shared, "pulls/7/c2") is None
+
+
+async def test_plugin_document_writes_do_not_trust_cached_repository_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.github import repo_cache
+
+    ada = await _person("ada", "1")
+    installation_id = await _install(ada, _bundle(permissions=["storage"]))
+    await PluginInstallations.share(installation_id, ada, ["acme/app"])
+    plugin = await _installed(await PluginInstallations.get(installation_id, ada), ada)
+    monkeypatch.setattr(
+        repo_cache,
+        "read_cached_repos",
+        AsyncMock(return_value=({"repositories": [{"full_name": "acme/app"}]}, 0)),
+    )
+    github = AsyncMock(return_value="token")
+    monkeypatch.setattr(repo_access, "require_repo_access_for_user", github)
+    body = DocumentWrite(repository="acme/app", document={"body": "original"})
+    await plugin_routes.api_put_plugin_document("notes", "first", body, plugin)
+    assert await plugin.user.can_read_repository("acme/app")
+
+    github.side_effect = HTTPException(404)
+    with pytest.raises(HTTPException) as put_denied:
+        await plugin_routes.api_put_plugin_document("notes", "second", body, plugin)
+    assert put_denied.value.status_code == 403
+    with pytest.raises(HTTPException) as delete_denied:
+        await plugin_routes.api_delete_plugin_document("notes", "first", plugin, "acme/app")
+    assert delete_denied.value.status_code == 403
+
+    scope = DocumentScope(repository="acme/app")
+    assert await plugin.documents.get("notes", scope, "first") is not None
+    assert await plugin.documents.get("notes", scope, "second") is None
 
 
 async def test_a_repository_read_is_trusted_only_while_github_says_yes(
@@ -855,6 +895,146 @@ async def test_a_repository_read_is_trusted_only_while_github_says_yes(
     answers.append(401)
     with pytest.raises(HTTPException):
         await ada.can_read_repository("acme/app")
+
+
+async def test_can_read_repository_reuses_fresh_shared_repo_cache_bounded_by_remaining_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.github import repo_cache
+    from openswe.github.repos import ACCESS_FRESH_MS
+
+    ada = User(identities=[UserIdentity(provider="github", external_id="1", login="ada")])
+    asked = 0
+    now = 100.0
+
+    async def github(_login: str, _repository: str) -> str:
+        nonlocal asked
+        asked += 1
+        return "token"
+
+    monkeypatch.setattr(repo_access, "require_repo_access_for_user", github)
+    monkeypatch.setattr(ttl_cache, "_now", lambda: now)
+    read_cache = AsyncMock(
+        return_value=({"repositories": [{"full_name": "Acme/App"}]}, ACCESS_FRESH_MS - 500)
+    )
+    monkeypatch.setattr(repo_cache, "read_cached_repos", read_cache)
+    ttl_cache.clear()
+
+    assert await ada.can_read_repository("acme/app")
+    assert asked == 0
+    # Advances past the remaining 0.5s window: must re-check rather than lasting another 60s.
+    now += 0.6
+    read_cache.return_value = None
+    assert await ada.can_read_repository("acme/app")
+    assert asked == 1
+
+
+async def test_bundle_route_supports_etag_304_without_loading_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Request, Response
+
+    version_id = uuid4()
+    installation = SimpleNamespace(
+        id=uuid4(),
+        version=SimpleNamespace(id=version_id),
+    )
+    plugin = SimpleNamespace(installation=installation)
+    bundle_loader = AsyncMock(return_value="<html>hi</html>")
+    monkeypatch.setattr(PluginInstallations, "bundle", bundle_loader)
+
+    def _request(if_none_match: str | None = None) -> Request:
+        headers = [(b"if-none-match", if_none_match.encode())] if if_none_match is not None else []
+        return Request({"type": "http", "method": "GET", "path": "/bundle", "headers": headers})
+
+    res = Response()
+    body = await plugin_routes.api_plugin_bundle(_request(), res, plugin)  # type: ignore[arg-type]
+    assert isinstance(body, plugin_routes.BundleResponse)
+    assert body.html == "<html>hi</html>"
+    assert res.headers["etag"] == f'"{version_id}"'
+    assert res.headers["cache-control"] == "private, no-cache"
+    assert bundle_loader.await_count == 1
+
+    not_modified = await plugin_routes.api_plugin_bundle(
+        _request(f'"{version_id}"'),
+        Response(),
+        plugin,  # type: ignore[arg-type]
+    )
+    assert isinstance(not_modified, Response)
+    assert not_modified.status_code == 304
+    assert bundle_loader.await_count == 1
+
+
+async def test_attachment_route_revalidates_with_etag_and_enforces_access() -> None:
+    from fastapi import Request
+
+    from openswe.plugins.installed import RepositoryNotGranted
+
+    def _request(if_none_match: str | None = None) -> Request:
+        headers = [(b"if-none-match", if_none_match.encode())] if if_none_match is not None else []
+        return Request({"type": "http", "method": "GET", "path": "/att", "headers": headers})
+
+    plugin = SimpleNamespace(
+        document_scope=AsyncMock(return_value=DocumentScope(repository="acme/app")),
+        documents=SimpleNamespace(
+            attachment=AsyncMock(
+                return_value=SimpleNamespace(
+                    content=b"png-v1", content_type="image/png", etag='"etag-v1"'
+                )
+            )
+        ),
+    )
+    first = await plugin_routes.api_get_plugin_attachment(
+        _request(),
+        "captures",
+        "a.png",
+        plugin,  # type: ignore[arg-type]
+        key="pulls/1/r1",
+        repository="acme/app",
+    )
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "private, no-cache"
+    assert first.headers["etag"] == '"etag-v1"'
+
+    not_modified = await plugin_routes.api_get_plugin_attachment(
+        _request('"etag-v1"'),
+        "captures",
+        "a.png",
+        plugin,  # type: ignore[arg-type]
+        key="pulls/1/r1",
+        repository="acme/app",
+    )
+    assert not_modified.status_code == 304
+    assert not_modified.headers["cache-control"] == "private, no-cache"
+
+    # Replacement under the same name returns fresh bytes immediately.
+    plugin.documents.attachment.return_value = SimpleNamespace(
+        content=b"png-v2", content_type="image/png", etag='"etag-v2"'
+    )
+    replaced = await plugin_routes.api_get_plugin_attachment(
+        _request('"etag-v1"'),
+        "captures",
+        "a.png",
+        plugin,  # type: ignore[arg-type]
+        key="pulls/1/r1",
+        repository="acme/app",
+    )
+    assert replaced.status_code == 200
+    assert replaced.body == b"png-v2"
+    assert replaced.headers["etag"] == '"etag-v2"'
+
+    # Unsharing/revoking repository access still fails immediately even with a matching ETag.
+    plugin.document_scope = AsyncMock(side_effect=RepositoryNotGranted("acme/app"))
+    with pytest.raises(HTTPException) as exc_info:
+        await plugin_routes.api_get_plugin_attachment(
+            _request('"etag-v2"'),
+            "captures",
+            "a.png",
+            plugin,  # type: ignore[arg-type]
+            key="pulls/1/r1",
+            repository="acme/app",
+        )
+    assert exc_info.value.status_code == 403
 
 
 async def test_a_room_stream_ends_once_its_repository_is_unshared(

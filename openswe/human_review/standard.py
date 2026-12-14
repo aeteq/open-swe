@@ -41,6 +41,7 @@ from openswe.github.http import (
     GitHubError,
     RepoClient,
     or_none,
+    read_result,
 )
 from openswe.github.org_membership import OPEN_SWE_GITHUB_LOGINS
 from openswe.github.pull_request_status import PullRequestClient
@@ -67,6 +68,7 @@ from openswe.human_review.requests import (
     AUTO_ASSIGN_ASKED,
     HumanReviewParticipant,
     HumanReviewRequest,
+    PostedReviewChangedError,
 )
 from openswe.human_review.settling import SETTLED_KINDS, SettleTarget
 from openswe.human_review.supplementary import (
@@ -92,7 +94,7 @@ from openswe.slack.thread_owner import ThreadOwnerGone, WakeWorkflow, wake_threa
 from openswe.threads import index
 from openswe.threads.runtimes import RUNTIMES
 from openswe.users import User
-from openswe.utils.dashboard_links import dashboard_base_url
+from openswe.utils.dashboard_links import DashboardLinks
 from openswe.utils.json_types import JsonObject
 from openswe.utils.preview import skip_on_preview
 from openswe.utils.startup_trace import apm_span
@@ -109,6 +111,8 @@ _LIST_MARKER = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", re.MULTILINE)
 # A deadline run may start a little before the wait its timer was set for has passed.
 _SCHEDULER_EARLINESS = timedelta(minutes=1)
 _DEADLINE_RETRY = timedelta(minutes=5)
+# Picks run one at a time so each counts the reviews the one before it handed out.
+_PICK_TURN_RETRY = timedelta(seconds=20)
 _REMAINING_OWNERS_ASKED = "remaining_owners_asked"
 
 
@@ -532,7 +536,15 @@ async def _request_review(
         return _failure("Pass supplementary_review and supplementary_review_reason together.")
     # An open card stays correctable whatever has happened to the pull request since.
     active = await HumanReviewRequest.active_for(pr_ref.owner, pr_ref.repo, pr_ref.number)
-    if active is not None:
+    # A supplementary-only request adds to the post rather than opening a standard card.
+    displaced = (
+        active
+        if active is not None
+        and active.kind == "posted"
+        and (inline_summary or not supplementary_review)
+        else None
+    )
+    if active is not None and displaced is None:
         result = await _existing(active, auto_merge)
         if not result.success:
             return result
@@ -626,13 +638,15 @@ async def _request_review(
             else auto_merge
         )
         with apm_span("human_review.save_request", span_tags):
-            request = await request.save()
-    except IntegrityError:
-        # A concurrent request opened one first; the partial unique index allows only one.
+            request = await request.save(replacing_posted=displaced)
+    except (IntegrityError, PostedReviewChangedError) as exc:
+        # A concurrent request can take the unique slot while this one validates the PR.
         winner = await HumanReviewRequest.active_for(pr_ref.owner, pr_ref.repo, pr_ref.number)
-        if winner is None:
-            raise
-        return await _existing(winner, auto_merge, target.id if channel.strip() else "")
+        if winner is not None and winner.kind != "posted":
+            return await _existing(winner, auto_merge, target.id if channel.strip() else "")
+        if winner is not None or isinstance(exc, PostedReviewChangedError):
+            return _failure("The pull request's review request changed meanwhile. Try again.")
+        raise
     # Without its deadlines a request could wait forever on a reviewer who never approves.
     with apm_span("human_review.schedule_deadlines", span_tags):
         deadlines = [
@@ -645,23 +659,28 @@ async def _request_review(
         # Independent; one left behind by a discarded request finds it gone and does nothing.
         scheduled = all(await asyncio.gather(*deadlines))
     if not scheduled:
-        await _discard(request.id)
+        await _discard(request.id, displaced)
         return _failure("Robin could not schedule the review request's deadlines. Try again.")
     try:
         with apm_span("human_review.post_card", span_tags):
             message_ts = await ReviewCard(request).post_standard()
     except SlackRequestError as exc:
-        await _discard(request.id)
+        await _discard(request.id, displaced)
         return _failure(
             f"Could not post in #{target.name or target.id}: {exc.code}. "
             "For a private channel, invite the bot first."
         )
     except BaseException:
-        await _discard(request.id)
+        await _discard(request.id, displaced)
         raise
     request.slack_message_ts = message_ts
     with apm_span("human_review.save_request", span_tags):
         request = await request.save()
+    if request.auto_merge:
+        await SettleTarget.queue(pr_ref.owner, pr_ref.repo, pr_ref.number)
+    if displaced is not None:
+        await ReviewCard(displaced).update_blocked_reactions()
+        await ReviewPicks(displaced).release("a standard review replaced the watched post")
     if not in_thread and origin.slack_channel_id and origin.slack_thread_ts:
         with apm_span("human_review.point_to_card", span_tags):
             await _point_to_card(request, origin, target)
@@ -691,10 +710,18 @@ async def _request_review(
     )
 
 
-async def _discard(request_id: UUID) -> None:
+async def _discard(request_id: UUID, displaced: HumanReviewRequest | None) -> None:
     async with HumanReviewRequest.locked(request_id) as (session, row):
         if row is not None:
             await session.delete(row)
+    if displaced is not None:
+        try:
+            await ReviewCard(displaced).reopen()
+        except IntegrityError:
+            logger.info(
+                "Another review request opened before the watched post could be restored",
+                extra={"request_id": str(displaced.id)},
+            )
 
 
 async def _request_github_review(request: HumanReviewRequest, login: str) -> bool:
@@ -818,10 +845,12 @@ async def claim(request: HumanReviewRequest, user: User | None) -> Outcome:
         else "Auto-merge is off; a person must merge it."
     )
     if accepting:
-        return Outcome(f"You accepted the review of {label}. {merge_note}")
+        return Outcome(f"You accepted the review of {label}. {merge_note}", show_ephemeral=False)
     requested = await _request_github_review(added, reviewer.github_login)
     note = "" if requested else " GitHub did not add you as a requested reviewer."
-    return Outcome(f"You're down to review {label}. {merge_note}{note}")
+    return Outcome(
+        f"You're down to review {label}. {merge_note}{note}", show_ephemeral=not requested
+    )
 
 
 async def snooze(request: HumanReviewRequest, user: User | None, length: str) -> Outcome:
@@ -1009,7 +1038,7 @@ async def assign(
         where = "review card" if added.has_card else "Slack post"
         card = f" (<{permalink}|{where}>)" if permalink else ""
         dm_text = f"Robin picked you to review {label} *{escape(pr.title)}*{card}.{why}{deadline}"
-        if not replace and (base := dashboard_base_url()):
+        if not replace and (base := DashboardLinks.base_url()):
             dm_text += f" <{base}/my-settings/agent|Turn off automatic review picks>."
         origin = added.dm_origin
         sent = await send_dm_with_location(
@@ -1058,11 +1087,24 @@ class ReviewStatus(BaseModel):
 
     requested_by: str
     auto_merge: bool
+    # Link to the review card in Slack. The channel depends on the code changed, so it is
+    # not always the team's usual review channel. Empty when no card was posted.
+    slack_card: str
+    slack_post: str
     reviewers: list[str]
     pending_picks: list[PendingPick]
     released: list[str]
     approved_by: list[str]
     code_owner_areas: list[AreaStatus]
+
+    @staticmethod
+    async def _slack_url(request: HumanReviewRequest) -> str:
+        if not request.slack_channel_id or not request.slack_message_ts:
+            return ""
+        channel = await SlackChannel.load(request.slack_channel_id, use_cache=False)
+        if channel is None or not channel.public:
+            return ""
+        return await (request.card_url() if request.has_card else request.permalink())
 
     @classmethod
     async def of(cls, request: HumanReviewRequest) -> Self:
@@ -1070,8 +1112,7 @@ class ReviewStatus(BaseModel):
         now = datetime.now(UTC)
         picks: list[PendingPick] = []
         for pick in request.picks:
-            snoozed = request.run_config.get(f"review_snoozed:{pick.user_id}")
-            until = datetime.fromisoformat(snoozed) if isinstance(snoozed, str) else None
+            until = request.snoozed_until(pick.user_id)
             picks.append(
                 PendingPick(
                     github_login=pick.github_login,
@@ -1080,13 +1121,18 @@ class ReviewStatus(BaseModel):
                 )
             )
         requester = request.requested_by
-        approvers, coverage = await asyncio.gather(
-            _github_approvers(request), Coverage.load(request)
+        watched_post = request.kind == "posted"
+        approvers, coverage, slack_url = await asyncio.gather(
+            _github_approvers(request),
+            Coverage.load(request),
+            cls._slack_url(request),
         )
         assigned = [p.github_login for p in request.reviewers + request.picks]
         return cls(
             requested_by=requester.login_for("github") if requester else "",
-            auto_merge=request.kind != "posted" and request.auto_merge,
+            auto_merge=not watched_post and request.auto_merge,
+            slack_card="" if watched_post else slack_url,
+            slack_post=slack_url if watched_post else "",
             reviewers=[p.github_login for p in request.reviewers],
             pending_picks=picks,
             released=[p.github_login for p in request.participants if p.decision == "expired"],
@@ -1226,7 +1272,7 @@ async def _posted_deadline(request: HumanReviewRequest) -> str | None:
 async def settle(request: HumanReviewRequest) -> bool:
     """Re-read the pull request and move the request on: react, publish or update the card, or merge.
 
-    ``False`` only when GitHub could not be read, so nothing is known to have changed.
+    ``False`` when the review could not be settled and should be retried.
     """
     if request.kind == "posted" and skip_on_preview("settle_posted"):
         return True
@@ -1269,8 +1315,12 @@ async def _auto_merge_hold(request: HumanReviewRequest) -> str | None:
 
 
 async def _settle(request: HumanReviewRequest, pull: PullRequestClient) -> bool:
-    readiness = await Readiness.assess(pull)
+    readiness = await Readiness.assess(pull, fresh=True)
     if readiness is None:
+        if request.kind == "posted":
+            queue_status = (await read_result(pull.in_merge_queue())).value
+            if queue_status is not None:
+                await ReviewCard(request).update_post_reactions(in_merge_queue=queue_status)
         return False
     snapshot = readiness.snapshot
     author_allowed = await _review_author_allowed(snapshot.author, pull.repo.owner, pull.repo.name)
@@ -1286,10 +1336,7 @@ async def _settle(request: HumanReviewRequest, pull: PullRequestClient) -> bool:
         await ReviewCard(request).mark_closed()
         return True
     await ReviewCard(request).update_blocked_reactions(snapshot)
-    states = await latest_review_states(pull, snapshot.author)
-    if states is None:
-        return False
-    states = await SupplementaryReviews(request).engineering_states(states)
+    states = await SupplementaryReviews(request).engineering_states(dict(snapshot.review_states))
     await ReviewPicks(request).complete(
         {
             login.lower()
@@ -1327,7 +1374,7 @@ async def _settle(request: HumanReviewRequest, pull: PullRequestClient) -> bool:
         await ReviewCard(await _set_detail(request, waiting)).refresh()
         return True
     async with HumanReviewRequest.locked(request.id) as (_, row):
-        if row is None or row.state != "open":
+        if row is None or row.state != "open" or not row.slack_message_ts:
             return True
         result = None
         hold = None
@@ -1391,7 +1438,7 @@ _AUTO_ASSIGN_LATENCY = "open_swe_reviewer_auto_assign_latency"
 class PickTrigger:
     """Background work that needs a reviewer picked; the Slack thread's agent decides."""
 
-    kind: Literal["unclaimed", "expired", "declined", "approved"]
+    kind: Literal["expired", "declined", "approved"]
     logins: tuple[str, ...] = ()
     reason: str = ""
 
@@ -1559,13 +1606,24 @@ async def _auto_assign(
     if not author_allowed:
         await ReviewCard(request).retire("cancelled", "PR author is not allowed for review")
         return AutoAssignResult("disabled")
-    choice = await choose_reviewer(request)
+    result: RequestResult | None = None
+    if trigger is not None:
+        choice = await choose_reviewer(request)
+    else:
+        async with HumanReviewRequest.reviewer_pick_turn() as turn:
+            # Someone asking now picks at once; only deadline picks wait their turn.
+            if not turn and timing.trigger == "deadline":
+                if await _schedule(request, "unclaimed", _PICK_TURN_RETRY):
+                    return AutoAssignResult("waiting", at=datetime.now(UTC) + _PICK_TURN_RETRY)
+                return AutoAssignResult("failed")
+            choice = await choose_reviewer(request)
+            if isinstance(choice, Pick):
+                result = await assign(request, choice.login, choice.reason, timing=timing)
     if isinstance(choice, Wait):
         if await _schedule(request, "unclaimed", choice.until - datetime.now(UTC)):
             return AutoAssignResult("waiting", choice.login, choice.until)
         return AutoAssignResult("failed")
-    if trigger is None and isinstance(choice, Pick):
-        result = await assign(request, choice.login, choice.reason, timing=timing)
+    if isinstance(choice, Pick) and result is not None:
         if result.success:
             return AutoAssignResult("picked", choice.login)
         if result.claimed:
@@ -1661,6 +1719,7 @@ async def _wake_picker(
                 text,
                 workflow=WakeWorkflow.REVIEWER_PICK,
                 origin=origin or str(request.run_config.get("origin") or "automation"),
+                unlisted=True,
                 reviewer_pick_wake_id=wake_id,
             )
         except ThreadOwnerGone:
@@ -1808,8 +1867,8 @@ async def expire_picks(request: HumanReviewRequest, *, due_at: datetime | None =
     timing = AutoAssignTiming(due_at=due_at or now, trigger="deadline")
     stale: list[HumanReviewParticipant] = []
     for pick in request.picks:
-        snoozed = request.run_config.get(f"review_snoozed:{pick.user_id}")
-        if isinstance(snoozed, str) and (until := datetime.fromisoformat(snoozed)) > now:
+        until = request.snoozed_until(pick.user_id)
+        if until is not None and until > now:
             await _schedule(request, "pick_expiry", until - now)
             continue
         if pick.joined_at is None or now - pick.joined_at >= wait:
@@ -1961,10 +2020,12 @@ async def run_deadline(
     if step.startswith("snooze:"):
         user_id = UUID(step.removeprefix("snooze:"))
         participant = request.participant(user_id)
-        snoozed = request.run_config.get(f"review_snoozed:{user_id}")
-        if participant is None or participant.decision != "picked" or not isinstance(snoozed, str):
+        if participant is None or participant.decision != "picked":
             return {"status": "inactive"}
-        remaining = datetime.fromisoformat(snoozed) - datetime.now(UTC)
+        until = request.snoozed_until(user_id)
+        if until is None:
+            return {"status": "inactive"}
+        remaining = until - datetime.now(UTC)
         if remaining > timedelta(0):
             await _schedule(request, step, remaining)
             return {"status": "snoozed"}
@@ -2028,10 +2089,8 @@ async def run_deadline(
                 request, "unclaimed", timedelta(minutes=await _assignment_minutes(request))
             )
             return {"status": "approved"}
-        # A deadline, not a person, wakes the picker: origin "automation", whatever its source.
-        assigned = await start_auto_assign(
-            request, trigger=PickTrigger("unclaimed"), origin="automation", due_at=due_at
-        )
+        # A deadline, not a person, wakes any fallback picker: origin "automation".
+        assigned = await start_auto_assign(request, origin="automation", due_at=due_at)
         return {"status": assigned.status}
     if step == "auto_merge":
         await settle(request)

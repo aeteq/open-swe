@@ -2,11 +2,11 @@ import asyncio
 import base64
 import contextlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid7
 
@@ -14,10 +14,13 @@ import httpx
 import httpx2
 import pytest
 from fastapi import FastAPI, HTTPException
+from langgraph_sdk import get_client
 from langgraph_sdk.errors import APIStatusError
 from pydantic import JsonValue
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from openswe.agent_api.client import MDA_RUNTIME, RUNTIME_METADATA_KEY
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY
 from openswe.dashboard import deps, oauth, profiles
 from openswe.dashboard.settings import (
@@ -25,8 +28,11 @@ from openswe.dashboard.settings import (
     SettingsUpdate,
     upsert_instance_settings,
 )
+from openswe.database import postgres
+from openswe.github.pull_requests import PullRequest
 from openswe.input_messages import dynamic_context_hash, person_introduction
 from openswe.sandboxes.errors import SandboxDeletedError
+from openswe.slack import routed_work
 from openswe.tasks.store import SidebarTaskMembership
 from openswe.threads import diffs as thread_diffs
 from openswe.threads import handlers, runtimes
@@ -42,9 +48,10 @@ from openswe.threads.principals import STARTED_BY_ID, Principal, require_princip
 from openswe.threads.runtimes import RUNTIMES, MdaRun
 from openswe.threads.start_request import RunRefused, SentRun, StartRequest
 from openswe.threads.store import SANDBOX_DELETED
-from openswe.trace_metadata import RunOrigin
+from openswe.trace_metadata import TRACE_PROJECT_KEY, RunOrigin
 from openswe.users import User
 from openswe.users.models import UserIdentity
+from openswe.utils.tracing import default_trace_project
 from tests.conftest import LangSmithUsers, ThreadStoreOverClient, patch_thread_module
 from tests.support.models import TestModels
 
@@ -453,8 +460,11 @@ async def test_an_old_desktop_asking_for_this_mac_is_told_it_is_gone(
     assert "metadata" not in created
 
 
-async def test_enrich_run_start_command_resolves_global_default_model(
-    monkeypatch, registry_db
+@pytest.mark.parametrize(
+    "personal_default", [None, True, False], ids=["legacy", "personal", "auto"]
+)
+async def test_enrich_run_start_command_resolves_new_thread_model(
+    monkeypatch, registry_db, langsmith_users, personal_default
 ) -> None:
     created: dict[str, object] = {}
 
@@ -475,22 +485,31 @@ async def test_enrich_run_start_command_resolves_global_default_model(
     patch_thread_module(monkeypatch, "resolve_run_email", fake_resolve_email)
     patch_thread_module(monkeypatch, "langgraph_client", lambda: _new_thread_client(created))
 
+    preferred = TestModels.pick(exclude=frozenset({TestModels.PERFORMANCE}))
+    user = next(user for user in langsmith_users.people.values() if user.github_login == "octocat")
+    user.preferences = {"default_thread_model": preferred}
     await upsert_instance_settings(
         SettingsUpdate(
+            model_selection_enabled=True,
             default_agent_model=TestModels.PERFORMANCE,
             default_agent_reasoning_effort="high",
         )
     )
 
+    configurable: dict[str, object] = {"repo": "acme/oss"}
+    if personal_default is True:
+        configurable["use_personal_model"] = True
+    elif personal_default is False:
+        configurable["model_selection"] = "auto"
     command = {
         "method": "run.start",
         "params": {
             "input": {"messages": [{"type": "human", "content": "Fix the flaky test"}]},
-            "config": {"configurable": {"repo": "acme/oss"}},
+            "config": {"configurable": configurable},
         },
     }
 
-    await thread_runs._enrich_run_start_command(
+    enriched = await thread_runs._enrich_run_start_command(
         "new-tid",
         "octocat",
         command,
@@ -502,8 +521,18 @@ async def test_enrich_run_start_command_resolves_global_default_model(
     assert isinstance(created_metadata, dict)
     assert created_metadata["repo_owner"] == "acme"
     assert created_metadata["repo_name"] == "oss"
-    assert created_metadata["resolved_model"] == TestModels.PERFORMANCE
-    assert created_metadata["resolved_effort"] == "high"
+    if personal_default:
+        effort = TestModels.option(preferred)["default_effort"]
+        assert created_metadata["model"] == preferred
+        assert created_metadata["effort"] == effort
+        assert created_metadata["model_selection"] == "explicit"
+        first_run = enriched["params"]["config"]["configurable"]
+        assert first_run["agent_model_id"] == preferred
+        assert first_run["agent_effort"] == effort
+    else:
+        assert created_metadata["resolved_model"] == TestModels.PERFORMANCE
+        assert created_metadata["resolved_effort"] == "high"
+        assert created_metadata["model_selection"] == "auto"
 
 
 @pytest.mark.parametrize(
@@ -735,7 +764,9 @@ async def test_queued_web_follow_up_notifies_slack_only_for_a_person(
     follow_ups: list[StartRequest] = []
 
     class Threads(ThreadStoreOverClient):
-        async def get(self, thread_id: str) -> thread_index.IndexedThread | None:
+        async def get(
+            self, thread_id: str, *, fresh: bool = False
+        ) -> thread_index.IndexedThread | None:
             nonlocal gets
             gets += 1
             thread = await super().get(thread_id)
@@ -815,7 +846,9 @@ async def test_a_follow_up_on_a_channels_thread_steers_only_into_its_senders_own
     started: list[StartRequest] = []
 
     class Threads(ThreadStoreOverClient):
-        async def get(self, thread_id: str) -> thread_index.IndexedThread | None:
+        async def get(
+            self, thread_id: str, *, fresh: bool = False
+        ) -> thread_index.IndexedThread | None:
             thread = await super().get(thread_id)
             assert thread is not None
             thread.status = "busy"
@@ -1528,7 +1561,7 @@ async def test_thread_state_reaches_a_client_without_provider_replay_data(
         "extras": {"signature": "EqQBCkYI"},
     }
     redacted = {"type": "redacted_thinking", "data": "EmwKAhgB"}
-    answer = {"type": "text", "text": "Done"}
+    answer = {"type": "text", "text": "Déjà fini"}
 
     def agent_server(request: httpx.Request | httpx2.Request) -> httpx.Response | httpx2.Response:
         response = httpx2.Response if isinstance(request, httpx2.Request) else httpx.Response
@@ -1543,6 +1576,8 @@ async def test_thread_state_reaches_a_client_without_provider_replay_data(
     )
 
     assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert '"text":"Déjà fini"'.encode() in response.content
     assert response.json()["values"]["messages"][0]["content"] == [
         {"type": "reasoning", "id": "rs_1", "summary": []},
         {"type": "reasoning", "reasoning": "Checking the tests", "extras": {"content": []}},
@@ -1844,9 +1879,11 @@ def _recorded_searches(monkeypatch: pytest.MonkeyPatch) -> list[thread_index.Thr
     searches: list[thread_index.ThreadSearch] = []
     search = thread_listing.THREADS.search
 
-    async def record(query: thread_index.ThreadSearch) -> list[thread_index.IndexedThread]:
+    async def record(
+        query: thread_index.ThreadSearch, *, conn: AsyncConnection | None = None
+    ) -> list[thread_index.IndexedThread]:
         searches.append(query)
-        return await search(query)
+        return await search(query, conn=conn)
 
     monkeypatch.setattr(thread_listing.THREADS, "search", record)
     return searches
@@ -1953,13 +1990,323 @@ async def test_list_dashboard_threads_page_pages_beyond_first_search_batch(monke
     assert run_list_calls == 0
 
 
+class _PageCost(NamedTuple):
+    runtime_calls: int
+    statements: int
+
+
+def _count_runtime_calls(monkeypatch: pytest.MonkeyPatch, *, ran: bool = True) -> list[str]:
+    """Every request to an agent runtime, MDA's or this deployment's Agent Server; each
+    thread has one finished run, traced into a routed project, or none without ``ran``."""
+    calls: list[str] = []
+
+    def runs(path: str) -> list[dict[str, JsonValue]] | None:
+        parts = path.strip("/").split("/")
+        if len(parts) != 3 or parts[0] != "threads" or parts[2] != "runs":
+            return None
+        if not ran:
+            return []
+        return [
+            {
+                "run_id": f"run-{parts[1]}",
+                "thread_id": parts[1],
+                "status": "success",
+                "created_at": "2026-12-01T00:00:00Z",
+                "metadata": {TRACE_PROJECT_KEY: "routed-traces"},
+            }
+        ]
+
+    def mda(request: httpx2.Request) -> httpx2.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        found = runs(request.url.path)
+        return httpx2.Response(404) if found is None else httpx2.Response(200, json=found)
+
+    def agent_server(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        found = runs(request.url.path)
+        return httpx.Response(404) if found is None else httpx.Response(200, json=found)
+
+    for pool in ("http", "read_http", "stream_http"):
+        monkeypatch.setattr(
+            runtimes.MdaRuntime,
+            pool,
+            property(
+                lambda self: httpx2.AsyncClient(
+                    base_url="http://mda.test", transport=httpx2.MockTransport(mda)
+                )
+            ),
+        )
+    mda_runtime = runtimes.MdaRuntime("http://mda.test")
+    monkeypatch.setattr(runtimes.Runtimes, "mda_runtime", property(lambda _: mda_runtime))
+    client = get_client(url="http://agent-server.test")
+    monkeypatch.setattr(
+        client.http,
+        "client",
+        httpx.AsyncClient(
+            base_url="http://agent-server.test", transport=httpx.MockTransport(agent_server)
+        ),
+    )
+    monkeypatch.setattr(
+        runtimes.Runtimes, "local", property(lambda _: runtimes._SdkThreads(client))
+    )
+    patch_thread_module(monkeypatch, "langgraph_client", lambda: client)
+    return calls
+
+
+@contextlib.contextmanager
+def _counted_statements() -> Generator[list[str]]:
+    """The SQL statements Postgres runs while the block runs."""
+    statements: list[str] = []
+
+    def executed(conn: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    engine = postgres.engine().sync_engine
+    event.listen(engine, "before_cursor_execute", executed)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", executed)
+
+
+async def _thread_list_costs(monkeypatch: pytest.MonkeyPatch) -> dict[int, _PageCost]:
+    """What one thread-list page of 5, and one of 20, settled threads costs to serve, after a
+    first load has had the chance to fill any cache."""
+    threads = _make_threads(20, resolved_before=0)
+    for thread in threads:
+        # A thread whose run may still be live rightly asks the runtime how it is doing.
+        cast(dict[str, object], thread["metadata"])["latest_run_status"] = "success"
+    await _index_threads(threads)
+    calls = _count_runtime_calls(monkeypatch)
+    await thread_listing.list_dashboard_threads_page("octocat", email=None, limit=20)
+
+    costs: dict[int, _PageCost] = {}
+    for limit in (5, 20):
+        calls.clear()
+        with _counted_statements() as statements:
+            page = await thread_listing.list_dashboard_threads_page(
+                "octocat", email=None, limit=limit
+            )
+        assert len(page["items"]) == limit
+        costs[limit] = _PageCost(len(calls), len(statements))
+    return costs
+
+
+async def test_thread_list_queries_postgres_the_same_for_any_page_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    costs = await _thread_list_costs(monkeypatch)
+
+    assert costs[20].statements == costs[5].statements
+
+
+async def test_thread_list_calls_the_agent_runtime_the_same_for_any_page_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    costs = await _thread_list_costs(monkeypatch)
+
+    assert costs[20].runtime_calls == costs[5].runtime_calls
+
+
+@pytest.mark.parametrize("ran", [True, False])
+async def test_thread_list_reads_each_unsettled_threads_runs_once(
+    monkeypatch: pytest.MonkeyPatch, ran: bool
+) -> None:
+    from openswe.utils import langsmith as langsmith_utils
+
+    async def project_url(project: str | None) -> str:
+        return f"https://smith.langchain.com/projects/{project}"
+
+    monkeypatch.setattr(langsmith_utils, "_compose_langsmith_project_url", project_url)
+    threads = _make_threads(5, resolved_before=0)
+    for thread in threads:
+        cast(dict[str, object], thread["metadata"])[RUNTIME_METADATA_KEY] = MDA_RUNTIME
+    await _index_threads(threads)
+    calls = _count_runtime_calls(monkeypatch, ran=ran)
+
+    page = await thread_listing.list_dashboard_threads_page("octocat", email=None, limit=5)
+
+    # The read that says how each thread is doing also names the project its link opens.
+    reads = sorted(call for call in calls if call.startswith("GET "))
+    assert reads == sorted(f"GET /threads/t{index}/runs" for index in range(5))
+    project = "routed-traces" if ran else default_trace_project()
+    assert {item["traceUrl"] for item in page["items"]} == {
+        f"https://smith.langchain.com/projects/{project}/t/t{index}" for index in range(5)
+    }
+
+
+async def test_cold_hierarchy_sidebar_with_settled_workers_makes_no_runtime_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads = _make_threads(20, resolved_before=0)
+    for index_pos, thread in enumerate(threads):
+        cast(dict[str, object], thread["metadata"]).update(
+            latest_run_id=f"run-{index_pos}",
+            latest_run_status="success",
+            latest_run_trace_project="",
+            latest_run_trace_project_run_id=f"run-{index_pos}",
+        )
+    await _index_threads(threads)
+    memberships: dict[str, SidebarTaskMembership] = {}
+    for parent_idx in range(0, 10, 2):
+        coordinator, worker = f"t{parent_idx}", f"t{parent_idx + 1}"
+        memberships[coordinator] = SidebarTaskMembership(
+            coordinator, f"task-{parent_idx}", "coordinator", coordinator
+        )
+        memberships[worker] = SidebarTaskMembership(
+            worker, f"task-{parent_idx}", "worker", coordinator, "Delegated work"
+        )
+
+    async def membership_lookup(
+        ids: list[str], *, workers_of: bool = False, session: AsyncSession | None = None
+    ) -> dict[str, SidebarTaskMembership]:
+        return {
+            key: member
+            for key, member in memberships.items()
+            if (
+                member.role == "worker" and member.coordinator_thread_id in ids
+                if workers_of
+                else key in ids
+            )
+        }
+
+    calls = _count_runtime_calls(monkeypatch)
+    monkeypatch.setattr(thread_listing, "sidebar_memberships", membership_lookup)
+    monkeypatch.setattr(routed_work, "sidebar_memberships", membership_lookup)
+
+    costs: dict[int, _PageCost] = {}
+    for limit in (5, 15):
+        calls.clear()
+        with _counted_statements() as statements:
+            page = await thread_listing.list_dashboard_threads_page(
+                "octocat", email=None, hierarchy=True, limit=limit
+            )
+        assert len(page["items"]) == limit
+        costs[limit] = _PageCost(len(calls), len(statements))
+
+    assert costs[5].runtime_calls == 0
+    assert costs[15].runtime_calls == 0
+    assert costs[15].statements == costs[5].statements
+
+
+async def test_flat_status_filter_stops_scanning_at_page_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(thread_listing, "_THREADS_SEARCH_PAGE", 2)
+    threads = _make_threads(10, resolved_before=0)
+    for index_pos, thread in enumerate(threads):
+        cast(dict[str, object], thread["metadata"]).update(
+            latest_run_id=f"run-{index_pos}",
+            latest_run_status="success",
+            latest_run_trace_project="",
+            latest_run_trace_project_run_id=f"run-{index_pos}",
+        )
+    await _index_threads(threads)
+    searches = _recorded_searches(monkeypatch)
+
+    page = await thread_listing.list_dashboard_threads_page(
+        "octocat", email=None, status="finished", limit=1
+    )
+
+    assert [item["id"] for item in page["items"]] == ["t0"]
+    assert page["hasMore"] is True
+    assert max(search.offset for search in searches) < len(threads) - 2
+
+
+async def test_flat_filtered_text_search_pages_consistently_across_title_and_branch_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(thread_listing, "_THREADS_SEARCH_PAGE", 2)
+    threads = _make_threads(4, resolved_before=0)
+    for index_pos, thread in enumerate(threads):
+        metadata = cast(dict[str, object], thread["metadata"])
+        metadata.update(
+            latest_run_id=f"run-{index_pos}",
+            latest_run_status="success",
+            latest_run_trace_project="",
+            latest_run_trace_project_run_id=f"run-{index_pos}",
+        )
+        if index_pos == 0:
+            metadata["title"] = "Unrelated"
+            metadata["branch_name"] = "feat/release-cut"
+        else:
+            metadata["title"] = f"Release {index_pos}"
+    await _index_threads(threads)
+
+    page1 = await thread_listing.list_dashboard_threads_page(
+        "octocat", email=None, query="release", status="finished", limit=2, offset=0
+    )
+    page2 = await thread_listing.list_dashboard_threads_page(
+        "octocat", email=None, query="release", status="finished", limit=2, offset=2
+    )
+
+    assert [item["id"] for item in page1["items"]] == ["t0", "t1"]
+    assert [item["id"] for item in page2["items"]] == ["t2", "t3"]
+
+
+async def test_followup_run_does_not_reuse_previous_runs_stored_trace_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.utils import langsmith as langsmith_utils
+
+    async def project_url(project: str | None) -> str:
+        return f"https://smith.langchain.com/projects/{project}"
+
+    monkeypatch.setattr(langsmith_utils, "_compose_langsmith_project_url", project_url)
+    thread = {
+        "thread_id": "t-followup",
+        "status": "busy",
+        "metadata": {
+            "source": "dashboard",
+            "owner_login": "octocat",
+            "participant_logins": {"octocat": True},
+            "latest_run_id": "run-b",
+            "latest_run_status": "pending",
+            "latest_run_trace_project": "project-a",
+            "latest_run_trace_project_run_id": "run-a",
+        },
+    }
+    run = MdaRun.model_validate(
+        {
+            "run_id": "run-b",
+            "status": "running",
+            "created_at": "2026-12-01T00:00:00Z",
+            "metadata": {TRACE_PROJECT_KEY: "project-b"},
+        }
+    )
+    runs = SimpleNamespace(latest_run=AsyncMock(return_value=run))
+    monkeypatch.setattr(RUNTIMES, "runs_on", lambda _runtime: runs)
+    client = SimpleNamespace(threads=SimpleNamespace(update=AsyncMock()))
+
+    summaries = await thread_listing._summarize_threads(client, [thread], viewer_login="octocat")
+    assert summaries[0]["traceUrl"] == "https://smith.langchain.com/projects/project-b/t/t-followup"
+
+
 async def test_task_hierarchy_opt_in_visibility_and_idle_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(thread_listing, "_THREADS_SEARCH_PAGE", 2)
     threads = _make_threads(5, resolved_before=0)
-    for thread in threads:
-        cast(dict[str, object], thread["metadata"])["latest_run_status"] = "success"
+    for number, thread in enumerate(threads, start=1):
+        cast(dict[str, object], thread["metadata"]).update(
+            latest_run_status="success",
+            pull_requests=[
+                {
+                    "repo_full_name": "acme/repo",
+                    "number": number,
+                    "url": f"https://github.com/acme/repo/pull/{number}",
+                    "diff_stats": {"files": 1, "additions": 1, "deletions": 1},
+                }
+            ],
+        )
+        await PullRequest(
+            owner="acme",
+            repo="repo",
+            number=number,
+            changed_files=number,
+            additions=10 * number,
+            deletions=0,
+        ).save()
     await _index_threads(threads)
     memberships = {
         "t0": SidebarTaskMembership("t0", "task", "worker", "t3", "Thread 0"),
@@ -1988,6 +2335,8 @@ async def test_task_hierarchy_opt_in_visibility_and_idle_refresh(
     parent = first["items"][0]
     assert parent["status"] == "finished"
     assert [worker["id"] for worker in parent["taskWorkers"]] == ["t0", "t1"]
+    assert parent["diffStats"] == {"files": 4, "additions": 40, "deletions": 0}
+    assert parent["taskWorkers"][0]["diffStats"] == {"files": 1, "additions": 10, "deletions": 0}
     await thread_index.update("t1", {"visibility": "private", "owner_login": "someone-else"})
     await thread_index.set_status("t0", "busy")
     running = await thread_listing.list_dashboard_threads_page("octocat", hierarchy=True)
@@ -2192,16 +2541,23 @@ async def test_status_filter_refreshes_threads_missing_run_status(monkeypatch) -
         async def update(self, *, thread_id, metadata):
             return None
 
-    class FakeRuns:
-        async def list(self, thread_id, limit=1):
-            run_list_thread_ids.append(thread_id)
-            return [{"id": f"run-{thread_id}", "status": run_statuses[thread_id]}]
-
     class FakeClient:
         threads = FakeThreads()
-        runs = FakeRuns()
+
+    async def latest_run(thread_id: str) -> MdaRun:
+        run_list_thread_ids.append(thread_id)
+        return MdaRun.model_validate(
+            {
+                "run_id": f"run-{thread_id}",
+                "status": run_statuses[thread_id],
+                "created_at": "2026-12-01T00:00:00Z",
+            }
+        )
 
     patch_thread_module(monkeypatch, "langgraph_client", lambda: FakeClient())
+    monkeypatch.setattr(
+        RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest_run)
+    )
 
     result = await thread_listing.list_dashboard_threads_page(
         "octocat", email=None, limit=25, offset=0, status="finished"
@@ -2231,16 +2587,23 @@ async def test_running_filter_reads_only_threads_that_can_run(monkeypatch) -> No
         async def update(self, *, thread_id, metadata):
             return None
 
-    class FakeRuns:
-        async def list(self, thread_id, limit=1):
-            run_list_thread_ids.append(thread_id)
-            return [{"id": f"run-{thread_id}", "status": "running"}]
-
     class FakeClient:
         threads = FakeThreads()
-        runs = FakeRuns()
+
+    async def latest_run(thread_id: str) -> MdaRun:
+        run_list_thread_ids.append(thread_id)
+        return MdaRun.model_validate(
+            {
+                "run_id": f"run-{thread_id}",
+                "status": "running",
+                "created_at": "2026-12-01T00:00:00Z",
+            }
+        )
 
     patch_thread_module(monkeypatch, "langgraph_client", lambda: FakeClient())
+    monkeypatch.setattr(
+        RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest_run)
+    )
 
     result = await thread_listing.list_dashboard_threads_page(
         "octocat", email=None, include_all=True, status="running"
@@ -2403,7 +2766,13 @@ async def test_proxy_commands_leaves_a_sends_timing_for_the_run_it_started(monke
             sent.append(start)
             return "run-1"
 
-        async def update(self, thread_id: str, metadata: Mapping[str, object]) -> None:
+        async def update(
+            self,
+            thread_id: str,
+            metadata: Mapping[str, object],
+            *,
+            previous: Mapping[str, object] | None = None,
+        ) -> None:
             updates.append(metadata)
 
     class IdleThreads:

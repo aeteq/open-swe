@@ -15,6 +15,11 @@ if TYPE_CHECKING:
 
 _TRUNCATE_MARKER = "… [truncated {n} chars]"
 
+# Marks, in a `ToolMessage`'s `response_metadata`, content that is JSON text of
+# the dict or list the tool returned (as LangChain stringifies one for a tool
+# call), which the PTC bridge hands the code as that value rather than as text.
+JSON_CONTENT = "json_content"
+
 
 def format_handle(handle: Any) -> str:
     """Describe a `Handle` value in REPL-style shorthand."""
@@ -57,6 +62,58 @@ def _format_jsvalue(value: Any) -> str:
             "{" + ", ".join(f"{k}: {_format_nested(v)}" for k, v in value.items()) + "}"
         )
     return repr(value)
+
+
+def render_result(value: Any) -> tuple[str, list[dict[str, Any]] | None]:
+    """Render an eval's final value as summary text plus optional image blocks.
+
+    A final value that is an image (`{type: "image", base64, mime_type}`), or
+    an array of images and strings with at least one image, becomes content
+    blocks and a summary such as `[image/png]`. Any other value is stringified.
+    """
+    items = value if isinstance(value, list) else [value]
+    if not any(map(_is_image, items)) or not all(
+        isinstance(item, str) or _is_image(item) for item in items
+    ):
+        return stringify(value), None
+    blocks = [
+        {"type": "text", "text": item}
+        if isinstance(item, str)
+        else {"type": "image", "base64": item["base64"], "mime_type": item["mime_type"]}
+        for item in items
+    ]
+    summary = " ".join(f"[{block.get('mime_type', 'text')}]" for block in blocks)
+    return summary, blocks
+
+
+def truncate_text_blocks(
+    blocks: list[dict[str, Any]], max_result_chars: int
+) -> list[dict[str, Any]]:
+    """Fit a rendered result's text blocks, marker included, into one budget."""
+    total = sum(len(block["text"]) for block in blocks if block.get("type") == "text")
+    if total <= max_result_chars:
+        return blocks
+    remaining = max(0, max_result_chars - len(_TRUNCATE_MARKER.format(n=total)))
+    kept: list[dict[str, Any]] = []
+    for block in blocks:
+        if block.get("type") != "text":
+            kept.append(block)
+        elif remaining > 0:
+            text = block["text"][:remaining]
+            remaining -= len(text)
+            kept.append({**block, "text": text})
+    dropped = total - sum(len(b["text"]) for b in kept if b.get("type") == "text")
+    kept.append({"type": "text", "text": _TRUNCATE_MARKER.format(n=dropped)})
+    return kept
+
+
+def _is_image(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "image"
+        and isinstance(item.get("base64"), str)
+        and isinstance(item.get("mime_type"), str)
+    )
 
 
 def _format_nested(value: Any) -> str:
@@ -109,14 +166,23 @@ def coerce_tool_output_for_ptc(value: Any) -> Any:
     if isinstance(value, Command):
         return coerce_tool_output_for_ptc(_extract_command_content(value))
     if isinstance(value, ToolMessage):
-        return coerce_tool_output_for_ptc(value.content)
+        return _coerce_for_marshal(_message_value(value))
     if isinstance(value, list):
         for entry in reversed(value):
             if isinstance(entry, ToolMessage):
-                return coerce_tool_output_for_ptc(entry.content)
+                return _coerce_for_marshal(_message_value(entry))
             if isinstance(entry, Command):
                 return coerce_tool_output_for_ptc(_extract_command_content(entry))
     return _coerce_for_marshal(value)
+
+
+def _message_value(message: ToolMessage) -> Any:
+    """Return a `ToolMessage`'s content, parsed when it is marked `JSON_CONTENT`."""
+    if message.response_metadata.get(JSON_CONTENT) is True and isinstance(
+        message.content, str
+    ):
+        return json.loads(message.content)
+    return message.content
 
 
 def ptc_tool_error(value: Any) -> str | None:
@@ -167,6 +233,8 @@ def _extract_command_content(command: Command) -> Any:
         messages = update.get("messages")
         if isinstance(messages, list):
             for entry in reversed(messages):
+                if isinstance(entry, ToolMessage):
+                    return _message_value(entry)
                 content = getattr(entry, "content", None)
                 if content is not None:
                     return content

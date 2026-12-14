@@ -30,6 +30,7 @@ import random
 import re
 import time
 import zipfile
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -58,7 +59,8 @@ from openswe.github.queue import (
     WorkflowRun,
 )
 from openswe.github.revalidation import GITHUB_TRANSPORT
-from openswe.utils.dashboard_links import dashboard_api_base_url, dashboard_base_url
+from openswe.utils.dashboard_links import DashboardLinks, dashboard_api_base_url
+from openswe.utils.startup_trace import apm_span
 from openswe.utils.url_safety import request_with_safe_redirects
 
 if TYPE_CHECKING:
@@ -74,6 +76,8 @@ GITHUB_HEADERS_VERSION = "2022-11-28"
 DEFAULT_TIMEOUT = httpx2.Timeout(30.0, connect=10.0, pool=5.0)
 DEFAULT_MAX_RETRIES = 3
 _PAGE_SIZE = 100
+_VALIDATION_PAGE_SIZE = 50
+_VALIDATION_MAX_PAGES = 100
 _PAGE_CONCURRENCY = 10
 _TEAM_MAX_PAGES = 10
 _FILES_PER_QUERY = 100
@@ -84,8 +88,14 @@ _TREE_MODE = 0o040000
 _SQUASH_MERGED_PATHS = 50
 _SQUASH_BLOB_BYTES = 5 * 1024 * 1024
 _REGULAR_FILE_MODES = frozenset({0o100644, 0o100755})
-_SQUASH_PROOFS_KEPT = 1024
-_squash_proofs: dict[tuple[str, str, str, str, str, str | None], bool] = {}
+_SQUASH_PROOFS_KEPT_FOR = timedelta(hours=24)
+# Readiness, the review page and baby-sit each poll the same heads' CI over REST, which
+# for a commit with ~200 check runs is several full pages that change on every check
+# update, so ETags rarely save them. One read serves every poller and replica this long.
+_COMMIT_CI_KEPT_FOR = timedelta(seconds=15)
+# A slow shared cache must cost less than the pages it would save.
+_COMMIT_CI_READ_TIMEOUT = 0.25
+_COMMIT_CI_WRITE_TIMEOUT = 2.0
 
 
 class _HistoryUser(BaseModel):
@@ -123,6 +133,24 @@ fragment CommitCI on Commit {
   }
 }
 """
+# The open pull requests headed by ``refs/heads/<branch>``, newest first; null ``ref`` when
+# the branch is gone. GitHub lists them in every repository, such as forks whose pull
+# requests take this branch as their head, so readers keep only this repository's own.
+_OPEN_PULL_FOR_BRANCH_QUERY = """
+query($owner: String!, $repo: String!, $ref: String!) {
+  repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $ref) {
+      associatedPullRequests(
+        states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}
+      ) {
+        nodes { number isCrossRepository repository { nameWithOwner } }
+        pageInfo { hasNextPage }
+      }
+    }
+  }
+}
+"""
+
 _COMMIT_CI_QUERY = (
     """
 query CommitCI($owner: String!, $repo: String!, $oid: GitObjectID!) {
@@ -178,6 +206,11 @@ class GraphqlCheckApp(GraphqlNode):
         return {"id": self.database_id, "slug": self.slug}
 
 
+# Only GitHub Actions reports a check suite with a workflow run, so such a suite whose
+# app GitHub withheld is still Actions'.
+_ACTIONS_APP = GraphqlCheckApp.model_validate({"databaseId": 15368, "slug": "github-actions"})
+
+
 class _CIWorkflow(GraphqlNode):
     database_id: int
 
@@ -199,17 +232,21 @@ class _CICheckSuites(GraphqlNode):
     nodes: list[_CICheckSuite | None]
 
     @property
-    def complete(self) -> bool:
-        """Whether this one page holds every suite and run, none of them or their app
-        withheld: a required check can be pinned to the app that reports it."""
-        return not self.page_info.has_next_page and all(
-            suite is not None
-            and suite.app is not None
-            and suite.check_runs is not None
-            and not suite.check_runs.page_info.has_next_page
-            and None not in suite.check_runs.nodes
-            for suite in self.nodes
-        )
+    def gap(self) -> str | None:
+        """What keeps a run unknown, so only REST can list it; ``None`` when every run is
+        known. A run whose app GitHub withheld is known, as of an unknown app; a reader
+        whose required check is pinned to an app rereads it over REST
+        (``CommitChecks.with_required_apps``)."""
+        if self.page_info.has_next_page:
+            return "more_suites"
+        for suite in self.nodes:
+            if suite is None or suite.check_runs is None:
+                return "withheld_suite"
+            if suite.check_runs.page_info.has_next_page:
+                return "more_runs"
+            if None in suite.check_runs.nodes:
+                return "withheld_run"
+        return None
 
 
 class _CIStatusContext(GraphqlNode):
@@ -454,7 +491,11 @@ async def github_request(
                     attempt + 1,
                     max_retries,
                 )
-                await asyncio.sleep(delay)
+                with apm_span(
+                    "github.retry_wait",
+                    {"retry.reason": type(exc).__name__, "retry.attempt": attempt + 1},
+                ):
+                    await asyncio.sleep(delay)
                 continue
             raise
 
@@ -475,7 +516,11 @@ async def github_request(
                     attempt + 1,
                     max_retries,
                 )
-                await asyncio.sleep(delay)
+                with apm_span(
+                    "github.retry_wait",
+                    {"http.status_code": response.status_code, "retry.attempt": attempt + 1},
+                ):
+                    await asyncio.sleep(delay)
                 continue
             logger.warning(
                 "GitHub API %s %s returned %d after %d retries, giving up",
@@ -491,7 +536,7 @@ async def github_request(
 
 def github_reauth_message(login: str | None = None) -> str:
     person = f" for {login}" if login else ""
-    url = f"{dashboard_base_url() or dashboard_api_base_url()}/my-settings/connections"
+    url = f"{DashboardLinks.base_url() or dashboard_api_base_url()}/my-settings/connections"
     return (
         f"GitHub token unavailable{person}. Link GitHub again in Robin's connections "
         f"settings: {url}. Then retry the action."
@@ -536,11 +581,31 @@ class GitHubClient:
     answers with something other than the expected shape.
     """
 
-    def __init__(self, http: httpx2.AsyncClient, *, login: str | None = None) -> None:
-        """``login`` is the person whose OAuth token ``http`` carries, if it is one."""
+    def __init__(
+        self,
+        http: httpx2.AsyncClient,
+        *,
+        login: str | None = None,
+        installation_id: int | None = None,
+    ) -> None:
+        """``login`` is the person whose OAuth token ``http`` carries, if it is one;
+        ``installation_id`` the App installation whose token it carries, if it is one."""
         self.http = http
         self.login = login
+        self.installation_id = installation_id
         self._refresh: asyncio.Future[str] | None = None
+
+    @property
+    def credential(self) -> str:
+        """Whose access this client's answers stand for: its App installation, whose tokens
+        rotate, or else its exact token."""
+        authorization = self.http.headers.get("Authorization", "")
+        if (
+            self.installation_id is not None
+            and MeteredTransport.token_kind(authorization) == "installation"
+        ):
+            return f"installation:{self.installation_id}"
+        return "token:" + hashlib.sha256(authorization.encode()).hexdigest()
 
     @asynccontextmanager
     async def fork(self) -> AsyncIterator[Self]:
@@ -549,7 +614,7 @@ class GitHubClient:
             headers=dict(self.http.headers), timeout=self.http.timeout
         ) as http:
             http.event_hooks = self.http.event_hooks
-            yield type(self)(http, login=self.login)
+            yield type(self)(http, login=self.login, installation_id=self.installation_id)
 
     @classmethod
     @asynccontextmanager
@@ -647,14 +712,11 @@ class GitHubClient:
             raise GitHubAppUnavailable("GitHub App token unavailable")
         # Metering names this installation only on requests whose token is an installation's.
         resolved_installation = str(installation_id or GITHUB_APP_INSTALLATION_ID).strip()
+        installation = int(resolved_installation) if resolved_installation.isdecimal() else None
         async with github_client(
-            token=token,
-            timeout=timeout,
-            installation_id=int(resolved_installation)
-            if resolved_installation.isdecimal()
-            else None,
+            token=token, timeout=timeout, installation_id=installation
         ) as http:
-            yield cls(http)
+            yield cls(http, installation_id=installation)
 
     def repo(self, owner: str, name: str) -> RepoClient:
         return RepoClient(self, owner, name)
@@ -836,17 +898,23 @@ class CommitCI:
     statuses: list[dict[str, Any]]
 
     @classmethod
-    def from_graphql(cls, commit: object) -> Self | None:
+    def from_graphql(cls, commit: object, repository: str) -> Self | None:
         """``COMMIT_CI_FRAGMENT``'s answer; ``None`` when it held more than one page or
         GitHub withheld a suite or run whole, which only REST can then list."""
         parsed = _CICommit.model_validate(commit)
         suites = parsed.check_suites
-        if suites is None or not suites.complete:
+        gap = "withheld_suites" if suites is None else suites.gap
+        if suites is None or gap is not None:
+            # Each caller then reads the commit's CI over REST, from the core quota.
+            logger.warning(
+                "Reading CI over REST: the GraphQL answer was incomplete",
+                extra={"repo_full_name": repository, "sha": parsed.oid, "ci_graphql_gap": gap},
+            )
             return None
         runs: list[dict[str, Any]] = []
         workflows: dict[int, tuple[int, str]] = {}
         for suite in filter(None, suites.nodes):
-            app = suite.app or GraphqlCheckApp()
+            app = suite.app or (_ACTIONS_APP if suite.workflow_run else GraphqlCheckApp())
             if suite.workflow_run is not None:
                 workflows[suite.database_id] = (
                     suite.workflow_run.workflow.database_id,
@@ -925,6 +993,123 @@ class CommitCI:
             for index, run in enumerate(runs)
             if index not in identities or orders[index] == latest[identities[index]]
         ]
+
+
+@dataclass(frozen=True, slots=True)
+class KeptSquashProof:
+    """A squash proof in the shared cache, visible only to the credential that proved it."""
+
+    credential: str
+    repository: str
+    commit: str
+    parent: str
+    head: str
+    stack_base: str | None
+
+    @property
+    def key(self) -> str:
+        return ":".join(
+            (
+                "openswe:squash-proof:v1",
+                self.credential,
+                self.repository,
+                self.commit,
+                self.parent,
+                self.head,
+                self.stack_base or "",
+            )
+        )
+
+    async def read(self) -> bool | None:
+        """The kept answer, or None when there is none or the cache can't be read."""
+        from langgraph_api.cache import cache_get
+
+        try:
+            proven: object = await cache_get(self.key)
+        except Exception:
+            logger.warning("Squash proof cache read failed", exc_info=True)
+            return None
+        return proven if isinstance(proven, bool) else None
+
+    async def keep(self, proven: bool) -> None:
+        """Keep ``proven``; a cache failure only means the next read proves it again."""
+        from langgraph_api.cache import cache_set
+
+        try:
+            await cache_set(self.key, proven, _SQUASH_PROOFS_KEPT_FOR)
+        except Exception:
+            logger.warning("Squash proof cache write failed", exc_info=True)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptCommitCI:
+    """A commit's CI as last read over REST, shared briefly by every poller and replica.
+
+    Visible only to the credential that read it.
+    """
+
+    credential: str
+    repository: str
+    sha: str
+
+    @property
+    def key(self) -> str:
+        return ":".join(("openswe:commit-ci:v1", self.credential, self.repository, self.sha))
+
+    async def read(self, not_before: datetime | None) -> CommitCI | None:
+        """The kept CI, or None when there is none or the cache can't be read in time."""
+        from langgraph_api.cache import cache_get
+
+        try:
+            async with asyncio.timeout(_COMMIT_CI_READ_TIMEOUT):
+                packed: object = await cache_get(self.key)
+            if not isinstance(packed, str):
+                return None
+            value = json.loads(zlib.decompress(base64.b64decode(packed, validate=True)))
+            if not isinstance(value, dict):
+                return None
+            if not_before is not None and (
+                not isinstance(read_at := value.get("read_at"), str)
+                or datetime.fromisoformat(read_at) < not_before
+            ):
+                return None
+        except Exception:
+            logger.warning("Commit CI cache read failed", exc_info=True)
+            return None
+        runs = value.get("runs")
+        statuses = value.get("statuses")
+        if not isinstance(runs, list) or not isinstance(statuses, list):
+            return None
+        return CommitCI(runs, statuses)
+
+    async def keep(self, ci: CommitCI, read_at: datetime) -> None:
+        """Keep ``ci``; a cache failure only means the next poller reads GitHub again."""
+        from langgraph_api.cache import cache_set
+
+        packed = zlib.compress(
+            json.dumps(
+                {"runs": ci.runs, "statuses": ci.statuses, "read_at": read_at.isoformat()}
+            ).encode()
+        )
+        try:
+            async with asyncio.timeout(_COMMIT_CI_WRITE_TIMEOUT):
+                await cache_set(self.key, base64.b64encode(packed).decode(), _COMMIT_CI_KEPT_FOR)
+        except Exception:
+            logger.warning("Commit CI cache write failed", exc_info=True)
+
+
+# Aliased ``pullRequest`` fields per query, well under GitHub's node limits.
+_PULLS_PER_QUERY = 50
+
+
+@dataclass(frozen=True, slots=True)
+class PullState:
+    """A pull request's lifecycle as GraphQL reports it."""
+
+    # ``OPEN``, ``CLOSED`` or ``MERGED``.
+    state: str
+    merged: bool
+    draft: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,32 +1216,57 @@ class RepoClient:
             return exc.data, exc.any_at_workflow_run
 
     async def open_pull_heads(self, numbers: Collection[int]) -> dict[int, str]:
-        """The head commit of each of ``numbers`` that is open, read in one GraphQL query.
+        """The head commit of each of ``numbers`` that is open, read in batched GraphQL queries.
 
         A number GitHub can't resolve, as a deleted pull request, is left out.
         """
-        if not numbers:
-            return {}
-        fields = " ".join(
-            f"pr{number}: pullRequest(number: {number}) {{ state headRefOid }}"
-            for number in sorted(set(numbers))
-        )
-        data = await self.github.graphql(
-            "query OpenPullHeads($owner: String!, $repo: String!) "
-            f"{{ repository(owner: $owner, name: $repo) {{ {fields} }} }}",
-            {"owner": self.owner, "repo": self.name},
-            partial=True,
-        )
-        repository = data.get("repository")
-        if not isinstance(repository, Mapping):
-            raise ValueError("GitHub answered pull request heads without the repository")
-        heads: dict[int, str] = {}
-        for number in numbers:
-            pull = repository.get(f"pr{number}")
-            head = pull.get("headRefOid") if isinstance(pull, Mapping) else None
-            if isinstance(pull, Mapping) and pull.get("state") == "OPEN" and isinstance(head, str):
-                heads[number] = head
-        return heads
+        pulls = await self._pulls(numbers, "state headRefOid", "OpenPullHeads")
+        return {
+            number: head
+            for number, pull in pulls.items()
+            if pull.get("state") == "OPEN" and isinstance(head := pull.get("headRefOid"), str)
+        }
+
+    async def pull_states(self, numbers: Collection[int]) -> dict[int, PullState]:
+        """Each of ``numbers``'s state, read in batched GraphQL queries.
+
+        A number GitHub can't resolve, as a deleted pull request, is left out.
+        """
+        pulls = await self._pulls(numbers, "state merged isDraft", "PullStates")
+        return {
+            number: PullState(
+                state=str(pull.get("state") or ""),
+                merged=pull.get("merged") is True,
+                draft=pull.get("isDraft") is True,
+            )
+            for number, pull in pulls.items()
+        }
+
+    async def _pulls(
+        self, numbers: Collection[int], fields: str, operation: str
+    ) -> dict[int, Mapping[str, Any]]:
+        """``fields`` of each of ``numbers``, ``_PULLS_PER_QUERY`` aliased pulls a query."""
+        ordered = sorted(set(numbers))
+        found: dict[int, Mapping[str, Any]] = {}
+        for start in range(0, len(ordered), _PULLS_PER_QUERY):
+            batch = ordered[start : start + _PULLS_PER_QUERY]
+            aliases = " ".join(
+                f"pr{number}: pullRequest(number: {number}) {{ {fields} }}" for number in batch
+            )
+            data = await self.github.graphql(
+                f"query {operation}($owner: String!, $repo: String!) "
+                f"{{ repository(owner: $owner, name: $repo) {{ {aliases} }} }}",
+                {"owner": self.owner, "repo": self.name},
+                partial=True,
+            )
+            repository = data.get("repository")
+            if not isinstance(repository, Mapping):
+                raise ValueError("GitHub answered pull requests without the repository")
+            for number in batch:
+                pull = repository.get(f"pr{number}")
+                if isinstance(pull, Mapping):
+                    found[number] = pull
+        return found
 
     @staticmethod
     def _participant_page(
@@ -1245,6 +1455,28 @@ class RepoClient:
                     found[path] = blob["text"]
         return found
 
+    async def blob_oids(self, specs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], str]:
+        """Git blob OIDs for ``(ref, path)`` pairs present as blobs, read in batched GraphQL."""
+        unique = list(dict.fromkeys(specs))
+        found: dict[tuple[str, str], str] = {}
+        for start in range(0, len(unique), _FILES_PER_QUERY):
+            batch = unique[start : start + _FILES_PER_QUERY]
+            params = "".join(f",$e{i}:String!" for i in range(len(batch)))
+            fields = "".join(
+                f"f{i}:object(expression:$e{i}){{...on Blob{{oid}}}}" for i in range(len(batch))
+            )
+            data = await self.graphql(
+                f"query($owner:String!,$repo:String!{params})"
+                f"{{repository(owner:$owner,name:$repo){{{fields}}}}}",
+                {f"e{i}": f"{ref}:{path}" for i, (ref, path) in enumerate(batch)},
+            )
+            repository = data.get("repository") or {}
+            for i, spec in enumerate(batch):
+                blob = repository.get(f"f{i}")
+                if isinstance(blob, Mapping) and isinstance(blob.get("oid"), str):
+                    found[spec] = blob["oid"]
+        return found
+
     async def read_dir(self, path: str, ref: str | None) -> dict[str, str | None]:
         """Text of each file directly in ``path`` at ``ref`` (the default branch when ``None``).
 
@@ -1285,14 +1517,20 @@ class RepoClient:
     async def open_pull_for_branch(
         self, branch: str, *, strict: bool = False
     ) -> dict[str, Any] | None:
-        """The first open PR headed by ``branch``; ``strict`` raises on lookup failures."""
+        """The newest open PR into this repository from its own ``branch``, as REST's
+        ``pulls?head=<owner>:<branch>`` finds it; ``strict`` raises on lookup failures.
+
+        Most branches pushed have no open PR, so which PR is asked of GraphQL, whose quota
+        is separate from and less contended than REST's; only a PR found is read over REST.
+        """
         try:
-            payload = await self.get(
-                "pulls", {"head": f"{self.owner}:{branch}", "state": "open", "per_page": "1"}
-            )
-            if not isinstance(payload, list) or (payload and not isinstance(payload[0], dict)):
-                raise ValueError("GitHub answered open pull requests without a list of objects")
-            return payload[0] if payload else None
+            number = await self._open_pull_number_for_branch(branch)
+            if number is None:
+                return None
+            payload = await self.get(f"pulls/{number}")
+            if not isinstance(payload, dict):
+                raise ValueError("GitHub answered the pull request without an object")
+            return payload
         except httpx2.HTTPError, ValueError:
             if strict:
                 raise
@@ -1301,6 +1539,46 @@ class RepoClient:
                 extra={"repo_full_name": self.full_name, "branch": branch},
             )
             return None
+
+    async def _open_pull_number_for_branch(self, branch: str) -> int | None:
+        """``open_pull_for_branch``'s number; over REST for a branch heading more pull
+        requests, across forks, than one GraphQL page holds."""
+        data = await self.graphql(_OPEN_PULL_FOR_BRANCH_QUERY, {"ref": f"refs/heads/{branch}"})
+        repository = data.get("repository")
+        if not isinstance(repository, Mapping):
+            raise ValueError("GitHub answered the branch's pull requests without the repository")
+        ref = repository.get("ref")
+        if ref is None:
+            return None
+        pulls = ref.get("associatedPullRequests") if isinstance(ref, Mapping) else None
+        nodes = pulls.get("nodes") if isinstance(pulls, Mapping) else None
+        if not isinstance(pulls, Mapping) or not isinstance(nodes, list):
+            raise ValueError("GitHub answered the branch's pull requests without a list")
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                raise ValueError("GitHub answered the branch's pull requests without objects")
+            into = node.get("repository")
+            name = into.get("nameWithOwner") if isinstance(into, Mapping) else None
+            if not isinstance(name, str) or not isinstance(node.get("isCrossRepository"), bool):
+                raise ValueError("GitHub answered the branch's pull request without its repository")
+            if name.lower() != self.full_name.lower() or node["isCrossRepository"]:
+                continue
+            number = node.get("number")
+            if not isinstance(number, int):
+                raise ValueError("GitHub answered the branch's pull request without a number")
+            return number
+        page = pulls.get("pageInfo")
+        if not isinstance(page, Mapping) or not page.get("hasNextPage"):
+            return None
+        listed = await self.get(
+            "pulls", {"head": f"{self.owner}:{branch}", "state": "open", "per_page": "1"}
+        )
+        if not isinstance(listed, list) or (listed and not isinstance(listed[0], dict)):
+            raise ValueError("GitHub answered open pull requests without a list of objects")
+        number = listed[0].get("number") if listed else None
+        if listed and not isinstance(number, int):
+            raise ValueError("GitHub answered the branch's pull request without a number")
+        return number
 
     async def info(self, *, retry_rate_limits: bool = True) -> dict[str, Any]:
         """The repository itself: default branch, merge settings, visibility."""
@@ -1312,11 +1590,17 @@ class RepoClient:
         return payload
 
     async def native_queue(
-        self, branch: str, *, squash_timeout: float | None = None, prove_squashes: bool = True
+        self,
+        branch: str,
+        *,
+        squash_timeout: float | None = None,
+        prove_squashes: bool = True,
+        proof_prefix: int | None = None,
+        include_enqueue_events: bool = False,
     ) -> NativeQueueSnapshot:
         """Read a bounded, complete queue view; candidate ancestry determines membership."""
         data = await self.graphql(
-            """query($owner:String!,$repo:String!,$branch:String!,$ref:String!) {
+            """query($owner:String!,$repo:String!,$branch:String!,$ref:String!,$enqueue:Boolean!) {
               repository(owner:$owner,name:$repo) {
                 databaseId nameWithOwner
                 ref(qualifiedName:$ref) { name target { oid } }
@@ -1337,29 +1621,38 @@ class RepoClient:
                           pageInfo { hasNextPage }
                         }
                         headRepository { nameWithOwner }
+                        timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,
+                                                        REMOVED_FROM_MERGE_QUEUE_EVENT]) @include(if:$enqueue) {
+                          nodes { ... on AddedToMergeQueueEvent { id } }
+                        }
                       }
                     }
                   }
                 }
               }
             }""",
-            {"branch": branch, "ref": f"refs/heads/{branch}"},
+            {"branch": branch, "ref": f"refs/heads/{branch}", "enqueue": include_enqueue_events},
         )
         snapshot = NativeQueueSnapshot.model_validate(data.get("repository"))
         if snapshot.repository.lower() != self.full_name.lower() or snapshot.branch != branch:
             raise ValueError("Native queue repository or target changed")
         if not prove_squashes:
             return snapshot
-        async with asyncio.timeout(squash_timeout):
-            return await self._prove_squashes(snapshot)
+        return await self._prove_squashes(snapshot, timeout=squash_timeout, prefix=proof_prefix)
 
-    async def _prove_squashes(self, snapshot: NativeQueueSnapshot) -> NativeQueueSnapshot:
+    async def _prove_squashes(
+        self,
+        snapshot: NativeQueueSnapshot,
+        *,
+        timeout: float | None,
+        prefix: int | None,
+    ) -> NativeQueueSnapshot:
         """Check every single-parent entry's squash; unproven entries end the candidates."""
         if snapshot.queue is None:
             return snapshot
         prior_heads: set[tuple[str, str]] = set()
         squashes: list[tuple[NativeEntry, str | None]] = []
-        for entry in snapshot.buildable:
+        for entry in snapshot.buildable[:prefix]:
             pull = entry.pull
             if entry.head_sha is None:
                 continue
@@ -1391,8 +1684,20 @@ class RepoClient:
                     logger.warning("Squash proof for %s failed", entry.head_sha, exc_info=True)
                     return None
 
-        results = await asyncio.gather(*(prove(entry, base) for entry, base in squashes))
-        proven = {entry.id: result for (entry, _), result in zip(squashes, results, strict=True)}
+        with MeteredTransport.attributed():
+            tasks = {asyncio.create_task(prove(entry, base)): entry.id for entry, base in squashes}
+            try:
+                done, pending = await asyncio.wait(tasks, timeout=timeout)
+                if pending:
+                    logger.info(
+                        "Native squash proof budget expired", extra={"pending": len(pending)}
+                    )
+                proven = {tasks[task]: task.result() for task in done}
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         entries = snapshot.queue.entries
         nodes = tuple(
             entry.model_copy(
@@ -1422,19 +1727,15 @@ class RepoClient:
         Where only one side changed an entry, ``commit`` must hold that side's entry; where
         both changed a regular file, Git's clean three-way merge of it. Anything else, such
         as a conflict or both sides changing a submodule, mode or file type, answers False.
-        Proofs over these immutable commits are kept for the process, per credential; a Git
-        failure answers None, unknown, without being kept, so the next snapshot retries.
+        Proofs over these immutable commits are shared by every replica, per App installation
+        (or per token for other credentials), so call this only after reading the repository
+        with the same client; a Git failure answers None, unknown, without being kept, so the
+        next snapshot retries.
         """
-        authorization = self.github.http.headers.get("Authorization", "")
-        key = (
-            hashlib.sha256(authorization.encode()).hexdigest(),
-            self.full_name.lower(),
-            commit,
-            parent,
-            head,
-            stack_base,
+        kept = KeptSquashProof(
+            self.github.credential, self.full_name.lower(), commit, parent, head, stack_base
         )
-        if (cached := _squash_proofs.get(key)) is not None:
+        if (cached := await kept.read()) is not None:
             return cached
         base = await self.merge_base(parent, head)
         if stack_base is not None and base != stack_base:
@@ -1448,9 +1749,7 @@ class RepoClient:
         except MergeFileError:
             logger.warning("Squash proof for %s deferred: Git failed", commit, exc_info=True)
             return None
-        if len(_squash_proofs) >= _SQUASH_PROOFS_KEPT:
-            _squash_proofs.pop(next(iter(_squash_proofs)))
-        _squash_proofs[key] = proven
+        await kept.keep(proven)
         return proven
 
     async def _merged_tree(self, base: str, parent: str, commit: str, head: str) -> bool:
@@ -1505,9 +1804,10 @@ class RepoClient:
                 return False
             directories = deeper
         for base_entry, parent_entry, head_entry, commit_entry in merges:
-            base_blob, parent_blob, head_blob = await asyncio.gather(
-                *(self._blob(entry[0]) for entry in (base_entry, parent_entry, head_entry))
-            )
+            with MeteredTransport.attributed():
+                base_blob, parent_blob, head_blob = await asyncio.gather(
+                    *(self._blob(entry[0]) for entry in (base_entry, parent_entry, head_entry))
+                )
             if base_blob is None or parent_blob is None or head_blob is None:
                 return False
             merged = await merge_file(base_blob, parent_blob, head_blob)
@@ -1871,20 +2171,35 @@ class RepoClient:
             runs, {suite: (run.workflow_id, run.event) for suite, run in workflows.items()}
         )
 
-    async def commit_ci(self, sha: str) -> CommitCI:
-        """``sha``'s latest check runs and commit statuses, in one GraphQL query when they fit."""
+    async def commit_ci(self, sha: str, *, fresh: bool = False) -> CommitCI:
+        """``sha``'s latest check runs and commit statuses, in one GraphQL query when they fit.
+
+        ``fresh`` is as for ``commit_ci_over_rest``."""
         data, _ = await self.ci_graphql(_COMMIT_CI_QUERY, {"oid": self.inside(sha)})
         repository = data.get("repository")
         commit = repository.get("object") if isinstance(repository, Mapping) else None
         if not isinstance(commit, Mapping):
             raise ValueError("GitHub answered without the commit")
-        return CommitCI.from_graphql(commit) or await self.commit_ci_over_rest(sha)
+        return CommitCI.from_graphql(commit, self.full_name) or await self.commit_ci_over_rest(
+            sha, fresh=fresh
+        )
 
-    async def commit_ci_over_rest(self, sha: str) -> CommitCI:
-        """``commit_ci`` page by page, for a commit with more check runs than one query holds."""
+    async def commit_ci_over_rest(
+        self, sha: str, *, fresh: bool = False, not_before: datetime | None = None
+    ) -> CommitCI:
+        """``commit_ci`` page by page, for a commit with more check runs than one query holds.
+
+        Reuse recent CI unless ``fresh`` or the read began before ``not_before``.
+        """
+        kept = KeptCommitCI(self.github.credential, self.full_name.lower(), sha)
+        if not fresh and (ci := await kept.read(not_before)) is not None:
+            return ci
+        read_at = datetime.now(UTC)
         with MeteredTransport.attributed():
             runs, statuses = await asyncio.gather(self.check_runs(sha), self.commit_statuses(sha))
-        return CommitCI(runs, statuses)
+        ci = CommitCI(runs, statuses)
+        await kept.keep(ci, read_at)
+        return ci
 
     async def _workflow_runs(self, sha: str) -> dict[int, _WorkflowRun]:
         """The Actions workflow runs on ``sha``, by the check suite each reports to."""
@@ -2013,40 +2328,52 @@ class RepoClient:
             json.dumps(sources, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
+    async def _validation_page(
+        self, run_id: int, key: Literal["jobs", "artifacts"], page: int
+    ) -> tuple[list[dict[str, JsonValue]], int]:
+        payload = await self.get(
+            f"actions/runs/{run_id}/{key}",
+            {
+                "per_page": str(_VALIDATION_PAGE_SIZE),
+                "page": str(page),
+                **({"filter": "latest"} if key == "jobs" else {}),
+            },
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Validation listing is not an object")
+        count = payload.get("total_count")
+        if type(count) is not int or count < 0:
+            raise ValueError("Validation listing has no total")
+        return TypeAdapter(list[dict[str, JsonValue]]).validate_python(payload.get(key)), count
+
     async def _validation_pages(
         self, run_id: int, key: Literal["jobs", "artifacts"]
     ) -> list[dict[str, JsonValue]]:
-        items: list[dict[str, JsonValue]] = []
-        total: int | None = None
-        for page in range(1, 51):
-            payload = await self.get(
-                f"actions/runs/{run_id}/{key}",
-                {
-                    "per_page": "100",
-                    "page": str(page),
-                    **({"filter": "latest"} if key == "jobs" else {}),
-                },
-            )
-            if not isinstance(payload, dict):
-                raise ValueError("Validation listing is not an object")
-            count = payload.get("total_count")
-            if type(count) is not int or count < 0 or (total is not None and count != total):
-                raise ValueError("Validation listing changed during pagination")
-            total = count
-            batch = TypeAdapter(list[dict[str, JsonValue]]).validate_python(payload.get(key))
-            items.extend(batch)
-            if len(items) == total:
-                identifiers = TypeAdapter(list[int]).validate_python(
-                    [item.get("id") for item in items], strict=True
-                )
-                if any(identifier <= 0 for identifier in identifiers) or len(
-                    set(identifiers)
-                ) != len(items):
-                    raise ValueError("Validation listing contains duplicate or invalid IDs")
-                return items
-            if not batch or len(items) > total:
-                break
-        raise ValueError("Validation listing is incomplete")
+        # GitHub renders a run's job pages slowly and can answer 502 for a full page of a
+        # rerun run, so read small pages concurrently once the first names the total.
+        items, total = await self._validation_page(run_id, key, 1)
+        pages = -(-total // _VALIDATION_PAGE_SIZE)
+        if pages > _VALIDATION_MAX_PAGES:
+            raise ValueError("Validation listing is too long")
+        semaphore = asyncio.Semaphore(_PAGE_CONCURRENCY)
+
+        async def read(page: int) -> tuple[list[dict[str, JsonValue]], int]:
+            async with semaphore:
+                return await self._validation_page(run_id, key, page)
+
+        with MeteredTransport.attributed():
+            for batch, count in await asyncio.gather(*(read(page) for page in range(2, pages + 1))):
+                if count != total:
+                    raise ValueError("Validation listing changed during pagination")
+                items.extend(batch)
+        if len(items) != total:
+            raise ValueError("Validation listing is incomplete")
+        identifiers = TypeAdapter(list[int]).validate_python(
+            [item.get("id") for item in items], strict=True
+        )
+        if any(identifier <= 0 for identifier in identifiers) or len(set(identifiers)) != total:
+            raise ValueError("Validation listing contains duplicate or invalid IDs")
+        return items
 
     async def validation_jobs(self, run_id: int) -> tuple[ValidationJob, ...]:
         return tuple(

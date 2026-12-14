@@ -88,6 +88,9 @@ class LangSmithServer:
     resume_membership: asyncio.Event | None = None
     issued_at: datetime | None = None
     identity_delay: float = 0.0
+    auth_delay: float = 0.0
+    identities_pending: int = 0
+    membership_during_identity: bool = False
 
     async def expire_authorization(self, key: str) -> None:
         credential = await load_credential("langsmith_login", key)
@@ -99,6 +102,7 @@ class LangSmithServer:
     async def respond(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/auth":
             self.request_headers.append(request.headers)
+            await asyncio.sleep(self.auth_delay)
             return httpx2.Response(
                 self.request_status,
                 json={
@@ -161,7 +165,11 @@ class LangSmithServer:
         assert request.headers["authorization"] == "Bearer access"
         if request.url.path == "/userinfo":
             self.authorizations += 1
-            await asyncio.sleep(self.identity_delay)
+            self.identities_pending += 1
+            try:
+                await asyncio.sleep(self.identity_delay)
+            finally:
+                self.identities_pending -= 1
             return httpx2.Response(
                 200,
                 json={
@@ -173,6 +181,7 @@ class LangSmithServer:
             )
         assert request.url.path == "/orgs"
         assert request.url.params["skip_create"] == "true"
+        self.membership_during_identity |= self.identities_pending > 0
         if self.checking_membership is not None and self.resume_membership is not None:
             self.checking_membership.set()
             await self.resume_membership.wait()
@@ -222,10 +231,14 @@ async def langsmith_client(registry_db, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LANGSMITH_OAUTH_CLIENT_SECRET", "test-client-secret")
     monkeypatch.setenv("LANGSMITH_API_KEY", "deployment-key")
     monkeypatch.setenv("LANGSMITH_ENDPOINT", ISSUER)
+    # Sign-in stays on LANGSMITH_ENDPOINT when sandboxes live in another LangSmith.
+    monkeypatch.setenv("LANGSMITH_SANDBOX_ENDPOINT", "https://sandboxes.invalid")
+    monkeypatch.setenv("LANGSMITH_SANDBOX_API_KEY", "sandbox-key")
     monkeypatch.setenv("ALLOWED_GITHUB_USERS", "alice")
     monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
     server = LangSmithServer()
     monkeypatch.setattr(langsmith_login, "monotonic", lambda: server.clock)
+    monkeypatch.setattr(authentication, "monotonic", lambda: server.clock)
     monkeypatch.setattr(
         langsmith_login, "LANGSMITH_ORG_DISCOVERY", langsmith_login.LangSmithOrgDiscovery()
     )
@@ -423,16 +436,20 @@ async def test_langsmith_passthrough_does_not_fall_back_to_ambient_cookies(
         email="same@example.com",
         authorization=LangSmithAccount(sub=server.subject, ls_org_id=ALLOWED_ORG),
     )
-    assert (
-        await client.get("/dashboard/api/me", headers={"Authorization": f"Bearer {token}"})
-    ).status_code == 200
+    for _ in range(2):
+        assert (
+            await client.get("/dashboard/api/me", headers={"Authorization": f"Bearer {token}"})
+        ).status_code == 200
+    assert len(server.request_headers) == 1
+    assert "x-user-id" not in server.request_headers[0]
     server.request_status = status
+    server.clock += authentication.VERIFIED_TTL_SECONDS + 1
     response = await client.get(
         "/dashboard/api/me",
         headers={
             "Authorization": f"Bearer {token}",
             "Cookie": "_ls_oauth_user=ambient-session",
-            "X-User-Id": server.subject,
+            "X-User-Id": "caller-chosen-user",
             "X-Organization-Id": "other-org",
         },
     )
@@ -440,8 +457,42 @@ async def test_langsmith_passthrough_does_not_fall_back_to_ambient_cookies(
     assert len(server.request_headers) == 2
     forwarded = server.request_headers[-1]
     assert "cookie" not in forwarded
-    assert "x-user-id" not in forwarded
+    assert forwarded["x-user-id"] == server.subject
     assert "x-organization-id" not in forwarded
+
+
+async def test_langsmith_passthrough_shares_checks_and_caches_answers(langsmith_client) -> None:
+    server, client = langsmith_client
+    await User.sign_in(
+        "langsmith",
+        server.subject,
+        email="same@example.com",
+        authorization=LangSmithAccount(sub=server.subject, ls_org_id=ALLOWED_ORG),
+    )
+    headers = {"Authorization": f"Bearer {LANGSMITH_TOKEN}"}
+
+    async def statuses(count: int) -> list[int]:
+        responses = await asyncio.gather(
+            *(client.get("/dashboard/api/me", headers=headers) for _ in range(count))
+        )
+        return [response.status_code for response in responses]
+
+    server.auth_delay = 0.05
+    assert await statuses(4) == [200] * 4
+    assert len(server.request_headers) == 1
+    server.request_status = 401
+    server.clock += authentication.VERIFIED_TTL_SECONDS + 1
+    assert await statuses(4) == [401] * 4
+    assert await statuses(1) == [401]
+    assert len(server.request_headers) == 2
+    server.request_status = 200
+    server.clock += authentication.DENIED_TTL_SECONDS + 1
+    server.request_identity = {"expires_at": (datetime.now(UTC) + timedelta(seconds=5)).isoformat()}
+    assert await statuses(1) == [200]
+    assert len(server.request_headers) == 3
+    server.clock += 6
+    assert await statuses(1) == [200]
+    assert len(server.request_headers) == 4
 
 
 async def test_langsmith_passthrough_keeps_robin_path_and_csrf_checks(langsmith_client) -> None:
@@ -528,11 +579,9 @@ async def test_desktop_login_is_independent_and_pkce_bound(langsmith_client) -> 
     }
     assert "refresh_token" not in access
     assert server.issued_at is not None
-    assert (
-        datetime.now(UTC)
-        < datetime.fromisoformat(access["expires_at"])
-        <= server.issued_at + timedelta(seconds=3600)
-    )
+    expires_at = datetime.fromisoformat(access["expires_at"])
+    assert expires_at.tzinfo is not None
+    assert datetime.now(UTC) < expires_at <= server.issued_at + timedelta(seconds=3600)
     me = await client.get("/dashboard/api/me")
     assert me.status_code == 200
     assert me.json()["github_login"] is None and me.json()["auth_provider"] == "langsmith"
@@ -731,6 +780,7 @@ async def test_login_without_desktop_proof_and_cross_purpose_codes_are_rejected(
     assert callback.status_code == 400
     code = oauth.issue_connect_handoff(
         provider="langsmith",
+        purpose="desktop",
         challenge=oauth.pkce_s256_challenge("verifier"),
         claims={"sub": "user:123", "user_id": "123"},
     )
@@ -751,6 +801,13 @@ async def test_rate_limited_sign_in_retries_then_reports_unavailable(
     assert callback.status_code == status
     if status == 503:
         assert callback.json()["detail"] == "LangSmith authorization is temporarily unavailable"
+
+
+async def test_membership_is_checked_while_the_identity_is_fetched(langsmith_client) -> None:
+    server, client = langsmith_client
+    server.identity_delay = 0.05
+    assert (await server.desktop_login(client)).status_code == 302
+    assert server.membership_during_identity
 
 
 @pytest.mark.parametrize("wrong_org", [False, True])
@@ -917,7 +974,7 @@ async def test_login_requires_an_org_source_and_org_changes_invalidate_cached_ac
     monkeypatch.setenv("LANGSMITH_API_KEY", "deployment-key")
     assert (await client.get("/dashboard/api/me")).status_code == 200
     server.deployment_org = "different-org"
-    server.clock += 61
+    server.clock += 15 * 60 + 1
     assert (await client.get("/dashboard/api/me")).status_code == 403
 
 
@@ -981,11 +1038,11 @@ async def test_cached_authorization_uses_no_provider_calls_or_refresh_lock(
     assert server.discoveries == discoveries
     credential = await load_credential("langsmith_login", session["sub"])
     assert credential is not None and credential.login_authorized_until is not None
-    assert credential.login_authorized_until <= datetime.now(UTC) + timedelta(seconds=60)
+    assert credential.login_authorized_until <= datetime.now(UTC) + timedelta(minutes=15)
     await server.expire_authorization(session["sub"])
     assert (await client.get("/dashboard/api/me")).status_code == 200
     assert server.authorizations == checks + 1
-    server.clock += 61
+    server.clock += 15 * 60 + 1
     assert (await client.get("/dashboard/api/me")).status_code == 503
     server.discovery_unavailable = False
     assert (await client.get("/dashboard/api/me")).status_code == 503
@@ -1148,6 +1205,57 @@ async def test_concurrent_org_discovery_reuses_one_lookup(
     assert server.discoveries == 1
 
 
+async def test_user_group_lookups_are_shared_and_reused_until_they_expire(
+    langsmith_client,
+) -> None:
+    """Trace routing reads a person's groups on every run start and send, so repeated
+    and concurrent lookups for one person make one LangSmith /auth call until the
+    authorization TTL passes."""
+    server, client = langsmith_client
+    await server.exchange(client, await server.desktop_login(client))
+    user = await User.for_identity("langsmith", server.subject)
+    assert user is not None
+    server.request_identity = {
+        "user_group_ids": ["workspace-group"],
+        "org_user_group_ids": ["org-group"],
+    }
+    server.auth_delay = 0.01
+    checks = len(server.request_headers)
+    login = langsmith_login.LangSmithLogin()
+
+    results = await asyncio.gather(*(login.user_group_ids(user, server.subject) for _ in range(10)))
+    assert results == [{"workspace-group", "org-group"}] * 10
+    assert len(server.request_headers) == checks + 1
+    assert server.request_headers[-1]["x-user-id"] == server.subject
+
+    results[0].clear()
+    server.request_identity = {"user_group_ids": ["new-group"]}
+    server.clock += 15 * 60 - 1
+    assert await login.user_group_ids(user, server.subject) == {"workspace-group", "org-group"}
+    assert len(server.request_headers) == checks + 1
+
+    server.clock += 2
+    assert await login.user_group_ids(user, server.subject) == {"new-group"}
+    assert len(server.request_headers) == checks + 2
+
+
+async def test_failed_user_group_lookups_are_retried(langsmith_client) -> None:
+    server, client = langsmith_client
+    await server.exchange(client, await server.desktop_login(client))
+    user = await User.for_identity("langsmith", server.subject)
+    assert user is not None
+    server.request_identity = {"user_group_ids": ["workspace-group"]}
+    checks = len(server.request_headers)
+    login = langsmith_login.LangSmithLogin()
+
+    server.request_status = 429
+    with pytest.raises(httpx2.HTTPStatusError):
+        await login.user_group_ids(user, server.subject)
+    server.request_status = 200
+    assert await login.user_group_ids(user, server.subject) == {"workspace-group"}
+    assert len(server.request_headers) == checks + 2
+
+
 @pytest.mark.parametrize("revoked", [False, True])
 async def test_a_run_calls_models_as_the_person_who_started_it(
     langsmith_client, revoked: bool
@@ -1234,6 +1342,28 @@ async def test_backend_model_calls_use_the_explicit_gateway_key_locally(
     assert await access.credential() == GatewayCredential(token="person-token")
 
 
+async def test_langsmith_failing_to_hand_over_the_senders_login_tells_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(langsmith_oauth, "langsmith_oauth_configured", lambda: True)
+    monkeypatch.setattr(langsmith_oauth, "OAUTH_RETRY_DELAYS", ())
+
+    async def access_token(_login: str) -> str | None:
+        raise langsmith_oauth.LangSmithOAuthError(503, "unavailable")
+
+    monkeypatch.setattr(langsmith_oauth, "langsmith_access_token", access_token)
+    monkeypatch.setattr(User, "key_id", lambda _key: uuid4())
+    sent: RunnableConfig = {"metadata": {SENDER_USER_KEY: "octocat"}}
+
+    credential = await langsmith_oauth.LangSmithModelAccess.for_run(sent).credential()
+
+    assert credential.token is None
+    assert credential.unavailable == (
+        "Robin couldn't get your LangSmith login from LangSmith just now, so it stopped "
+        "rather than call models on another account. Retry in a few minutes."
+    )
+
+
 @pytest.mark.parametrize("case", ["never_linked", "lapsed", "langsmith_down", "langsmith_blip"])
 async def test_a_billed_run_without_a_usable_login(
     monkeypatch: pytest.MonkeyPatch, case: str
@@ -1288,7 +1418,7 @@ async def test_a_billed_run_without_a_usable_login(
         assert "octocat" in credential.unavailable
         if case == "langsmith_down":
             assert len(asked) == 3
-            assert "Retry in a few minutes" in credential.unavailable
+            assert credential.unavailable.startswith("Robin couldn't get octocat's LangSmith login")
         else:
             assert "sign in to Robin again" in credential.unavailable
     # Only a lapsed login is theirs to fix, so only then are they told.

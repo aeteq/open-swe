@@ -1,20 +1,23 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
+from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from langgraph_sdk.client import LangGraphClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from openswe.dashboard.oauth import require_session
 from openswe.projects.store import PROJECTS
+from openswe.slack import routed_work
 from openswe.tasks.store import SidebarTaskMembership
 from openswe.threads import index as thread_index
-from openswe.threads import listing, pins, routes, summary
+from openswe.threads import listing, pins, routes, runtimes, summary
+from openswe.threads.runtimes import MdaRun, _SdkThreads
 from openswe.tools import threads as threads_tool
 from openswe.users.models import User
 
@@ -69,7 +72,8 @@ class ThreadAPI:
             await asyncio.sleep(0)
             self.active_runs -= 1
             status = self.run_statuses.get(thread_id, "running")
-            return httpx.Response(200, json=[{"run_id": thread_id, "status": status}])
+            run = {"run_id": thread_id, "status": status, "created_at": "2026-09-02T00:00:00Z"}
+            return httpx.Response(200, json=[run])
         assert request.method == "PATCH", "Pinned polling must never GET full threads"
         assert request.headers["Prefer"] == "return=minimal"
         body = cast(dict[str, object], json.loads(request.content))
@@ -78,7 +82,7 @@ class ThreadAPI:
         return httpx.Response(204)
 
     async def indexed_search(
-        self, query: thread_index.ThreadSearch
+        self, query: thread_index.ThreadSearch, *, conn: AsyncConnection | None = None
     ) -> list[thread_index.IndexedThread]:
         matches: list[thread_index.IndexedThread] = []
         for thread_id, thread in self.threads.items():
@@ -133,6 +137,7 @@ async def thread_api(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ThreadAPI
     ) as http:
         client = LangGraphClient(http)
         monkeypatch.setattr(listing, "langgraph_client", lambda: client)
+        monkeypatch.setattr(runtimes.Runtimes, "local", property(lambda _: _SdkThreads(client)))
         monkeypatch.setattr(summary, "get_langsmith_trace_url", AsyncMock(return_value=None))
         monkeypatch.setattr(summary, "is_admin", lambda email, *, login: email == "admin@test")
         yield api
@@ -208,6 +213,39 @@ async def test_latest_run_requests_are_bounded_and_legacy_idle_status_is_refresh
     assert all(item["status"] == "running" for item in result)
     assert thread_api.count("GET", "/runs") == 20
     assert 1 < thread_api.peak_runs <= 8
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_sidebar_delegated_status_does_not_reread_root_metadata(
+    pinned: bool, thread_api: ThreadAPI, people: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread_api.add(
+        "first", participant_logins={"alice": True}, **{routed_work.DESTINATIONS_KEY: ["worker"]}
+    )
+    thread_api.add("second", participant_logins={"alice": True})
+    thread_api.add("worker", owner_login="bob", visibility="private")
+    await thread_api.seed_index()
+    run = MdaRun.model_validate(
+        {"run_id": "run-1", "status": "running", "created_at": "2026-09-02T00:00:00Z"}
+    )
+    runs = SimpleNamespace(latest_run=AsyncMock(return_value=run))
+    monkeypatch.setattr(routed_work, "RUNTIMES", SimpleNamespace(runs_on=lambda runtime: runs))
+    read_thread = AsyncMock(wraps=routed_work.THREADS.get)
+    monkeypatch.setattr(routed_work.THREADS, "get", read_thread)
+
+    if pinned:
+        await pins.pin_thread("alice", "first")
+        await pins.pin_thread("alice", "second")
+        items = await listing.list_dashboard_pinned_threads("alice")
+    else:
+        page = await listing.list_dashboard_threads_page("alice", ownerless=True, hierarchy=True)
+        items = page["items"]
+
+    assert {item["id"]: item["waitingForDelegatedWork"] for item in items} == {
+        "first": True,
+        "second": False,
+    }
+    read_thread.assert_awaited_once_with("worker")
 
 
 async def test_pins_keep_readability(
@@ -435,7 +473,8 @@ async def test_folder_order_can_rank_a_readable_parent_projected_from_a_matching
         "parent": SidebarTaskMembership("parent", "task", "coordinator", "parent"),
     }
     monkeypatch.setattr(listing.THREADS, "search", thread_api.indexed_search)
-    monkeypatch.setattr(listing, "sidebar_memberships", thread_api.sidebar_memberships)
+    memberships = AsyncMock(wraps=thread_api.sidebar_memberships)
+    monkeypatch.setattr(listing, "sidebar_memberships", memberships)
     monkeypatch.setattr(listing, "_THREADS_SEARCH_PAGE", 2)
     body = listing.SidebarThreadOrderBody(thread_ids=["parent", "recent"], ownerless=True)
     await listing.SIDEBAR_ORDERS.reorder("alice", body)
@@ -444,6 +483,7 @@ async def test_folder_order_can_rank_a_readable_parent_projected_from_a_matching
     )
     assert [item["id"] for item in page["items"]] == ["parent"]
     assert [item["id"] for item in page["items"][0]["taskWorkers"]] == ["worker"]
+    memberships.assert_awaited_with(["parent"], workers_of=True, session=ANY)
     second = await listing.list_dashboard_threads_page(
         "alice", ownerless=True, hierarchy=True, offset=1, limit=1
     )

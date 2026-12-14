@@ -13,7 +13,10 @@ Dedicated review requests use the review tools instead.
 - `repos`: `owner/name` repositories the task touches.
   The first is the one its sandbox opens in; the others are listed for it to clone.
 - `visibility`: `workspace` (default) is visible to the workspace; `private` only to the person.
+- `model_id` and `effort`: the model, as a Robin model id (`provider:model`), and reasoning effort the thread runs on from its first run, as `start_async_task` takes them for a worker.
+  Omit both for the person's default model when they set one, otherwise Auto; `effort` alone applies to the workspace default model.
+  Omitting `effort` takes the model's default; an unavailable model or an effort it does not support is refused with the valid options.
 
 Returns `thread_id` and `dashboard_url`.
 Share the link.
-Check progress later with `get_thread`, and send follow-ups with `manage_thread`.
+When its first run ends, its outcome and final reply come back to this conversation on their own; use `get_thread` only to check progress sooner, and send follow-ups with `manage_thread`.

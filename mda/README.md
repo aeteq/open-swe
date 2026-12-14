@@ -31,8 +31,9 @@ Every call is authenticated with the run token.
   Nothing replaces an MDA-owned sandbox, neither the backend nor MDA: a thread and its sandbox are one, so a bound sandbox that is gone (`SandboxMissingError`) leaves the thread unable to run, and the backend tells the person to start a new thread.
   A tool MDA runs that finds the sandbox unreachable ends the run, and the backend tells the person through `sandbox_unreachable`.
   Threads the backend gave a sandbox keep it; a task worker works in its coordinator's MDA sandbox once the backend has attached it there.
-- **Browser:** only app-requested reviews get Stagehand's `browser_run`, `browser_snapshot` and `browser_screenshot` tools on one LangSmith browser per thread (`managed_deepagents.browser`), isolated from the review's sandbox.
-  Regular agent runs and async workers do not get browser tools.
+- **Browser:** the coding agent (`agent`) gets Stagehand's `browser_run`, `browser_snapshot` and `browser_screenshot` tools, and MDA's `browser_record`, on one LangSmith browser per thread (`managed_deepagents.browser`), which shares the thread's sandbox's `localhost` and opens any site but LangSmith, Robin and Datadog, which the agent reaches through its integrations and the browser has no session for.
+  A call that leaves a page on one of those answers with an error instead of what it returned, and blanks the page.
+  An app-requested review gets the same tools on a browser isolated from the review's sandbox.
   The deployment's workspace needs the LangSmith browser beta.
   It has no `browser_handoff`: MDA's watcher run would start the run that wakes the agent when the user hands the browser back, and Robin runs only what its backend signs (`rt/browser.py`).
 - **`catalog`:** the run's operations, subagents, models, sandbox and loop rules (`runtime_api.catalog.Catalog`), in every run's context: dispatch does not start a run it cannot plan.
@@ -43,13 +44,14 @@ Every call is authenticated with the run token.
   The backend names a person's connection only in the catalog of a run that acts as one (the run token's `acting_user_id`, never `user_id`, whom the run is only attributed to), so a run it starts for no one asks no one to connect it: on a channel's thread MDA reads it as its channel service principal (`mda:channel`), which reads no user connections, and on any other thread as the backend's own key, one principal all such runs share.
   A person's connection the run cannot read otherwise (no grant given, Agent Auth not reached) is left out, and the tool works as it did without; a call whose deployment connection is missing or unreadable fails and names it.
   The backend runs no tools node and no tool-call middleware.
-  A tool that reads nothing of the backend's, which the backend marks (`runtime_runs`), MDA runs itself and answers as its operation would, byte for byte, reported to the transcript alike (`rt/local_tools.py`, `rt/local_results.py`): `web_search` (where `MDA_EXA_CONNECTION` names the Exa key, which MDA reads), `fetch_url` and `http_request`, whose requests go only to public addresses, each redirect checked (`rt/public_http.py`), and `slack_no_reply_needed`, `record_human_input`, `note_on_diff`, `propose_review_comment` and `propose_pr_review`.
+  A tool that reads nothing of the backend's, which the backend marks (`runtime_runs`), MDA runs itself and answers as its operation would, byte for byte, reported to the transcript alike (`rt/local_tools.py`, `rt/local_results.py`): `web_search` (where `MDA_EXA_CONNECTION` names the Exa key, which MDA reads), `fetch_url` and `http_request`, whose requests go only to public addresses, each redirect checked (`rt/public_http.py`), and `slack_no_reply_needed`, `record_human_input`, `propose_review_comment` and `propose_pr_review`.
   A large search result or response goes to the sandbox MDA owns; a run without one calls those two as operations, and MDA calls any marked tool it does not have as one.
   An operation whose sandbox stopped answering ends the run; the backend has told the person.
   Tools the graph hides from the model are dropped from each request.
 - **`search_tools`, `resolve_tool`:** the catalog leaves the run's integrations (MCP tools) out: hundreds of them would put about a megabyte in each run's context, which the Agent Server copies into every checkpoint.
   The backend keeps every tool the run started with in PostgreSQL by digest (`run_tool_sets`), which the run token signs and the catalog names (`tool_set`).
   The deployment reads each set once per process (`tool_set`) and `search_tools` searches it here, with the BM25 index in `runtime_api.tool_search.ToolIndex`; the backend serves no search.
+  LangChain's `ToolSearchMiddleware` offers `search_tools` and, in traditional mode, `call_tool` (`rt/search_tools.py`), over the tools of the set the model isn't offered directly.
   The run calls a tool by the name a search gave it: `tools.<name>` in code mode for a tool it has none for, or a direct call by a name its tools don't have, is looked up in the set here, and only a name it has asks `resolve_tool` for the run's grant of it (`BackendTools` in `rt/run_tools.py`, through the vendored code mode's `resolve_tool`).
   A name that is none throws `TypeError` in code mode.
 - **MCP servers:** the backend serves the LangSmith Managed Tools kits' tools as operations.
@@ -104,8 +106,8 @@ Every call is authenticated with the run token.
 - **MDA-native behaviour:** model-call shaping stays MDA's own: retries, the fallback model the backend names, call limits, caching, and automatic summarization.
   Innermost around every model call, subagents' included, `rt/model_calls.py` sends a history the provider accepts on replay (parallel tool results in call order, no empty Anthropic thinking blocks, no unresolvable OpenAI reasoning ids, no legacy Fireworks `function_call`) and fails an attempt that outlives 15 minutes, its retries included, with `ModelCallTimeoutError`.
   `rt/model_retries.py` owns up to five transient-error retries for OpenAI, Anthropic, Fireworks and Google GenAI; `rt/models.py` disables their SDK retries (Google counts total attempts, so receives one).
-  A main-agent attempt on OpenAI that outlives 5 minutes fails with `ModelCallTimeoutError`.
-  A streaming OpenAI or Anthropic attempt that sends nothing back within 120 seconds fails with the integration's `StreamChunkTimeoutError` (`stream_chunk_timeout`).
+  A main-agent attempt on OpenAI that outlives 150 seconds, or whose stream goes 90 seconds without text, a reasoning summary or a tool call (`OPENAI_ATTEMPT_NO_OUTPUT_SECONDS`; a separate first-output window is capped by the overall attempt deadline), or whose tool call's streamed arguments end in 1,000 characters of whitespace, fails with `ModelCallTimeoutError` and logs what its callbacks delivered (`model_attempt_cut`).
+  A streaming OpenAI or Anthropic attempt that sends no events at all for 120 seconds fails with the integration's `StreamChunkTimeoutError` (`stream_chunk_timeout`); any provider event restarts that clock, including ones the integration drops without output, so it does not end a stream that keeps sending events but no output.
   Either is retried once; a second such attempt goes to the fallback.
   Other integrations keep SDK ownership and receive no extra middleware retries.
   Backoff uses jitter and honors `Retry-After`, with at most 60 seconds of total retry sleep per provider call; an excessive hint fails rather than retrying before the provider permits it.
@@ -122,7 +124,23 @@ Every call is authenticated with the run token.
   Nothing built belongs to one run: each run reads its catalog as it starts, and its tools and middleware read the run in progress per call (`rt.backend.current_run`): the operations offered, the model a call is routed to, the skills, the loop rules, and the sandbox, which MDA resolves per call from the run's catalog (`rt/managed_sandbox.py`).
 
 The run's context carries the signed run token and the run's catalog; the token carries the settings the run started with (`RunSettings`: source, draft preference, model, and the digest of its tools).
-The backend's thread router also sets the run's LangSmith tracing project to the backend's, so every graph's traces stay in one project whichever runtime runs them.
+Runs normally trace into the MDA deployment's default LangSmith project.
+Set the backend's `ROBIN_TRACE_PROJECT_GROUPS` to comma-separated `project-name:LangSmith-user-group-id` pairs to trace matching thread owners' runs only in the named project.
+The first matching group wins.
+Verified nonmembers and system-owned threads use the default project.
+Routing never prevents a run from starting: a run whose owner or project can't be verified traces into the default project.
+Keep it that way: a tracing problem must never stop someone's work.
+
+MDA routes the run when its graph is built: `_inputs` sets the run's project in the LangSmith tracing context, so the tracer LangChain starts the run's root with sends the root and every child span there.
+Pre-create each destination in the tracing workspace and verify its project permissions.
+Enable the mapping only after the backend and all MDA replicas route runs this way.
+Unset the mapping before rolling back.
+Existing traces are not moved.
+With routing enabled, dashboard and Slack send traces open in the project of the run they start: the thread owner's, or for a message that starts a thread, the sender's.
+A send whose project can't be worked out traces to the default destination, as its run does.
+A follow-up steers into the live run as it does unrouted: an owner's groups are taken not to change while a run is live.
+An independent worker traces where its coordinator does: its launch carries the coordinator's project, and its later runs start through the backend, which routes them by their owner.
+Use Robin automations instead of native Agent Server crons, which do not resolve current owner membership on each fire.
 The backend reads the thread and run configuration from the token, never from the request body.
 This deployment holds no GitHub, Slack or database credentials.
 
@@ -157,6 +175,7 @@ The deployment's `.env`, forwarded as deployment secrets by `mda deploy`:
 | `LANGSMITH_GATEWAY_BASE_URL` | Optional regional or self-hosted gateway host; defaults to `https://gateway.smith.langchain.com` |
 | `LANGSMITH_GATEWAY_API_KEY` | Gateway key, the backend's; falls back to `LANGSMITH_API_KEY` |
 | `MDA_SERVICE_SECRET` | Shared with the backend: MDA signs each call its channels make to the backend's endpoints with it, as Standard Webhooks does |
+| `DD_API_KEY` | Optional, the backend's: the Agent Server runs under Datadog APM (`DD_SERVICE=openswe-mda`, the backend's `DD_ENV`), so a request's spans continue from the backend's `openswe` spans into this deployment and back |
 
 The backend:
 
@@ -180,10 +199,22 @@ Bundled skills live in `mda/skills/` at `/skills/`.
 Organization skills use `-/<prefix>` at `/organization-skills/`; personal skills use `-/<prefix>-user-<users.id UUID>` at `/my-skills/`.
 The prefix is `robin-skills` in production and `robin-skills-<OPENSWE_ENV>` elsewhere (`robin-skills-staging`, `robin-skills-preview`, `robin-skills-local`), because Robin's environments share one LangSmith workspace; `ROBIN_SKILLS_HUB_PREFIX` on the backend overrides it.
 The backend names each run's repositories in its `skills` answer, so the runtime needs no skill configuration of its own.
-Personal access is resolved from the saved owner-private thread each run, including bot DMs; shared threads, channels, automations and reviewers receive none.
+Personal access is resolved from the saved owner-private thread each run, including bot DMs.
+Private personal automations started by a schedule or **Run now** can read the creator's skills when the run acts as that creator.
+Shared threads, channels, event-triggered or system automations, and reviewers do not mount the personal skill library.
 Runtime mounts deny mutation, take fresh snapshots each run and replace checkpointed discovery metadata.
 Discovery uses the same routed backends plus bundled `FilesystemBackend` files; native middleware handles disclosure and pinning.
 Sources are personal, organization, bundled (last matching name wins); the thread prompt stays after skills for caching.
+
+A personal automation without admin access can use one owner-approved skill attachment on any trigger, including **Run now**.
+In the dashboard API, pass `attached_skill: {name, sha256}` as an optional field on schedule creation or update.
+The digest is SHA-256 of the exact UTF-8 `content` returned by the personal skills API, including frontmatter and line endings.
+Robin copies just that revision of `SKILL.md` into the automation's run context and does not mount the personal skill library on attached runs.
+Supporting files are not included.
+Only attach content you are willing to share in the automation's outputs: event data is untrusted, and the model can quote the attached instructions.
+Edits to the original skill do not change the copy.
+Changes to the automation prompt or triggers require reapproving or removing the attachment.
+Passing `attached_skill: null` removes the saved copy and pauses the automation; it does not recall a copy already loaded for a run.
 
 Dashboard Skills and authorized personal/org tools remain a thin file CRUD shim: fresh `ContextHubBackend` per request, async list/read/write/edit/delete of `<name>/SKILL.md`.
 Files have YAML name/description and instructions as body; edits/deletes leave support files alone.
@@ -194,7 +225,13 @@ Manage skills in Context Hub for richer workflows.
 
 On the **backend** only:
 
-- `ROBIN_SKILLS_HUB_PREFIX` (optional): repository prefix overriding the per-environment default, at most 40 lowercase letters/numbers/hyphens, starting with a letter.
+- `ROBIN_SKILLS_HUB_PREFIX` (optional): repository prefix overriding the per-environment default.
+- `ROBIN_ORG_SKILLS_HUB_PREFIX` (optional): overrides that prefix for organization skills only.
+  Robin's hosted staging and preview backends set it to `robin-skills` to share production's org repository.
+  Outside production, an organization skills repository selected by this override is read-only through Robin; personal skills remain separate and writable.
+  Existing staging and preview org repositories are not migrated.
+
+Both prefixes must start with a lowercase letter and contain at most 40 lowercase letters, numbers, or hyphens.
 
 On **backend and runtime**, for the same workspace:
 
@@ -240,7 +277,7 @@ To deploy one by hand from the repository root, with `mda/.env` holding that dep
 ```bash
 make mda-cli
 cd mda
-MDA_LANGGRAPH_API_VERSION="$(cat langgraph-api-version)" uv run --locked mda deploy --name open-swe-mda-staging --deployment-type prod
+MDA_LANGGRAPH_API_VERSION="$(cat langgraph-api-version.staging 2>/dev/null || cat langgraph-api-version)" uv run --locked mda deploy --name open-swe-mda-staging --deployment-type prod
 ```
 
 The deploy workflow writes the deployed commit (`git rev-parse HEAD`) into `mda/.env` as `LANGSMITH_REVISION_ID`; a manual deploy sets it there too.
@@ -262,6 +299,7 @@ MDA's dev server also refuses loopback webhooks, so the completion webhook (`COM
 
 `mda/langgraph-api-version` sets the Agent Server version Robin's MDA runs, so Robin can try a release before MDA's default moves to it.
 The deploys, `make dev-mda` and `tests/e2e/mda-dev.sh` pass it to the `mda` CLI as `MDA_LANGGRAPH_API_VERSION`; an empty file means MDA's default.
+A non-empty `mda/langgraph-api-version.<environment>` (`staging` or `prod`) overrides it for that environment's deploy only.
 
 ## Who a channel's run is for
 

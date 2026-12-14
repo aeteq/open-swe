@@ -177,7 +177,7 @@ class QueueControl:
         return min(rules[0].max_entries_to_build, rules[0].max_entries_to_merge, 100)
 
     async def update(self, command: ControlRequest, limit: int | None) -> None:
-        if not command.expected_version or len(command.reason.strip()) < 10:
+        if not command.expected_version or not command.reason.strip():
             raise HTTPException(422, "A current queue version and reason are required")
         if command.operation == "pause":
             if command.paused is None or command.max_batch_size is not None:
@@ -261,7 +261,9 @@ async def control_queue(request: Request) -> ControlStatus | None:
         raise HTTPException(401, "Queue control request expired")
     control = await QueueControl.open(command)
     limit = None
-    if command.operation != "pause":
+    if command.operation == "batch_size" or (
+        command.operation == "status" and request.headers.get("X-Merge-Queue-Omit-Limit") != "true"
+    ):
         try:
             limit = await control.limit()
         except httpx2.HTTPError, GitHubAppUnavailable, ValueError, HTTPException:

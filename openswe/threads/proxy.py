@@ -1,5 +1,6 @@
 """Pass-through endpoints between the dashboard and the LangGraph HTTP API."""
 
+import asyncio
 import json
 import logging
 import uuid
@@ -17,6 +18,7 @@ from openswe.dashboard.ttft import DashboardClient, DashboardRunTimeline, Dashbo
 from openswe.dispatch import channel_of, prepare_durable_run
 from openswe.plugins.records import PluginChat
 from openswe.sandboxes.errors import SandboxDeletedError
+from openswe.threads import index
 from openswe.threads.access import (
     _authorized_thread_metadata,
     _ensure_dashboard_github_token,
@@ -49,6 +51,7 @@ from openswe.threads.summary import (
 )
 from openswe.trace_metadata import RunOrigin
 from openswe.users import User
+from openswe.users.shared_reads import SharedUserReads
 from openswe.utils.dashboard_handoff import RELAYED_FROM_KEY
 from openswe.utils.http_pool import pooled_transport
 from openswe.utils.thread_ops import langgraph_client, langgraph_url
@@ -231,9 +234,12 @@ class ThreadSend:
     async def send(self) -> SentRun:
         """Send it, and say which run it ended up in. A run that can't start raises
         :class:`RunRefused`."""
-        if self.request.command is not None:
-            return await self._answer(self.request.command)
-        return await self._start()
+        # Building and starting the run look the sender and the thread up many times,
+        # each in its own round trip; within one send they share the first read.
+        async with SharedUserReads.scope(), index.SHARED_READS.scope():
+            if self.request.command is not None:
+                return await self._answer(self.request.command)
+            return await self._start()
 
     async def _start(self) -> SentRun:
         # The dashboard mints the thread id client-side and submits straight away,
@@ -294,26 +300,94 @@ class ThreadSend:
                 if self.relayed_from
                 else RunOrigin.DASHBOARD
             ),
+            sender_login=None if self.principal.machine or self.relayed_from else self.login,
         )
-        built = await self._build(message, send_trace, metadata, creating=creating)
+        sender_task = asyncio.create_task(self._sender())
+        from runtime_api.route_questions import TaskDecision
+
+        preclassify: asyncio.Task[TaskDecision | None] | None = None
+        client_config = params.get("config")
+        client_configurable = (
+            client_config.get("configurable") if isinstance(client_config, dict) else None
+        )
+        explicit_choice = isinstance(client_configurable, dict) and (
+            client_configurable.get("model_selection") == "explicit"
+            or bool(client_configurable.get("agent_model_id"))
+        )
+        prompt_text = (
+            _command_prompt_text(_command_message_content(params))
+            if creating and not self.principal.machine and not explicit_choice and not offloading
+            else ""
+        )
+        if prompt_text:
+            from openswe.agent_api.client import StartedRun
+            from openswe.agent_api.connections import SENDER_USER_KEY
+            from openswe.dashboard.settings_cache import cached_settings
+
+            async def _early_preclassify() -> TaskDecision | None:
+                defaults, resolved_sender = await asyncio.gather(cached_settings(), sender_task)
+                if not defaults.model_routing_enabled or defaults.model_routing_split:
+                    return None
+                meta: dict[str, JsonValue] = (
+                    {SENDER_USER_KEY: resolved_sender}
+                    if isinstance(resolved_sender, str) and not self.relayed_from
+                    else {}
+                )
+                return await StartedRun.preclassify_route(prompt_text, {}, meta)
+
+            preclassify = asyncio.create_task(_early_preclassify())
         try:
-            run_id = await self._deliver(built, send_trace, sender=await self._sender(metadata))
-        except RunRefused as refused:
-            if send_trace is not None:
-                send_trace.fail(f"The run did not start (HTTP {refused.status_code})")
-            if requeueable:
-                requeued = await self._queue_if_thread_turned_busy()
-                if requeued is not None:
-                    logger.info(
-                        "Queued a start refused for a run begun since the busy check",
-                        extra={"thread_id": self.thread_id, "status_code": refused.status_code},
-                    )
-                    mentions.dispatch()
-                    return requeued
-            logger.warning(
-                "Dashboard run start failed",
-                extra={"thread_id": self.thread_id, "status_code": refused.status_code},
-            )
+            built = await self._build(message, send_trace, metadata, creating=creating)
+            sender = await sender_task
+            from openswe.agent_api.client import with_preclassify_future
+            from openswe.threads.runs import ThreadHistory
+            from openswe.threads.store import with_post_run_metadata
+
+            recent_ids = ThreadHistory.with_message_id(metadata, built.message_id)
+
+            def _post_run_metadata(started_run_id: str) -> Mapping[str, JsonValue]:
+                return {
+                    "latest_run_id": started_run_id,
+                    # Later runs inherit the send's run metadata; its timing is this run's.
+                    DashboardRunTimeline.STARTED_RUNS_KEY: DashboardRunTimeline.started(
+                        metadata, received_at_ms=self.received_at_ms, run_id=started_run_id
+                    ),
+                    "latest_run_status": "pending",
+                    "updated_at_ms": _now_ms(),
+                    **(
+                        {ThreadHistory.RECENT_IDS_KEY: recent_ids} if recent_ids is not None else {}
+                    ),
+                }
+
+            try:
+                with (
+                    with_preclassify_future(preclassify),
+                    with_post_run_metadata(_post_run_metadata) as post_state,
+                ):
+                    run_id = await self._deliver(built, send_trace, sender=sender)
+            except RunRefused as refused:
+                if preclassify is not None:
+                    preclassify.cancel()
+                if send_trace is not None:
+                    send_trace.fail(f"The run did not start (HTTP {refused.status_code})")
+                if requeueable:
+                    requeued = await self._queue_if_thread_turned_busy()
+                    if requeued is not None:
+                        logger.info(
+                            "Queued a start refused for a run begun since the busy check",
+                            extra={"thread_id": self.thread_id, "status_code": refused.status_code},
+                        )
+                        mentions.dispatch()
+                        return requeued
+                logger.warning(
+                    "Dashboard run start failed",
+                    extra={"thread_id": self.thread_id, "status_code": refused.status_code},
+                )
+                raise
+        except BaseException:
+            sender_task.cancel()
+            if preclassify is not None:
+                preclassify.cancel()
             raise
         if send_trace is not None:
             send_trace.end_commands()
@@ -325,25 +399,15 @@ class ThreadSend:
         if not creating and not self.relayed_from:
             await _SlackWebHandoff(self.thread_id, metadata).notify()
         mentions.dispatch()
-        try:
-            await THREADS.update(
-                self.thread_id,
-                {
-                    "latest_run_id": run_id,
-                    # Later runs inherit the send's run metadata; its timing is this run's.
-                    DashboardRunTimeline.STARTED_RUNS_KEY: DashboardRunTimeline.started(
-                        metadata, received_at_ms=self.received_at_ms, run_id=run_id
-                    ),
-                    "latest_run_status": "pending",
-                    "updated_at_ms": _now_ms(),
-                },
-            )
-        except Exception:
-            logger.warning(
-                "Failed to persist a started dashboard run",
-                exc_info=True,
-                extra={"thread_id": self.thread_id, "run_id": run_id},
-            )
+        if post_state is None or not post_state.applied:
+            try:
+                await THREADS.update(self.thread_id, _post_run_metadata(run_id))
+            except Exception:
+                logger.warning(
+                    "Failed to persist a started dashboard run",
+                    exc_info=True,
+                    extra={"thread_id": self.thread_id, "run_id": run_id},
+                )
         return SentRun(run_id=run_id)
 
     async def _answer(self, command: dict[str, JsonValue]) -> SentRun:
@@ -377,27 +441,30 @@ class ThreadSend:
                 command=command,
                 run_format=self.request.run_format,
             ),
-            user_id=await self._sender(metadata),
+            user_id=await self._sender(),
         )
         return SentRun(run_id=run_id)
 
     async def _live_run_takes(self, metadata: Mapping[str, object]) -> bool:
         """Whether MDA's steering may take this send's follow-up into the live run: it takes
-        only a run started as the same principal. Every run the backend starts on its own
-        thread is the backend's; on a channel's thread a run is its person's, or for no
-        person (a relay, the channel's own run)."""
-        if channel_of(metadata) is None:
+        only a run started as the same principal. Every run the backend starts with its
+        key is the backend's; on a channel's or a tenant-scoped thread a run is its
+        person's, or for no person (a relay, a run the backend started itself)."""
+        if (
+            channel_of(metadata) is None
+            and await RUNTIMES.mda_runtime.tenant_of(self.thread_id) is None
+        ):
             return True
         live = await RUNTIMES.mda.latest_run(self.thread_id)
         if live is None or not live.active:
             return False
-        return acting_user(live.metadata) == await self._sender(metadata)
+        return acting_user(live.metadata) == await self._sender()
 
-    async def _sender(self, metadata: Mapping[str, object]) -> str | None:
-        """The Open SWE user the send acts as on a channel's thread: none when relayed."""
+    async def _sender(self) -> str | None:
+        """The Open SWE user the send acts as: none when relayed."""
         if self.relayed_from:
             return None
-        return await _sender_user_id(self.principal, self.login, metadata)
+        return await _sender_user_id(self.principal, self.login)
 
     async def _follow_up(
         self,
@@ -426,7 +493,16 @@ class ThreadSend:
         built.follow_up = "steer" if takes else "wait"
         # Only its sender may withdraw it (``proxy_dashboard_thread_run_cancel``).
         built.metadata[QUEUED_BY_KEY] = self.login
-        run_id = await self._deliver(built, None, sender=await self._sender(metadata))
+        from openswe.threads.runs import ThreadHistory
+        from openswe.threads.store import with_post_run_metadata
+
+        recent_ids = ThreadHistory.with_message_id(metadata, built.message_id)
+        with with_post_run_metadata(
+            (lambda _rid: {ThreadHistory.RECENT_IDS_KEY: recent_ids})
+            if recent_ids is not None
+            else None
+        ):
+            run_id = await self._deliver(built, None, sender=await self._sender())
         if chats_beside_plugin(metadata):
             user = await User.for_person(ThreadIdentity(self.login).person)
             if user:
@@ -469,6 +545,7 @@ class ThreadSend:
                         creating=creating,
                         email=self.email,
                         relayed_origin=self.relayed_origin,
+                        tenant_id=self.principal.tenant_id,
                     )
         except BaseException as exc:
             if send_trace is not None:
@@ -524,7 +601,8 @@ class ThreadSend:
         """Send a start that a run begun after the busy check made MDA refuse as a
         follow-up of that run, such as a queued one that started as the live one ended."""
         try:
-            thread = await THREADS.get(self.thread_id)
+            # The run that made it busy is another request's, unseen by this one's shared reads.
+            thread = await THREADS.get(self.thread_id, fresh=True)
         except Exception:
             logger.warning(
                 "Could not re-read a thread after a refused start",
@@ -542,17 +620,16 @@ class ThreadSend:
         )
 
 
-async def _sender_user_id(
-    principal: Principal, login: str, metadata: Mapping[str, object]
-) -> str | None:
-    """The Open SWE user a person's own command on a channel's thread acts as there.
+async def _sender_user_id(principal: Principal, login: str) -> str | None:
+    """The Open SWE user a person's own command acts as, on a thread whose runs act as
+    a person: a channel's thread, or one scoped to a tenant (``MdaRuntime.write_for``).
 
     The one ``_run_user_metadata`` attributes the person's dashboard runs to, so a
-    follow-up has the principal their channel runs have. ``None`` for a machine,
-    which is no person, and on any other thread. An agent's relayed message is not the
-    person's own, so its caller asks for none.
+    follow-up has the principal their channel runs have. ``None`` for a machine, which
+    is no person. An agent's relayed message is not the person's own, so its caller
+    asks for none.
     """
-    if principal.machine or channel_of(metadata) is None:
+    if principal.machine:
         return None
     user = await ThreadIdentity(login).user()
     return None if user is None else str(user.id)

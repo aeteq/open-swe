@@ -7,6 +7,7 @@ from deepagents.backends import FilesystemBackend
 from deepagents.backends.protocol import FileUploadResponse
 from fastapi import HTTPException
 
+from openswe.skill_store.routes import api_list_organization_skills
 from openswe.skill_store.store import (
     HubSkills,
     SkillCreate,
@@ -22,6 +23,7 @@ from openswe.users import User
 
 @pytest.fixture
 def hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.delenv("ROBIN_ORG_SKILLS_HUB_PREFIX", raising=False)
     monkeypatch.delenv("ROBIN_SKILLS_HUB_PREFIX", raising=False)
     monkeypatch.setenv("OPENSWE_ENV", "production")
     monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
@@ -59,13 +61,23 @@ async def test_skill_crud_is_scoped_to_its_owner_and_preserves_support_files(
     async with HubSkills.open() as skills:
         await skills.save(body, create=True)
     assert (hub / "robin-skills" / "review" / "SKILL.md").is_file()
-    # Staging shares production's workspace but never its skills.
+    assert (await api_list_organization_skills(limit=100, cursor=None))["read_only"] is False
     monkeypatch.setenv("OPENSWE_ENV", "staging")
     async with HubSkills.open() as skills:
-        with pytest.raises(HTTPException) as caught:
+        assert await skills.get("review") is None
+    monkeypatch.setenv("ROBIN_ORG_SKILLS_HUB_PREFIX", "robin-skills")
+    assert (await api_list_organization_skills(limit=100, cursor=None))["read_only"] is True
+    async with HubSkills.open() as skills:
+        assert (await skills.get("review"))["description"] == "Review changes"
+        with pytest.raises(HTTPException) as edit:
+            await skills.save(body.model_copy(update={"description": "Changed"}), create=False)
+        assert edit.value.status_code == 403
+        with pytest.raises(HTTPException) as delete:
             await skills.delete("review")
-    assert caught.value.status_code == 404
-    assert (hub / "robin-skills" / "review" / "SKILL.md").is_file()
+        assert delete.value.status_code == 403
+        assert (await skills.get("review"))["description"] == "Review changes"
+    await create_skill("owner", body, user=owner)
+    assert (hub / f"robin-skills-staging-user-{owner.id}" / "review" / "SKILL.md").is_file()
 
 
 async def test_skill_files_are_written_beside_skill_md_and_stay_inside_its_folder(
@@ -204,3 +216,47 @@ async def test_personal_skills_require_saved_private_owner_every_run(
         metadata["visibility"] = "public"
         resumed = await RunSkillStores.for_run({"configurable": config})
         assert (await resumed.listed()).personal_repo is None
+
+
+async def test_creator_input_automation_can_read_its_owners_skills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openswe.run_auth import RunAuth
+    from openswe.run_config import RunConfig
+    from openswe.skill_store.run_skills import RunSkillStores
+
+    owner = UUID(int=2)
+    cfg = RunConfig(
+        thread_id="automation",
+        source="schedule",
+        schedule_id="schedule",
+        invocation_id="kickoff",
+        automation_invocation_id="kickoff",
+        user_id=str(owner),
+    )
+    config = {"configurable": cfg.dump()}
+    metadata = {
+        "visibility": "private",
+        "owner_type": "user",
+        "source": "schedule",
+        "schedule_id": "schedule",
+        "owner_user_id": str(owner),
+        "automation_creator_user_id": str(owner),
+        "automation_input": "creator",
+    }
+    monkeypatch.setattr(
+        "openswe.skill_store.run_skills.read_thread", AsyncMock(return_value={"metadata": metadata})
+    )
+    auth = RunAuth.of(cfg, thread=metadata, run_metadata={"acting_user_id": str(owner)})
+    assert (await (await RunSkillStores.for_run(config)).listed()).personal_repo is None
+    with RunAuth.bind(auth):
+        assert (
+            await (await RunSkillStores.for_run(config)).listed()
+        ).personal_repo == HubSkills.repo(owner)
+        follow_up = {"configurable": {**cfg.dump(), "invocation_id": "follow-up"}}
+        assert (await (await RunSkillStores.for_run(follow_up)).listed()).personal_repo is None
+        metadata["automation_has_attached_skill"] = True
+        assert (await (await RunSkillStores.for_run(config)).listed()).personal_repo is None
+        metadata.pop("automation_has_attached_skill")
+        metadata.pop("automation_input")
+        assert (await (await RunSkillStores.for_run(config)).listed()).personal_repo is None

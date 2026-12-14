@@ -22,6 +22,10 @@ class FailedValidation(InvalidValidation):
     pass
 
 
+class OutdatedWorkflowRun(InvalidValidation):
+    """The dispatched run started from a newer main than its request named, so it tested nothing."""
+
+
 class CandidateValidation:
     def __init__(
         self, queue: MergeQueue, repo: RepoClient, policy: QueuePolicy, dispatcher: DispatchGateway
@@ -162,13 +166,14 @@ class ValidationEvidence:
             or run.repository != request.repository
             or run.head_repository != request.repository
             or run.head_branch != "main"
-            or run.head_sha != request.workflow_sha
             or run.path.split("@", 1)[0] != f".github/workflows/{WORKFLOW}"
             or run.event != "workflow_dispatch"
             or run.display_title != request.title
             or run.run_attempt != run_attempt
         ):
             raise InvalidValidation("Workflow identity does not match the validation request")
+        if run.head_sha != request.workflow_sha:
+            raise OutdatedWorkflowRun("Workflow ran on a newer main than the validation request")
 
     async def _collect_evidence(
         self, request: ValidationRequest, run_id: int, run_attempt: int
@@ -208,6 +213,9 @@ class ValidationEvidence:
             "run_attempt": run_attempt,
             "tested_sha": request.candidate_sha,
         }
-        if await self.repo.artifact_json(artifact.id, "result.json") != expected:
+        result = await self.repo.artifact_json(artifact.id, "result.json")
+        if request.coverage_source_attempt_id is not None and not result.pop("exempt_suites", None):
+            raise InvalidValidation("Missing coverage dispatch evidence")
+        if result != expected:
             raise InvalidValidation("Validation artifact does not match the candidate and attempt")
         return {**expected, "artifact_id": artifact.id, "job_ids": [job.id for job in jobs]}

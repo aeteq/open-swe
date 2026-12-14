@@ -9,7 +9,8 @@ reference ``users.id`` instead of a provider-specific handle.
 """
 
 import logging
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Awaitable, Collection, Iterable, Mapping
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Literal, Self
@@ -44,7 +45,11 @@ from openswe.users.authorization import (
     UnauthorizedUser,
     is_authorized_github_login,
 )
-from openswe.users.preferences import UserPreferences, UserPreferencesPatch
+from openswe.users.preferences import (
+    InvalidPersonalListeningChannel,
+    UserPreferences,
+    UserPreferencesPatch,
+)
 from openswe.users.shared_reads import SharedUserReads
 from openswe.utils import ttl_cache
 from openswe.utils.json_types import JsonObject
@@ -129,6 +134,13 @@ class User(Base):
         return int(external_id) if external_id.isdigit() else None
 
     @property
+    def langsmith_user_id(self) -> str:
+        """The LangSmith user id of the one LangSmith account linked, or ``""`` without
+        exactly one."""
+        ids = [item.external_id for item in self.identities if item.provider == "langsmith"]
+        return ids[0] if len(ids) == 1 else ""
+
+    @property
     def slack_user_id(self) -> str:
         return self._identity_field("slack", "external_id")
 
@@ -197,12 +209,27 @@ class User(Base):
     async def get(cls, user_id: UUID, *, session: AsyncSession | None = None) -> Self | None:
         if session is None:
             # A caller's own transaction may hold writes the shared reads haven't seen.
-            return await SharedUserReads.read(("id", user_id), lambda: cls._get(user_id))
+            return await SharedUserReads.read(
+                ("id", user_id), lambda: cls._shared(cls._get(user_id))
+            )
         return await cls._get(user_id, session=session)
 
     @classmethod
+    async def _shared(cls, read: Awaitable[Self | None]) -> Self | None:
+        """``read``'s person, also shared as what a lookup of their id or of any of their
+        identities reads. Not by login: two people may have held one login."""
+        read_at = SharedUserReads.version()
+        user = await read
+        if user is not None:
+            SharedUserReads.seed(("id", user.id), user, read_at=read_at)
+            for identity in user.identities:
+                key = ("identity", identity.provider, identity.external_id)
+                SharedUserReads.seed(key, user, read_at=read_at)
+        return user
+
+    @classmethod
     async def _get(cls, user_id: UUID, *, session: AsyncSession | None = None) -> Self | None:
-        async with postgres.session(session) as session:
+        async with postgres.read_session(session) as session:
             return await cls._load(session, user_id)
 
     @classmethod
@@ -368,21 +395,53 @@ class User(Base):
         if not self.github_login:
             return False
         key = f"github-repository-read:{self.id}:{repository.lower()}"
+        hit, cached_value = ttl_cache.get_cached(key)
+        if hit:
+            return bool(cached_value)
+        remaining = await self._cached_repo_remaining_seconds(repository)
+        if remaining is not None:
+            ttl_cache.set_cached(key, True, remaining)
+            return True
         readable = await ttl_cache.cached(
             key,
             ACCESS_FRESH_MS / 1000,
-            lambda: self._reads_repository(repository),
+            lambda: self.can_read_repository_now(repository),
             serve_stale=False,
         )
         if not readable:
             ttl_cache.invalidate(key)
         return readable
 
-    async def _reads_repository(self, repository: str) -> bool:
+    async def _cached_repo_remaining_seconds(self, repository: str) -> float | None:
+        from openswe.github import repo_cache
+        from openswe.github.repos import ACCESS_FRESH_MS
+
+        if not self.github_login or ACCESS_FRESH_MS <= 0:
+            return None
+        cached = await repo_cache.read_cached_repos(self.github_login)
+        if cached is None or cached[1] >= ACCESS_FRESH_MS:
+            return None
+        repositories = cached[0].get("repositories")
+        if not isinstance(repositories, list):
+            return None
+        target = repository.lower()
+        if any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("full_name"), str)
+            and entry["full_name"].lower() == target
+            for entry in repositories
+        ):
+            return (ACCESS_FRESH_MS - cached[1]) / 1000
+        return None
+
+    async def can_read_repository_now(self, repository: str) -> bool:
+        """Check repository access with GitHub rather than trusting a cached grant."""
         from fastapi import HTTPException
 
         from openswe.dashboard.repo_access import require_repo_access_for_user
 
+        if not self.github_login:
+            return False
         try:
             await require_repo_access_for_user(self.github_login, repository)
         except HTTPException as exc:
@@ -419,6 +478,17 @@ class User(Base):
         return user is not None and user.typed_preferences.concierge_mode
 
     @classmethod
+    async def personally_listens_in(cls, slack_user_id: str, channel_id: str) -> bool:
+        if not slack_user_id or not channel_id:
+            return False
+        user = await cls.for_identity("slack", slack_user_id)
+        return (
+            user is not None
+            and user.slack_user_id == slack_user_id
+            and user.typed_preferences.personal_listening_channel_id == channel_id
+        )
+
+    @classmethod
     async def update_preferences(
         cls, login: str, patch: UserPreferencesPatch
     ) -> UserPreferences | None:
@@ -447,7 +517,10 @@ class User(Base):
     ) -> UserPreferences:
         """Persist a typed patch without replacing unrelated saved preferences."""
         from openswe.audit_logs.context import current_audit_log
+        from openswe.ui_invalidations.topics import Topic
 
+        if channel_id := patch.personal_listening_channel_id:
+            await self.validate_personal_listening_channel(channel_id)
         changes = patch.model_dump(exclude_none=True)
         if not changes:
             return self.typed_preferences
@@ -477,7 +550,32 @@ class User(Base):
                     session,
                     partial(entry.record_personal_flags, self.id, before or {}, stored or {}),
                 )
+            if "default_thread_model" in changes or "default_thread_effort" in changes:
+                await Topic.PROFILE.invalidate(session, key=str(self.id))
         return UserPreferences.model_validate(stored or {})
+
+    async def validate_personal_listening_channel(self, channel_id: str) -> None:
+        from openswe.slack.channels import SlackChannel
+        from openswe.slack.http import SLACK_REQUEST_ERRORS
+
+        if not self.slack_user_id:
+            raise InvalidPersonalListeningChannel(
+                "Connect Slack before choosing a listening channel"
+            )
+        try:
+            async with aclosing(
+                SlackChannel.personal_listening_channels(self.slack_user_id)
+            ) as channels:
+                async for channel in channels:
+                    if channel.id == channel_id:
+                        return
+        except SLACK_REQUEST_ERRORS as exc:
+            raise InvalidPersonalListeningChannel(
+                "Couldn't verify the channel with Slack. Try again."
+            ) from exc
+        raise InvalidPersonalListeningChannel(
+            "Choose an internal Slack channel you created and that you and Robin have both joined"
+        )
 
     @classmethod
     async def known_logins(cls, logins: Iterable[str]) -> frozenset[str]:
@@ -566,7 +664,7 @@ class User(Base):
         if session is None:
             return await SharedUserReads.read(
                 ("identity", provider, external_id),
-                lambda: cls._for_identity(provider, external_id),
+                lambda: cls._shared(cls._for_identity(provider, external_id)),
             )
         return await cls._for_identity(provider, external_id, session=session)
 
@@ -574,7 +672,7 @@ class User(Base):
     async def _for_identity(
         cls, provider: Provider, external_id: str, *, session: AsyncSession | None = None
     ) -> Self | None:
-        async with postgres.session(session) as session:
+        async with postgres.read_session(session) as session:
             return await session.scalar(
                 cls._with_identities(select(cls))
                 .join(cls.identities)
@@ -654,7 +752,8 @@ class User(Base):
             return await cls.get(user_id, session=session) if user_id is not None else None
         if session is None:
             return await SharedUserReads.read(
-                ("login", provider, login.lower()), lambda: cls._for_login(provider, login)
+                ("login", provider, login.lower()),
+                lambda: cls._shared(cls._for_login(provider, login)),
             )
         return await cls._for_login(provider, login, session=session)
 
@@ -662,7 +761,7 @@ class User(Base):
     async def _for_login(
         cls, provider: Provider, login: str, *, session: AsyncSession | None = None
     ) -> Self | None:
-        async with postgres.session(session) as session:
+        async with postgres.read_session(session) as session:
             return await session.scalar(
                 cls._with_identities(select(cls))
                 .join(cls.identities)

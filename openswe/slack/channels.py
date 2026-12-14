@@ -10,7 +10,7 @@ asked again; ``listed`` marks the live channels the bot can see, kept current by
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Self
 
@@ -174,6 +174,41 @@ class SlackChannel(Base):
         async with postgres.session() as session:
             rows = await session.scalars(select(cls).where(cls.listed).order_by(cls.name, cls.id))
             return list(rows)
+
+    @classmethod
+    async def personal_listening_channels(cls, slack_user_id: str) -> AsyncGenerator[Self]:
+        """Internal channels created by the person that they and Robin both belong to."""
+        if not slack_user_id:
+            return
+        async with SlackClient.bot() as client:
+            owned_ids: set[str] = set()
+            async for page in cls._pages(
+                lambda cursor: client.users_conversations(
+                    user=slack_user_id,
+                    types=_CHANNEL_TYPES,
+                    exclude_archived=True,
+                    limit=200,
+                    cursor=cursor,
+                )
+            ):
+                for payload in page:
+                    channel_id = payload.get("id")
+                    if isinstance(channel_id, str) and payload.get("creator") == slack_user_id:
+                        owned_ids.add(channel_id)
+            if not owned_ids:
+                return
+            async for page in cls._pages(
+                lambda cursor: client.users_conversations(
+                    types=_CHANNEL_TYPES, exclude_archived=True, limit=_PAGE_SIZE, cursor=cursor
+                )
+            ):
+                for payload in page:
+                    row = cls.from_payload({**payload, "is_member": True})
+                    if row is not None and row.id in owned_ids and row.listed and row.can_listen:
+                        owned_ids.remove(row.id)
+                        yield row
+                if not owned_ids:
+                    return
 
     @classmethod
     async def search_directory(cls, query: str, limit: int = 10) -> list[Self]:
@@ -373,6 +408,23 @@ class SlackChannel(Base):
         return dict(channel.payload) if channel is not None else None
 
     @classmethod
+    async def has_member(cls, channel_id: str, slack_user_id: str) -> bool:
+        """Whether ``slack_user_id`` is in the channel, by Slack's ``conversations.members``."""
+        cursor: str | None = None
+        async with SlackClient.bot() as client:
+            while True:
+                data = await client.conversations_members(
+                    channel=channel_id, limit=200, cursor=cursor
+                )
+                members = data.get("members")
+                if isinstance(members, list) and slack_user_id in members:
+                    return True
+                metadata = data.get("response_metadata")
+                cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
+                if not isinstance(cursor, str) or not cursor:
+                    return False
+
+    @classmethod
     async def context_for(cls, channel_id: str, *, use_cache: bool = True) -> SlackChannelContext:
         """One channel's context, empty but for its id when the channel is unreadable."""
         try:
@@ -457,16 +509,25 @@ class SlackChannel(Base):
             self.id, text, unfurl_links=False, unfurl_media=False, blocks=blocks
         )
 
-    async def messages(self, limit: int = 30) -> list[SlackMessage]:
+    def is_dm_with(self, slack_user_id: str) -> bool:
+        """Whether Slack reports this as the bot's one-to-one DM with ``slack_user_id``."""
+        return (
+            bool(slack_user_id)
+            and self.payload.get("is_im") is True
+            and self.payload.get("user") == slack_user_id
+        )
+
+    async def messages(self, limit: int = 30, *, dm_with: str = "") -> list[SlackMessage]:
         """The most recent top-level messages, oldest first.
 
         Empty when the channel may not be read this way, when the fetch failed,
         and when the channel is simply quiet; a caller that has to tell those
         apart checks ``public`` first. Thread replies are not in channel history,
         so a message that has any carries its ``reply_count`` and ``thread_ts``
-        for ``slack_read_thread_messages`` to follow.
+        for ``slack_read_thread_messages`` to follow. ``dm_with`` also allows the
+        bot's one-to-one DM with that Slack user, for a run that person started there.
         """
-        if not self.public:
+        if not (self.public or (dm_with and self.is_dm_with(dm_with))):
             logger.info(
                 "Refused to read history for a non-public Slack channel",
                 extra={"slack_channel": self.id},

@@ -32,6 +32,7 @@ class LocalAccessHarness {
   offered: (string | null)[] = [];
   allow = false;
   choice: "deny" | "once" | "grant" | null = null;
+  mode: "ask" | "auto" | "full" = "ask";
   /** A thread whose approvals wait until `release` is called. */
   holdThread: string | null = null;
   release: () => void = () => {};
@@ -43,6 +44,7 @@ class LocalAccessHarness {
     this.bridge = new LocalAccessBridge({
       send: this.send,
       env: () => (home ? { ...process.env, HOME: home } : process.env),
+      mode: () => this.mode,
       approve: async ({
         threadId,
         threadTitle,
@@ -469,9 +471,67 @@ test("only a decision by id settles a request; an abort denies it", async () => 
   assert.equal(await decided, "grant");
   aborted.abort();
   assert.equal(await expiring, "deny");
+  assert.equal(
+    await queue.request(
+      request,
+      AbortSignal.abort(new DOMException("timed out", "TimeoutError")),
+    ),
+    "expired",
+  );
   assert.equal(queue.list().length, 0);
   assert.equal(queue.decide(first.id, "once"), false);
   assert.ok(changes >= 4);
+});
+
+test("mid-wait approval expiry reports expired while explicit deny reports denied", async () => {
+  const root = await mkdtemp(join(tmpdir(), "robin-local-expiry-"));
+  const target = join(root, "file.txt");
+  await writeFile(target, "original");
+  const harness = new LocalAccessHarness(root);
+  let onQueued: (() => void) | null = null;
+  const queue = new ApprovalQueue(() => onQueued?.());
+  harness.bridge = new LocalAccessBridge({
+    send: harness.send,
+    env: () => ({ ...process.env, HOME: root }),
+    approve: (request, signal) => queue.request(request, signal),
+    log: () => {},
+  });
+  await harness.bridge.ensure();
+  try {
+    const expired = await harness.action("local_action", {
+      thread_id: "t1",
+      operation: "write",
+      path: target,
+      content: "timed out",
+      expires_at: Date.now() / 1000 + 0.05,
+    });
+    assert.equal(expired.error, "Local action expired");
+    assert.equal(queue.list().length, 0);
+    assert.equal(await readFile(target, "utf8"), "original");
+
+    const queued = new Promise<void>((resolve) => {
+      onQueued = () => {
+        if (queue.list("t1").length > 0) {
+          onQueued = null;
+          resolve();
+        }
+      };
+    });
+    const pendingDeny = harness.action("local_action", {
+      thread_id: "t1",
+      operation: "write",
+      path: target,
+      content: "denied",
+    });
+    await queued;
+    const [pending] = queue.list("t1");
+    assert.equal(queue.decide(pending.id, "deny"), true);
+    assert.equal((await pendingDeny).error, "Local action denied");
+    assert.equal(await readFile(target, "utf8"), "original");
+  } finally {
+    await harness.bridge.close();
+    await rm(root, { recursive: true });
+  }
 });
 
 test("a thread waiting on approval doesn't hold another thread's actions", async () => {
@@ -498,5 +558,126 @@ test("a thread waiting on approval doesn't hold another thread's actions", async
   } finally {
     await harness.bridge.close();
     await rm(home, { recursive: true });
+  }
+});
+
+const { LocalAccessModePreference } = require("../build/local-access-mode.cjs");
+
+test("auto mode approves classifier-cleared non-credential actions; full mode approves all without asking", async () => {
+  const home = await mkdtemp(join(tmpdir(), "robin-local-modes-"));
+  const harness = new LocalAccessHarness(home);
+  await mkdir(join(home, ".config/gh"), { recursive: true });
+  await writeFile(join(home, "note.txt"), "hello");
+  await writeFile(join(home, ".env"), "SECRET=1");
+  await writeFile(join(home, ".config/gh/hosts.yml"), "oauth_token: gho_test");
+  await harness.bridge.ensure();
+  try {
+    harness.mode = "auto";
+    // Classifier-reviewed writes run without asking.
+    const clearedWrite = await harness.action("local_action", {
+      thread_id: "t1",
+      cleared: true,
+      operation: "write",
+      path: "~/note.txt",
+      content: "updated",
+    });
+    assert.equal(clearedWrite.result.written, true);
+    assert.equal(harness.approvals.length, 0);
+
+    // Unreviewed reads outside a granted folder, flagged actions, and credentials still ask.
+    for (const params of [
+      { thread_id: "t1", cleared: true, operation: "read", path: "~/note.txt" },
+      {
+        thread_id: "t1",
+        cleared: false,
+        concern: "destructive",
+        operation: "write",
+        path: "~/note.txt",
+        content: "bad",
+      },
+      {
+        thread_id: "t1",
+        cleared: true,
+        operation: "write",
+        path: "~/.env",
+        content: "X=1",
+      },
+      {
+        thread_id: "t1",
+        cleared: true,
+        operation: "import",
+        path: "~/.config/gh/hosts.yml",
+      },
+    ]) {
+      const denied = await harness.action("local_action", params);
+      assert.match(denied.error, /denied/);
+    }
+    assert.equal(harness.approvals.length, 4);
+
+    harness.mode = "full";
+    const fullFlagged = await harness.action("local_action", {
+      thread_id: "t1",
+      cleared: false,
+      concern: "destructive",
+      operation: "read",
+      path: "~/note.txt",
+    });
+    const fullCred = await harness.action("local_action", {
+      thread_id: "t1",
+      cleared: true,
+      operation: "read",
+      path: "~/.config/gh/hosts.yml",
+    });
+    assert.equal(fullFlagged.result.content, "updated");
+    assert.equal(fullCred.result.content, "oauth_token: gho_test");
+    assert.equal(harness.approvals.length, 4);
+  } finally {
+    await harness.bridge.close();
+    await rm(home, { recursive: true });
+  }
+});
+
+test("local access mode defaults to ask, confirms widening natively, and persists across reloads", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "robin-local-mode-pref-"));
+  const filename = join(dir, "local-access-mode.json");
+  let prompts = 0;
+  let confirmResponse = 0;
+  const dialog = {
+    showMessageBox: async () => {
+      prompts += 1;
+      return { response: confirmResponse, checkboxChecked: false };
+    },
+  };
+  try {
+    const pref = new LocalAccessModePreference(filename);
+    assert.equal(pref.current, "ask");
+
+    // Cancelled widening keeps the previous mode.
+    assert.equal(await pref.choose("full", null, dialog, "Robin"), "ask");
+    assert.equal(prompts, 1);
+
+    // Confirmed widening persists across reloads.
+    confirmResponse = 1;
+    assert.equal(await pref.choose("full", null, dialog, "Robin"), "full");
+    assert.equal(prompts, 2);
+    assert.equal(new LocalAccessModePreference(filename).current, "full");
+
+    // Narrowing requires no confirmation dialog.
+    assert.equal(await pref.choose("ask", null, dialog, "Robin"), "ask");
+    assert.equal(prompts, 2);
+
+    // Failed persistence leaves both in-memory and saved state unchanged.
+    await rm(dir, { recursive: true });
+    await assert.rejects(() => pref.choose("full", null, dialog, "Robin"));
+    assert.equal(pref.current, "ask");
+    await mkdir(dir, { recursive: true });
+
+    // Legacy files with enabled: true preserve their mode; enabled: false stays ask.
+    await writeFile(filename, JSON.stringify({ enabled: true, mode: "auto" }));
+    assert.equal(new LocalAccessModePreference(filename).current, "auto");
+    await writeFile(filename, JSON.stringify({ enabled: false, mode: "full" }));
+    assert.equal(new LocalAccessModePreference(filename).current, "ask");
+  } finally {
+    await rm(dir, { recursive: true });
   }
 });

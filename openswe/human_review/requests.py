@@ -14,6 +14,7 @@ unique index enforces that. A participant is a ``users.id``, never a GitHub or S
 handle.
 """
 
+import re
 from collections import Counter
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, Self, TypedDict
 from uuid import UUID, uuid7
 
+from markdown_it import MarkdownIt
 from pydantic import JsonValue
 from sqlalchemy import (
     BigInteger,
@@ -57,6 +59,11 @@ from openswe.users import User
 from openswe.utils.json_types import JsonObject
 from openswe.webhooks.event_log import EventLog, EventRefs
 
+
+class PostedReviewChangedError(Exception):
+    """The watched Slack post stopped being the active request before replacement."""
+
+
 RequestKind = Literal["expedited", "standard", "posted"]
 RequestState = Literal["open", "merged", "rejected", "superseded", "cancelled"]
 # ``approve`` and ``reject`` are Slack votes on an expedited card; ``review`` is a
@@ -66,6 +73,15 @@ RequestState = Literal["open", "merged", "rejected", "superseded", "cancelled"]
 ParticipantDecision = Literal["approve", "reject", "review", "picked", "expired"]
 SUPPLEMENTARY_REVIEWS_KEY = "supplementary_reviews"
 AUTO_ASSIGN_ASKED = "auto_assign_asked"
+
+_PR_MARKDOWN = MarkdownIt("commonmark", {"html": True})
+_LINEAR_ISSUE_URL = re.compile(
+    r"(?<![\w/:@.?=&%#-])https://linear\.app/"
+    r"(?:(?P<workspace>[a-zA-Z0-9-]{1,80})/)?issue/"
+    r"(?P<issue>[A-Z][A-Z0-9]{0,31}-[0-9]{1,16})"
+    r"(?:/[a-zA-Z0-9_-]+)?/?(?:[?#][^\s<>]*)?"
+    r"(?=$|[\s),;!\]>]|[.:](?=$|[\s)\]>]))"
+)
 
 
 class ChannelChoice(TypedDict):
@@ -212,6 +228,15 @@ class HumanReviewRequest(Base):
         """People Open SWE asked to review who have not accepted yet."""
         return [p for p in self.participants if p.decision == "picked"]
 
+    def snoozed_until(self, user_id: UUID) -> datetime | None:
+        value = self.run_config.get(f"review_snoozed:{user_id}")
+        if not isinstance(value, str):
+            return None
+        until = datetime.fromisoformat(value)
+        if until.tzinfo is None:
+            raise ValueError("Review snooze deadline must include a timezone")
+        return until
+
     @property
     def auto_assign_asked(self) -> bool:
         """Someone asked Open SWE to find this request a reviewer."""
@@ -222,6 +247,39 @@ class HumanReviewRequest(Base):
         if self.requested_by is not None:
             return self.requested_by.github_login
         return RunConfig.parse(self.run_config).github_login or ""
+
+    def slack_pr_link(self) -> str:
+        pr = self.pull_request
+        link = f"<{pr.url}|{pr.label}>"
+        if "https://linear.app/" not in pr.body:
+            return link
+        issues: dict[tuple[str, str], str] = {}
+        for block in _PR_MARKDOWN.parse(pr.body):
+            in_link = False
+            for token in block.children or []:
+                if token.type == "link_close":
+                    in_link = False
+                    continue
+                if token.type == "link_open":
+                    in_link = True
+                    match = _LINEAR_ISSUE_URL.fullmatch(str(token.attrGet("href") or ""))
+                    matches = (match,) if match else ()
+                elif token.type == "text" and not in_link:
+                    matches = tuple(_LINEAR_ISSUE_URL.finditer(token.content))
+                else:
+                    continue
+                for match in matches:
+                    workspace, issue = match.group("workspace", "issue")
+                    path = f"{workspace}/" if workspace else ""
+                    issues.setdefault(
+                        ((workspace or "").lower(), issue),
+                        f"<https://linear.app/{path}issue/{issue}|{issue}>",
+                    )
+        if not issues:
+            return link
+        tickets = ", ".join(list(issues.values())[:3])
+        overflow = f" +{len(issues) - 3} more in PR" if len(issues) > 3 else ""
+        return f"{link}  ·  Linear: {tickets}{overflow}"
 
     async def author_mention(self) -> str:
         pr = self.pull_request
@@ -307,7 +365,10 @@ class HumanReviewRequest(Base):
         return owner == thread_id
 
     async def card_url(self) -> str:
-        """Link to the card even when Slack's permalink lookup is unavailable."""
+        """Link to Robin's review card, if posted."""
+        return await self._slack_message_url() if self.has_card else ""
+
+    async def _slack_message_url(self) -> str:
         from openswe.slack.client import get_slack_permalink
         from openswe.slack.links import SlackLink
 
@@ -320,11 +381,11 @@ class HumanReviewRequest(Base):
         return SlackLink(channel, timestamp, self.slack_thread_ts).url
 
     async def permalink(self, viewer: User | None = None) -> str:
-        """Where ``viewer`` can open the request in Slack: its card, else the author's own confirmation DM."""
+        """Link to the card, watched post, or the author's own confirmation DM."""
         from openswe.slack.links import SlackLink
 
         if self.slack_channel_id and self.slack_message_ts:
-            return await self.card_url()
+            return await self._slack_message_url()
         channel, timestamp = self.slack_dm_channel_id, self.slack_dm_message_ts
         if (
             viewer is None
@@ -453,6 +514,21 @@ class HumanReviewRequest(Base):
             return list(rows)
 
     @classmethod
+    async def open_pull_requests_before(
+        cls, before: datetime, *, kinds: tuple[RequestKind, ...]
+    ) -> list[tuple[str, str, int]]:
+        """PRs with an open request older than ``before``, oldest first."""
+        async with postgres.session() as session:
+            rows = await session.execute(
+                select(PullRequest.owner, PullRequest.repo, PullRequest.number)
+                .join(cls.pull_request)
+                .where(cls.kind.in_(kinds), cls.state == "open", cls.created_at < before)
+                .group_by(PullRequest.id)
+                .order_by(func.min(cls.created_at))
+            )
+            return [tuple(row) for row in rows]
+
+    @classmethod
     async def superseded_on_slack(cls, pull_request_id: UUID) -> list[Self]:
         """Superseded cards for a pull request whose Slack message is still up."""
         async with postgres.session() as session:
@@ -533,6 +609,21 @@ class HumanReviewRequest(Base):
                 await row.invalidate(session)
         if row is not None and before is not None:
             await row.log_changes(before)
+
+    @classmethod
+    @asynccontextmanager
+    async def reviewer_pick_turn(cls) -> AsyncIterator[bool]:
+        """Whether this caller may pick a reviewer now, so each pick counts the previous one's load."""
+        async with postgres.session() as session:
+            yield bool(
+                await session.scalar(
+                    select(
+                        func.pg_try_advisory_xact_lock(
+                            func.hashtextextended("human-review:reviewer-pick", 0)
+                        )
+                    )
+                )
+            )
 
     @classmethod
     async def open_review_counts(
@@ -717,12 +808,37 @@ class HumanReviewRequest(Base):
             session, key=PullRequestKey.of(pr.owner, pr.repo, pr.number)
         )
 
-    async def save(self) -> Self:
+    async def save(self, *, replacing_posted: Self | None = None) -> Self:
         cls = type(self)
         # A request never stored has nothing to compare against, so skip reading it back.
         previous = None if inspect(self).transient else await cls.get(self.id)
         before = previous.event_state() if previous is not None else None
+        displaced = None
+        displaced_before = None
         async with postgres.session() as session:
+            if replacing_posted is not None:
+                displaced = await session.scalar(
+                    select(cls)
+                    .options(selectinload(cls.participants))
+                    .where(
+                        cls.id == replacing_posted.id,
+                        cls.pull_request_id == self.pull_request_id,
+                        cls.kind == "posted",
+                        cls.state == "open",
+                    )
+                    .with_for_update(of=cls)
+                )
+                if displaced is None:
+                    raise PostedReviewChangedError
+                if SUPPLEMENTARY_REVIEWS_KEY in displaced.run_config:
+                    self.run_config = {
+                        **self.run_config,
+                        SUPPLEMENTARY_REVIEWS_KEY: displaced.run_config[SUPPLEMENTARY_REVIEWS_KEY],
+                    }
+                displaced_before = displaced.event_state()
+                displaced.state = "superseded"
+                displaced.detail = "replaced by a standard review"
+                await session.flush()  # Free the unique open-request slot before inserting.
             session.add(self)
             await session.flush()
             stored = await session.scalar(
@@ -734,6 +850,9 @@ class HumanReviewRequest(Base):
                 await stored.invalidate(session)
         if stored is None:
             raise RuntimeError(f"human review request {self.id} vanished during save")
+        if displaced is not None and displaced_before is not None:
+            displaced.pull_request = stored.pull_request
+            await displaced.log_changes(displaced_before)
         if before is None:
             await stored.log_event("request.created", snapshot=stored.event_state())
         else:

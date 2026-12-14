@@ -26,12 +26,24 @@ from openswe.merge_queue.dispatch import (
     WorkflowPolicyMismatch,
 )
 from openswe.merge_queue.models import Batch, Lease
-from openswe.merge_queue.runtime import JOB_KIND, QueueJob
-from openswe.merge_queue.store import LeaseLost, MergeQueue, NativeSelection, NativeWork
-from openswe.merge_queue.validation import FailedValidation, InvalidValidation, ValidationEvidence
+from openswe.merge_queue.runtime import JOB_KIND, ConflictSource, QueueJob
+from openswe.merge_queue.store import (
+    LeaseLost,
+    MergeQueue,
+    NativeSelection,
+    NativeWork,
+)
+from openswe.merge_queue.validation import (
+    FailedValidation,
+    InvalidValidation,
+    OutdatedWorkflowRun,
+    ValidationEvidence,
+)
 from openswe.merge_queue.validation_contract import WORKFLOW
 
 logger = logging.getLogger(__name__)
+_SQUASH_WARMUP_SECONDS = 60
+_RECONCILE_LEASE = timedelta(seconds=60)
 
 
 class NativeRules(BaseModel):
@@ -56,8 +68,19 @@ class NativeQueueRuntime:
         self.queue_id, self.repository_id, self.open_repo = queue_id, repository_id, open_repo
         self.config, self.dispatcher = config, dispatcher
 
-    async def _snapshot(self, repo: RepoClient, queue: MergeQueue) -> NativeQueueSnapshot:
-        return await repo.native_queue(queue.target_branch, squash_timeout=5)
+    async def _snapshot(
+        self, repo: RepoClient, queue: MergeQueue, *, proof_prefix: int | None = None
+    ) -> NativeQueueSnapshot:
+        return await repo.native_queue(
+            queue.target_branch,
+            squash_timeout=5,
+            proof_prefix=proof_prefix,
+            include_enqueue_events=bool(
+                self.config
+                and self.config.recovery
+                and self.config.recovery.repairs_conflicts(self.config.repository)
+            ),
+        )
 
     async def _timeout(self, repo: RepoClient, policy: QueuePolicy | None = None) -> int:
         config = self.config
@@ -144,6 +167,7 @@ class NativeQueueRuntime:
                 repo, snapshot, previous, main_advance
             ),
             recovery_enabled=config.recovery is not None,
+            allow_test_exceptions=config.allow_test_exceptions,
         )
         if work is None:
             return
@@ -159,6 +183,8 @@ class NativeQueueRuntime:
                     lease,
                 )
             await queue.renew(lease, timedelta(seconds=60))
+            if not work.rerun:
+                await queue.record_native_dispatch(work, lease)
             try:
                 # The saved intent authorizes tests, not merging. Do not hold database
                 # locks during dispatch; publication below rechecks current authority.
@@ -184,6 +210,12 @@ class NativeQueueRuntime:
                 if work.rerun:
                     await queue.abandon_rerun(work, lease)
                     return
+                if (
+                    work.request.coverage_source_attempt_id is not None
+                    and exc.status in {422, 503}
+                    and await queue.fallback_to_full_validation(work, lease, status=exc.status)
+                ):
+                    return
                 if exc.status == 409 and await self._discard_outdated_dispatch(
                     queue, repo, work, lease
                 ):
@@ -206,13 +238,17 @@ class NativeQueueRuntime:
                     acceptance=work.acceptance,
                 )
             return
-        await self._reconcile_checks(queue, repo, lease, attempt_id=work.attempt.id)
         run_id = work.run_id
-        if work.attempt.state == "running":
+        newly_verified = work.attempt.state == "running"
+        if newly_verified:
             evidence = ValidationEvidence(repo)
             try:
                 run_id = await evidence.find_run(work.request, work.attempt.created_at, run_id)
                 if run_id is None:
+                    if await queue.retire_missing_native_run(work, lease):
+                        await QueueJob(
+                            queue_id=queue.id, routing_id=queue.bound_routing_id
+                        ).retry_soon()
                     return
                 run = await evidence.verified_run(
                     work.request, run_id, run_attempt=work.run_attempt
@@ -221,12 +257,24 @@ class NativeQueueRuntime:
                 result = await evidence.result(work.request, run, run_attempt=work.run_attempt)
                 if result is None:
                     return
+            except OutdatedWorkflowRun as exc:
+                if await self._discard_outdated_dispatch(queue, repo, work, lease, dispatched=True):
+                    return
+                await queue.finish_native_validation(
+                    work, {"error": str(exc)}, lease, succeeded=False
+                )
+                return
             except InvalidValidation as exc:
                 await queue.finish_native_validation(
                     work,
                     {
                         "error": str(exc),
-                        **({"rerunnable": True} if isinstance(exc, FailedValidation) else {}),
+                        **(
+                            {"rerunnable": True}
+                            if isinstance(exc, FailedValidation)
+                            and work.request.coverage_source_attempt_id is None
+                            else {}
+                        ),
                     },
                     lease,
                     succeeded=False,
@@ -235,7 +283,8 @@ class NativeQueueRuntime:
             await queue.finish_native_validation(work, result, lease, succeeded=True)
         # Saved results are final; the gateway verifies evidence before any new success write.
         assert run_id is not None
-        snapshot = await self._snapshot(repo, queue)
+        selection = NativeSelection.model_validate(work.batch.candidate)
+        snapshot = await self._snapshot(repo, queue, proof_prefix=len(selection.entries))
         if snapshot.repository_id != self.repository_id:
             raise ValueError("Native queue repository identity changed")
         if await self._timeout(repo, policy) != timeout:
@@ -251,7 +300,7 @@ class NativeQueueRuntime:
                 repo, snapshot, work, main_advance
             ),
         ):
-            candidate = NativeSelection.model_validate(work.batch.candidate).candidate(snapshot)
+            candidate = selection.candidate(snapshot)
             assert candidate is not None
             acceptance = (
                 CandidateAcceptance(base_sha=snapshot.main_sha, candidate_sha=candidate.head_sha)
@@ -273,6 +322,8 @@ class NativeQueueRuntime:
 
             if work.test_exception is not None:
                 await queue.record_evidence(work.attempt.id, "test-exception-published", {}, lease)
+        elif newly_verified and selection.candidate(snapshot) is None:
+            await QueueJob(queue_id=queue.id, routing_id=queue.bound_routing_id).retry_soon()
 
     async def cancel_validation(
         self, queue: MergeQueue, work: NativeWork, run_id: int, lease: Lease
@@ -313,12 +364,21 @@ class NativeQueueRuntime:
             )
 
     async def _discard_outdated_dispatch(
-        self, queue: MergeQueue, repo: RepoClient, work: NativeWork, lease: Lease
+        self,
+        queue: MergeQueue,
+        repo: RepoClient,
+        work: NativeWork,
+        lease: Lease,
+        *,
+        dispatched: bool = False,
     ) -> bool:
-        """Drop an attempt the gateway refused because GitHub rebuilt its candidate first.
+        """Drop an attempt whose dispatch lost a race with main or a GitHub candidate rebuild.
 
         The gateway rejects a request whose main or candidate is no longer current before it
-        records a receipt, so nothing ran and the attempt should not spend the batch's budget.
+        records a receipt, so the attempt is forgotten. A request that passes that check can
+        still start on a newer main (``dispatched``), which the run identity check rejects
+        before binding it; that attempt keeps its receipt and checks, so it is retired instead.
+        Either way nothing was tested, so the attempt should not spend the batch's budget.
         """
         try:
             snapshot = await self._snapshot(repo, queue)
@@ -330,9 +390,10 @@ class NativeQueueRuntime:
                 extra={"attempt_id": str(work.attempt.id)},
             )
             return False
-        if not work.outdated_by(snapshot) or not await queue.discard_undispatched_attempt(
-            work, lease
-        ):
+        discard = (
+            queue.retire_outdated_run_attempt if dispatched else queue.discard_undispatched_attempt
+        )
+        if not work.outdated_by(snapshot) or not await discard(work, lease):
             return False
         logger.info(
             "Queue dispatch raced a GitHub candidate rebuild; validating the new candidate",
@@ -589,26 +650,25 @@ class NativeQueueRuntime:
         return True
 
     async def _reconcile_checks(
-        self, queue: MergeQueue, repo: RepoClient, lease: Lease, *, attempt_id: UUID | None = None
+        self, queue: MergeQueue, repo: RepoClient, snapshot: NativeQueueSnapshot, lease: Lease
     ) -> None:
+        """Move stale checks forward from this pass's snapshot; the update bounds the report."""
         assert self.dispatcher is not None
-        snapshot = await self._snapshot(repo, queue)
-        if snapshot.repository_id != self.repository_id:
-            raise ValueError("Native queue repository identity changed")
-        history = await queue.native_validation_history(lease)
-        main_advance = (
-            await self._validation_advance_from(repo, snapshot, history[0].batch)
-            if history
-            else None
-        )
+        async with asyncio.timeout(8):
+            history = await queue.native_validation_history(lease)
+            main_advance = (
+                await self._validation_advance_from(repo, snapshot, history[0].batch)
+                if history
+                else None
+            )
+            equivalent = await self._equivalent_candidates(
+                repo, snapshot, history[0] if history else None, main_advance
+            )
         async with queue.native_check_update(
             snapshot,
             lease,
             main_advance_from=main_advance,
-            equivalent_candidates=await self._equivalent_candidates(
-                repo, snapshot, history[0] if history else None, main_advance
-            ),
-            attempt_id=attempt_id,
+            equivalent_candidates=equivalent,
         ) as update:
             if update is None:
                 return
@@ -643,7 +703,8 @@ class NativeQueueRuntime:
                 not unmergeable
                 and not stale_head
                 and (
-                    pull.branch != queue.target_branch
+                    # A stacked draft still blocks batch selection, so match it by its stack target.
+                    (pull.target_branch if pull.draft else pull.branch) != queue.target_branch
                     or (pull.repository or "").lower() != snapshot.repository.lower()
                 )
             ):
@@ -654,6 +715,8 @@ class NativeQueueRuntime:
                 reason = "stale_head"
             elif stale_head:
                 reason = "unproven_squash"
+            elif pull.draft:
+                reason = "draft"
             elif pull.mergeable == "CONFLICTING":
                 reason = "conflict"
             elif pull.review_decision == "REVIEW_REQUIRED":
@@ -688,7 +751,10 @@ class NativeQueueRuntime:
                 await jobs.schedule(
                     JOB_KIND,
                     QueueJob(
-                        queue_id=queue.id, routing_id=queue.bound_routing_id, conflict=request
+                        queue_id=queue.id,
+                        routing_id=queue.bound_routing_id,
+                        conflict=request,
+                        enqueue_event_id=pull.enqueue_event_id,
                     ).model_dump(mode="json"),
                     due_at=now
                     if reason in {"conflict", "unmergeable"}
@@ -704,15 +770,15 @@ class NativeQueueRuntime:
         if queue is None or queue.mode != "native":
             return
         async with self.open_repo(queue) as repo:
-            if payload.conflict is None:
-                await self._warm_squash_proofs(repo, queue)
             await self._reconcile(queue, repo, payload)
 
-    async def _warm_squash_proofs(self, repo: RepoClient, queue: MergeQueue) -> None:
-        """Fill the immutable proof cache before claiming the queue lease."""
+    async def _warm_squash_proofs(
+        self, repo: RepoClient, queue: MergeQueue, *, proof_prefix: int | None
+    ) -> None:
+        """Fill the immutable proof cache before the bounded reconciliation read."""
         try:
-            async with asyncio.timeout(60):
-                await repo.native_queue(queue.target_branch)
+            async with asyncio.timeout(_SQUASH_WARMUP_SECONDS):
+                await repo.native_queue(queue.target_branch, proof_prefix=proof_prefix)
         except Exception:
             logger.warning(
                 "Native squash proof warm-up deferred",
@@ -720,30 +786,89 @@ class NativeQueueRuntime:
                 exc_info=True,
             )
 
+    @staticmethod
+    def _conflict_source(
+        snapshot: NativeQueueSnapshot, request: ConflictRemoval
+    ) -> ConflictSource | None:
+        if request.reason not in {"conflict", "unmergeable"} or snapshot.queue is None:
+            return None
+        entries = snapshot.queue.entries.nodes
+        for entry in entries:
+            pull = entry.pull
+            if (
+                entry.id != request.entry_id
+                or pull.number != request.number
+                or pull.head_sha != request.head_sha
+                or pull.state != "OPEN"
+                or pull.branch != snapshot.branch
+                or snapshot.branch != "main"
+                or pull.base_ref_sha != snapshot.main_sha
+            ):
+                continue
+            if pull.mergeable == "CONFLICTING":
+                return "main"
+            if (
+                entry.state == "UNMERGEABLE"
+                and pull.mergeable == "MERGEABLE"
+                and any(
+                    prior.position < entry.position
+                    and prior.head_sha
+                    and prior.state != "UNMERGEABLE"
+                    for prior in entries
+                )
+            ):
+                return "queue"
+        return None
+
     async def _reconcile(self, queue: MergeQueue, repo: RepoClient, payload: QueueJob) -> None:
-        lease = await queue.claim(uuid7(), timedelta(seconds=60), config=self.config)
+        warmup = payload.conflict is None
+        ttl = timedelta(seconds=_SQUASH_WARMUP_SECONDS + 15) if warmup else _RECONCILE_LEASE
+        lease = await queue.claim(uuid7(), ttl, config=self.config)
         if lease is None:
-            if payload.conflict is not None:
-                raise LeaseLost("Conflict removal is waiting for the queue lease")
+            if payload.conflict is not None or payload.retry_on_busy:
+                raise LeaseLost("Queue work is waiting for the queue lease")
             return
         result: ConflictRemovalResult | None = None
+        conflict_source: ConflictSource | None = None
         recovery = None
         try:
+            if warmup:
+                fast_prefix = (
+                    self.config.policy.max_batch_size
+                    if payload.retry_on_busy and self.config is not None
+                    else None
+                )
+                await self._warm_squash_proofs(repo, queue, proof_prefix=fast_prefix)
+                await queue.renew(
+                    lease, _RECONCILE_LEASE, check_configuration=self.config is not None
+                )
             async with asyncio.timeout(45):
                 current = await MergeQueue.load(queue.id, queue.bound_routing_id)
                 if current is None or current.mode != "native":
                     return
                 queue = current
                 if self.dispatcher is not None and payload.conflict is not None:
-                    snapshot = await repo.native_queue(queue.target_branch, prove_squashes=False)
-                    if snapshot.repository_id != self.repository_id:
-                        raise ValueError("Native queue repository identity changed")
+                    if payload.conflict.reason != "operator":
+                        snapshot = await repo.native_queue(
+                            queue.target_branch, prove_squashes=False
+                        )
+                        if snapshot.repository_id != self.repository_id:
+                            raise ValueError("Native queue repository identity changed")
+                        conflict_source = self._conflict_source(snapshot, payload.conflict)
                     request = payload.conflict.model_copy(
                         update={
                             "receipt_only": queue.paused
                             or payload.conflict.expires_at <= datetime.now(UTC)
                         }
                     )
+                    if request.reason == "operator" and not request.receipt_only:
+                        decision = await queue.pending_native_recovery(lease)
+                        if (
+                            decision is not None
+                            and decision.status == "applying"
+                            and any(member.number == request.number for member in decision.members)
+                        ):
+                            raise LeaseLost("Watchdog removal is waiting for deferral settlement")
                     async with (
                         nullcontext()
                         if request.receipt_only
@@ -762,8 +887,7 @@ class NativeQueueRuntime:
                             await self._validate(queue, repo, snapshot, lease)
                     finally:
                         try:
-                            async with asyncio.timeout(8):
-                                await self._reconcile_checks(queue, repo, lease)
+                            await self._reconcile_checks(queue, repo, snapshot, lease)
                         except LeaseLost:
                             logger.info(
                                 "Native check cleanup lost its lease",
@@ -816,4 +940,9 @@ class NativeQueueRuntime:
                 and recovery is not None
             ):
                 async with asyncio.timeout(90):
-                    await recovery.notify_conflict(payload.conflict, result)
+                    await recovery.notify_conflict(
+                        payload.conflict,
+                        result,
+                        enqueue_event_id=payload.enqueue_event_id,
+                        conflict_source=conflict_source,
+                    )

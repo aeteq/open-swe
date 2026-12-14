@@ -9,12 +9,26 @@ from openswe.github.http import RepoClient
 from openswe.github.queue import NativeEntry, NativeQueueSnapshot
 from openswe.merge_queue.git import SHA
 
+_DEFAULT_CONFLICT_REPAIR_REPOSITORIES = frozenset({"langchain-ai/langchainplus"})
+
 
 class RecoverySettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     channel_id: str = Field(pattern=r"^[CG][A-Z0-9]+$")
     operator_id: UUID
+    repair_conflicts: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def repairs_conflicts(self, repository: str) -> bool:
+        if self.repair_conflicts is not None:
+            return self.repair_conflicts
+        return repository.lower() in _DEFAULT_CONFLICT_REPAIR_REPOSITORIES
+
+    def same_binding_as(self, other: RecoverySettings | None) -> bool:
+        return other is not None and (self.channel_id, self.operator_id) == (
+            other.channel_id,
+            other.operator_id,
+        )
 
 
 class RecoveryThread(BaseModel):
@@ -42,6 +56,14 @@ class RecoveryMember(BaseModel):
             entry.pull.number,
             entry.pull.head_sha,
         )
+
+
+class WatchdogEscalation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    member: RecoveryMember
+    evidence: str = Field(min_length=1, max_length=1200)
+    suggested_action: str = Field(min_length=1, max_length=600)
 
 
 class ValidationCancellation(BaseModel):
@@ -101,6 +123,21 @@ class QuarantineTestIdentity(BaseModel):
     env_label: str | None = Field(default=None, min_length=1, max_length=200)
 
 
+class QuarantineFailedRun(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    ci_run_id: str = Field(
+        pattern=r"^[0-9]+(?:-[a-zA-Z0-9_.-]+)?$",
+        max_length=200,
+        description="GitHub run ID with the exact CI report suffix for shard or isolated jobs, if applicable",
+    )
+    ci_run_attempt: int = Field(ge=1, le=2**31 - 1)
+    ci_job_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+    commit_sha: SHA
+    env_label: str | None = Field(default=None, min_length=1, max_length=200)
+    failure_message: str | None = Field(default=None, min_length=1, max_length=4000)
+
+
 class RecoveryQuarantine(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
@@ -110,6 +147,7 @@ class RecoveryQuarantine(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
     test_identity_id: UUID | None = None
     test: QuarantineTestIdentity | None = None
+    failed_run: QuarantineFailedRun | None = None
 
     @model_validator(mode="after")
     def single_identity(self) -> Self:

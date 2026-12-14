@@ -18,8 +18,8 @@ records any mark no report did, such as a run started before its token named the
 A claim per run and mark (``event_claims``) has each recorded once, however often its
 report or the completion is delivered.
 
-Each mark goes to an OTLP latency histogram labelled by client, and each send is counted
-as it arrives (``open_swe_dashboard_thread_sends``), so a monitor can gate on sends
+Each mark goes to an OTLP latency histogram labelled by client and reply model. Each send
+is counted as it arrives (``open_swe_dashboard_thread_sends``), so a monitor can gate on sends
 rather than on runs that finished. The run's completion also spans each stage on the
 send's own LangSmith trace (``DashboardSendTrace``), which the run itself nests in.
 """
@@ -30,6 +30,7 @@ import logging
 import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import pairwise
@@ -40,12 +41,20 @@ from langsmith.run_helpers import trace, tracing_context
 from langsmith.run_trees import RunTree
 from langsmith.utils import tracing_is_enabled
 from pydantic import JsonValue
-from runtime_api.loop import FIRST_OUTPUT_AT_KEY, FIRST_TEXT_AT_KEY
+from runtime_api.loop import (
+    FIRST_OUTPUT_AT_KEY,
+    FIRST_TEXT_AT_KEY,
+    MODEL_SELECTION_KEY,
+    REPLY_MODEL_ID_KEY,
+    RUN_ATTEMPT_KEY,
+    RUN_STARTED_AT_KEY,
+)
+from runtime_api.model_catalog import SUPPORTED_MODEL_IDS
 
 from openswe import event_claims
 from openswe.config import ENV
 from openswe.threads.runtimes import MdaRuntime
-from openswe.trace_metadata import BILLING_FIELDS, RunOrigin
+from openswe.trace_metadata import BILLING_FIELDS, TRACE_PROJECT_KEY, RunOrigin
 from openswe.utils.datadog_spans import DatadogSpans
 from openswe.utils.langsmith import (
     async_langsmith_client,
@@ -53,7 +62,7 @@ from openswe.utils.langsmith import (
     sync_langsmith_client,
 )
 from openswe.utils.otlp_metrics import OtlpMetrics
-from openswe.utils.tracing import tracing_project
+from openswe.utils.tracing import default_trace_project
 
 if TYPE_CHECKING:
     from langsmith import AsyncClient as AsyncLangSmithClient
@@ -102,6 +111,8 @@ class DashboardSendTrace:
 
     # The baggage metadata key Managed Deep Agents adopts trace headers on.
     _NEST_UNDER_PARENT: Final = "ls_nest_under_parent"
+    # The baggage naming where the trace goes, which the run follows into it.
+    _DESTINATION_BAGGAGE: Final = frozenset({"langsmith-project", "langsmith-address"})
     # The trace's root span.
     NAME: ClassVar[str] = "dashboard.send"
     # The span from a message to the first reply its sender sees, the stages it spans in one.
@@ -160,20 +171,50 @@ class DashboardSendTrace:
         received_at_ms: int,
         inputs: Mapping[str, object],
         origin: RunOrigin = RunOrigin.DASHBOARD,
+        sender_login: str | None = None,
     ) -> DashboardSendTrace | None:
         """Start the trace as the send arrives, before its run is built, or ``None`` when
         this backend does not trace or cannot. :meth:`adopt` names the run's invocation
-        and owner once the run is built."""
+        and owner once the run is built.
+
+        The trace opens where the run will trace, since the run nests in it: a separate
+        project when ``ROBIN_TRACE_PROJECT_GROUPS`` routes the thread's owner there, else
+        wherever the SDK's own settings send it, as does a send whose project can't be
+        worked out. A send that starts a thread starts it for ``sender_login``, whose
+        groups then decide."""
         api_key = ENV.LANGSMITH_API_KEY.optional()
         if not api_key or not tracing_is_enabled():
             return None
+        project = await cls._project(thread_id, sender_login)
         try:
             return cls._started(
-                api_key, thread_id, client, started_at_ms, received_at_ms, inputs, origin
+                api_key, thread_id, client, started_at_ms, received_at_ms, inputs, origin, project
             )
         except Exception:
             logger.warning("Could not open a dashboard send's trace", exc_info=True)
             return None
+
+    @staticmethod
+    async def _project(thread_id: str, sender_login: str | None) -> str:
+        """The separate project the thread's next run traces into, or ``""`` when none
+        routes it or that can't be worked out."""
+        if not ENV.ROBIN_TRACE_PROJECT_GROUPS.is_set():
+            return ""
+        from openswe.threads.identity import ThreadIdentity
+        from openswe.threads.store import THREADS
+
+        try:
+            if await THREADS.get(thread_id) is not None:
+                _access, project = await MdaRuntime.trace_access(thread_id)
+                return project or ""
+            # A thread this send creates belongs to its sender.
+            if sender_login is not None:
+                sender = await ThreadIdentity(sender_login).user()
+                if sender is not None:
+                    return await MdaRuntime.user_routed_project(sender) or ""
+        except Exception:
+            logger.warning("Could not work out a dashboard send's trace project", exc_info=True)
+        return ""
 
     @classmethod
     def _started(
@@ -185,6 +226,7 @@ class DashboardSendTrace:
         received_at_ms: int,
         inputs: Mapping[str, object],
         origin: RunOrigin,
+        project: str,
     ) -> DashboardSendTrace:
         trace_id = uuid.uuid7()
         root = RunTree(
@@ -193,7 +235,8 @@ class DashboardSendTrace:
             trace_id=trace_id,
             run_type="chain",
             start_time=cls.at(started_at_ms),
-            project_name=tracing_project(),
+            # Unrouted, the MDA deployment's own project, where its runs trace.
+            project_name=project or default_trace_project(),
             ls_client=sync_langsmith_client(api_key, ENV.LANGSMITH_ENDPOINT.get()),
             inputs=dict(inputs),
             extra={
@@ -221,7 +264,7 @@ class DashboardSendTrace:
         """Post the root, naming the built run's invocation, owner and visibility, which the
         thread view, cost lookups and trace access policies read; it stays open."""
         try:
-            access = await MdaRuntime.trace_access(thread_id)
+            access, _ = await MdaRuntime.trace_access(thread_id)
             self.root.add_metadata(
                 {
                     **({"invocation_id": invocation_id} if invocation_id else {}),
@@ -291,8 +334,10 @@ class DashboardSendTrace:
 
     @classmethod
     def project_of(cls, metadata: Mapping[str, object]) -> str:
-        """The project a run's trace is in: this backend opened it in the runs' own."""
-        return tracing_project()
+        """The project a run's trace is in: the one its start routed it to, else the MDA
+        deployment's own, where :meth:`open` started it."""
+        project = metadata.get(TRACE_PROJECT_KEY)
+        return project if isinstance(project, str) and project else default_trace_project()
 
     @classmethod
     def of_run(
@@ -370,8 +415,7 @@ class DashboardSendTrace:
                     **(metadata if isinstance(metadata, Mapping) else {}),
                     **self.root_metadata,
                 }.items()
-                if (key in self._CLOSE_KEYS and isinstance(value, str))
-                or (key.startswith("owner_ls_group_") and value is True)
+                if key in self._CLOSE_KEYS and isinstance(value, str)
             }
             # The sync client redacts outputs as configured and sends on its background batch.
             sync_langsmith_client(api_key, ENV.LANGSMITH_ENDPOINT.get()).update_run(
@@ -394,13 +438,18 @@ class DashboardSendTrace:
     def headers(self) -> dict[str, str]:
         """What the run's start carries so the run nests under this trace.
 
-        Only the position, the project and the nesting mark travel; the root's metadata
-        stays out, since a receiver would copy it onto the run.
+        Only the position, the destination (a project or an agent address) and the nesting
+        mark travel; the root's metadata stays out, since a receiver would copy it onto
+        the run.
         """
+        headers = self.root.to_headers()
         baggage = [f"langsmith-metadata={quote(json.dumps({self._NEST_UNDER_PARENT: True}))}"]
-        if self.root.session_name:
-            baggage.append(f"langsmith-project={quote(self.root.session_name)}")
-        return {"langsmith-trace": self.root.dotted_order, "baggage": ",".join(baggage)}
+        baggage += [
+            item
+            for item in headers.get("baggage", "").split(",")
+            if item.partition("=")[0] in self._DESTINATION_BAGGAGE
+        ]
+        return {"langsmith-trace": headers["langsmith-trace"], "baggage": ",".join(baggage)}
 
     def fail(self, error: str) -> None:
         """Close the trace of a send whose run did not start."""
@@ -441,6 +490,39 @@ class DashboardSendTrace:
             ).post()
 
 
+@dataclass(frozen=True, slots=True)
+class ReplyModel:
+    model: str = "unknown"
+    selection: str = "unknown"
+    # Whether a later attempt of the run made the reply, after a deploy drained the run
+    # or its worker was lost: its wait includes the restart, not only the run's startup.
+    resumed: bool = False
+
+    @classmethod
+    def of(cls, stamps: Mapping[str, object]) -> Self:
+        model = stamps.get(REPLY_MODEL_ID_KEY)
+        selection = stamps.get(MODEL_SELECTION_KEY)
+        attempt = stamps.get(RUN_ATTEMPT_KEY)
+        return cls(
+            model.partition(":")[2]
+            if isinstance(model, str) and model in SUPPORTED_MODEL_IDS
+            else "unknown",
+            selection
+            if isinstance(selection, str) and selection in {"auto", "explicit"}
+            else "unknown",
+            resumed=isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 1,
+        )
+
+    def attributes(self) -> dict[str, str]:
+        """The latency labels: ``resumed`` only on a restarted run's reply, so startup
+        latency is everything without it."""
+        return {
+            "model": self.model,
+            "model_selection": self.selection,
+            **({"resumed": "true"} if self.resumed else {}),
+        }
+
+
 class DashboardRunTimeline:
     """One dashboard send's marks, read from the replies of the run it started.
 
@@ -457,6 +539,7 @@ class DashboardRunTimeline:
     RECEIVED_AT_KEY: Final = "dashboard_ttft_started_at_ms"
     SUBMITTED_AT_KEY: Final = "dashboard_submitted_at_ms"
     CLIENT_KEY: Final = "dashboard_client"
+    QUEUED_KEY: Final = "queued_behind_run"
     # The thread metadata naming the run each of the thread's latest sends started, by the
     # send's receipt time. Later runs on the thread, a queued follow-up's or a pickup's,
     # inherit a send's run metadata; a later send may start before an earlier run's
@@ -499,14 +582,20 @@ class DashboardRunTimeline:
         submitted_at_ms: int | None = None,
         accepted_at_ms: int | None = None,
         trace: DashboardSendTrace | None = None,
+        queued: bool = False,
     ) -> None:
         self.received_at_ms = received_at_ms
+        # Whether the send was queued behind a run live on its thread when it arrived.
+        self.queued = queued
+        # When the run the send started began, as its replies say.
+        self.run_started_at_ms: int | None = None
         self.run_id = run_id
         self.client = client
         self.submitted_at_ms = submitted_at_ms
         self.accepted_at_ms = accepted_at_ms
         self.trace = trace
         self.marks: dict[str, int] = {}
+        self._models: dict[str, ReplyModel] = {}
 
     @staticmethod
     def client_submitted_at(header: str | None, received_at_ms: int) -> int | None:
@@ -534,6 +623,7 @@ class DashboardRunTimeline:
         if received is None:
             return None
         from openswe.slack.run_timing import TRIGGER_TS_KEY, SlackRunTimeline
+        from openswe.threads.runs import QUEUED_BY_KEY
 
         posted = SlackRunTimeline.ts_ms(metadata.get(TRIGGER_TS_KEY))
         if posted is not None and posted > received:
@@ -546,6 +636,8 @@ class DashboardRunTimeline:
             if client in DashboardClient._value2member_map_
             else DashboardClient.OTHER,
             submitted_at_ms=cls.epoch_ms(metadata.get(cls.SUBMITTED_AT_KEY)),
+            queued=metadata.get(cls.QUEUED_KEY) is True
+            or isinstance(metadata.get(QUEUED_BY_KEY), str),
         )
 
     @classmethod
@@ -602,16 +694,38 @@ class DashboardRunTimeline:
 
     def read(self, messages: Sequence[object]) -> None:
         """Mark the earliest output and text the agent's replies gave since the send."""
-        for name, at in self.output_marks(messages, since_ms=self.received_at_ms).items():
-            self.marks[name] = min(self.marks.get(name, at), at)
+        for name, (at, model) in self.output_marks(messages, since_ms=self.received_at_ms).items():
+            if name not in self.marks or at < self.marks[name]:
+                self.marks[name] = at
+                self._models[name] = model
+        for message in messages:
+            stamps = (
+                self.message_field(message, "response_metadata")
+                if isinstance(message, Mapping)
+                else None
+            )
+            started = (
+                self.epoch_ms(stamps.get(RUN_STARTED_AT_KEY))
+                if isinstance(stamps, Mapping)
+                else None
+            )
+            if started is not None and started >= self.received_at_ms:
+                self.run_started_at_ms = min(started, self.run_started_at_ms or started)
+
+    @property
+    def clock_started_at_ms(self) -> int:
+        """Where the send's marks are timed from: its receipt, or, for a send queued behind
+        a live run, its own run's start, since waiting for that run is not startup."""
+        if self.queued and self.run_started_at_ms is not None:
+            return self.run_started_at_ms
+        return self.received_at_ms
 
     @classmethod
-    def output_marks(cls, messages: Sequence[object], *, since_ms: int) -> dict[str, int]:
-        """The earliest opening and text the agent's replies stamped at or after ``since_ms``.
-
-        A reply from before it is an earlier run's.
-        """
-        marks: dict[str, int] = {}
+    def output_marks(
+        cls, messages: Sequence[object], *, since_ms: int
+    ) -> dict[str, tuple[int, ReplyModel]]:
+        """The earliest opening and text at or after ``since_ms`` and their models."""
+        marks: dict[str, tuple[int, ReplyModel]] = {}
         for message in messages:
             stamps = (
                 cls.message_field(message, "response_metadata")
@@ -622,8 +736,8 @@ class DashboardRunTimeline:
                 continue
             for name, key in cls._STAMPS.items():
                 at = cls.epoch_ms(stamps.get(key))
-                if at is not None and at >= since_ms:
-                    marks[name] = min(marks.get(name, at), at)
+                if at is not None and at >= since_ms and (name not in marks or at < marks[name][0]):
+                    marks[name] = (at, ReplyModel.of(stamps))
         return marks
 
     @classmethod
@@ -745,8 +859,10 @@ class DashboardRunTimeline:
         return thread.metadata if thread is not None else {}
 
     def seconds(self) -> dict[str, float]:
-        """Each mark the run reached, in seconds after the send."""
-        return {name: (at - self.received_at_ms) / 1000 for name, at in self.marks.items()}
+        """Each mark the run reached, in seconds after the send, or after the run's start
+        for a send queued behind a live run (:attr:`clock_started_at_ms`)."""
+        started = self.clock_started_at_ms
+        return {name: max(at - started, 0) / 1000 for name, at in self.marks.items()}
 
     def trace_stages(self) -> None:
         """Span each stage of the send on its trace, even when the run gave no output."""
@@ -771,25 +887,30 @@ class DashboardRunTimeline:
             for name, value in self.seconds().items()
             if await self.first_report("dashboard", run_id, name)
         }
-        if not seconds:
-            return
-        self._record_histograms(seconds)
-        logger.info(
-            "Dashboard run timing",
-            extra={
-                "agent_thread_id": thread_id,
-                "run_id": run_id,
-                "dashboard_client": self.client.value,
-                **{f"{name}_ms": round(value * 1000) for name, value in seconds.items()},
-            },
-        )
+        by_model: dict[ReplyModel, dict[str, float]] = {}
+        for name, value in seconds.items():
+            by_model.setdefault(self._models.get(name, ReplyModel()), {})[name] = value
+        for model, timings in by_model.items():
+            self._record_histograms(timings, model)
+            logger.info(
+                "Dashboard run timing",
+                extra={
+                    "agent_thread_id": thread_id,
+                    "run_id": run_id,
+                    "dashboard_client": self.client.value,
+                    **({self.QUEUED_KEY: True} if self.queued else {}),
+                    **model.attributes(),
+                    **{f"{name}_ms": round(value * 1000) for name, value in timings.items()},
+                },
+            )
 
-    def _record_histograms(self, seconds: Mapping[str, float]) -> None:
+    def _record_histograms(self, seconds: Mapping[str, float], model: ReplyModel) -> None:
         OtlpMetrics.record_latencies(
             {self._METRICS[name]: value for name, value in seconds.items()},
             attributes={
                 "source": "dashboard",
                 "client": self.client.value,
+                **model.attributes(),
             },
         )
 

@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from time import time
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 import httpx2
 from fastmcp import Client
@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from runtime_api.mcp_secrets import HELD_SESSIONS, McpResult
 
 from mcp.shared.exceptions import MCPError
-from mcp.types import Tool
+from mcp.types import CallToolResult, Tool
 from openswe.mcp.models import MCPConnection, MCPScope, MCPToolProvenance
 from openswe.mcp.sealed import SealedListing
 from openswe.mcp.transport import MCPCredentialMissing, MCPDiscoveryError, mcp_http_client
@@ -47,17 +47,10 @@ _MAX_TOOL_PAGES = 50
 _CATALOG_TTL = timedelta(minutes=5)
 _CATALOG_MAX_AGE = timedelta(hours=24)
 _MANAGED_FAILURE_BACKOFF = timedelta(minutes=1)
-# How long a run's start waits to read a connection's cached listing.
-_CATALOG_GRACE = 1.0
-# How long it then waits on LangSmith when nothing was cached. A kit's listing takes
-# seconds (none of 289 in prod on 2026-11-18 took under one), so a run starts without
-# waiting on it, and the listing finishes for the next run.
-LISTING_GRACE = 0.1
-# The same wait for a run no one watches start (an automation), which needs the tools more
-# than a fast start.
-UNATTENDED_LISTING_GRACE = 5.0
-# Listings that outlasted a run's grace, finishing so the next run finds them.
-_DEFERRED_LISTINGS: set[asyncio.Task[SWRResult[object]] | asyncio.Task[object]] = set()
+# The default for callers that need a complete listing.
+_LISTING_WAIT = _TIMEOUT_SECONDS + 5
+type _ListingTask = asyncio.Task[SWRResult[object]] | asyncio.Task[MCPTools] | asyncio.Task[object]
+_DEFERRED_LISTINGS: set[_ListingTask] = set()
 
 
 class MCPTools(list[BaseTool]):
@@ -68,16 +61,56 @@ class MCPTools(list[BaseTool]):
         self.failures: list[str] = []
         # Managed tools services the private thread's owner could connect, which the prompt names.
         self.connectable: list[str] = []
-        # Connections whose listing outlasted the run's start, which the next run will have.
         self.loading: list[str] = []
+        self.discovery_pending = False
+        self.stale = False
+
+    @property
+    def reusable(self) -> bool:
+        """Only keep a complete listing. A stale one is already being refreshed."""
+        return bool(self) and not self.pending and not self.failures and not self.stale
+
+    @staticmethod
+    def target(tool: BaseTool | None) -> str | None:
+        value = (tool.metadata or {}).get("mcp_target") if isinstance(tool, _MCPTool) else None
+        return value if isinstance(value, str) else None
+
+    @property
+    def pending(self) -> bool:
+        return self.discovery_pending or bool(self.loading)
+
+    @classmethod
+    async def within(cls, discovery: asyncio.Task[MCPTools], seconds: float) -> MCPTools:
+        """Bound the wait for connection discovery as well as tool listing."""
+        try:
+            await asyncio.wait((discovery,), timeout=seconds)
+        finally:
+            if not discovery.done():
+                _keep_listing(discovery)
+        if discovery.done():
+            return discovery.result()
+        logger.info("MCP connection discovery deferred", extra={"mcp_catalog_deferred": 1})
+        pending = cls()
+        pending.discovery_pending = True
+        return pending
 
     @property
     def catalog_note(self) -> str:
-        return catalog_note(self.failures, self.connectable, self.loading)
+        return catalog_note(self.failures, self.connectable, self.loading, pending=self.pending)
 
     def without(self, tool_name: str) -> MCPTools:
         """These tools less every one named ``tool_name`` on its server."""
         return self.where(lambda t: (t.metadata or {}).get("mcp_tool_name") != tool_name)
+
+    def plus(self, more: MCPTools) -> MCPTools:
+        """These tools and ``more``, with both listings' failures and loading connections;
+        only this listing's services to connect, so ``more`` never offers one."""
+        combined = self.where(lambda _tool: True)
+        combined.extend(more)
+        combined.stale = self.stale or more.stale
+        combined.failures = list(dict.fromkeys([*self.failures, *more.failures]))
+        combined.loading = list(dict.fromkeys([*self.loading, *more.loading]))
+        return combined
 
     def where(self, keep: Callable[[BaseTool], bool]) -> MCPTools:
         """These tools less every one ``keep`` rejects."""
@@ -85,22 +118,29 @@ class MCPTools(list[BaseTool]):
         kept.failures = list(self.failures)
         kept.connectable = list(self.connectable)
         kept.loading = list(self.loading)
+        kept.discovery_pending = self.discovery_pending
+        kept.stale = self.stale
         return kept
 
 
 def catalog_note(
-    failures: Sequence[str], connectable: Sequence[str] = (), loading: Sequence[str] = ()
+    failures: Sequence[str],
+    connectable: Sequence[str] = (),
+    loading: Sequence[str] = (),
+    *,
+    pending: bool = False,
 ) -> str:
     """What the system prompt says of managed tool discovery that ``failures`` broke, of
     the ``connectable`` services the requester has yet to connect, and of the connections
     still ``loading``."""
-    if not failures and not connectable and not loading:
+    if not failures and not connectable and not loading and not pending:
         return ""
     return "\n\n" + prompt(
         "tools/mcp-catalog-note",
         failures=list(dict.fromkeys(failures)),
         connectable=list(dict.fromkeys(connectable)),
         loading=list(dict.fromkeys(loading)),
+        pending=pending or bool(loading),
     )
 
 
@@ -129,13 +169,10 @@ class MCPSource:
     get_connection: Callable[[str], Awaitable[MCPConnection | None]]
     authorize: Callable[[], Awaitable[None]] | None = None
 
-    async def catalog(
-        self, record: MCPConnection, *, listing: Callable[[], None] | None = None
-    ) -> SealedListing:
+    async def catalog(self, record: MCPConnection) -> SealedListing:
         """Where ``record``'s tool list is cached: under this owner's namespace, so one
         person's list (LangSmith builds the ``me`` kit per caller) never reaches another's
-        run. It holds the tools' definitions, encrypted, never the connection's headers.
-        ``listing`` is called if a lookup lists the connection, as the request goes out."""
+        run. It holds the tools' definitions, encrypted, never the connection's headers."""
         caller = asyncio.current_task()
         namespace = self.namespace
 
@@ -145,7 +182,7 @@ class MCPSource:
                 mcp_name=record.name,
                 background=asyncio.current_task() is not caller,
             ):
-                definitions = await discover_tools(record, namespace, listing=listing)
+                definitions = await discover_tools(record, namespace)
             return [tool.model_dump(mode="json", exclude_none=True) for tool in definitions]
 
         digest = hashlib.sha256(
@@ -177,7 +214,50 @@ class _MCPTool(StructuredTool):
         return await self.coroutine(*args, **kwargs)
 
 
-def _client(record: MCPConnection) -> Client[SSETransport | StreamableHttpTransport]:
+class _ListedClient(Client[SSETransport | StreamableHttpTransport]):
+    """A client for one tool that discovery already listed.
+
+    A session checks a call's result against the tool's output schema, and a fresh one,
+    as every call opens, lists all the server's tools to learn it: about half a second on
+    a large server. The discovered definition already holds that schema. A result it
+    rejects is checked again against a fresh listing, so a schema the server changed since
+    discovery can't fail a call that ran. One an older, looser schema accepts passes: the
+    check guards against malformed replies, not against the server itself.
+    """
+
+    def __init__(
+        self, transport: SSETransport | StreamableHttpTransport, *, tool: Tool, timeout: float
+    ) -> None:
+        super().__init__(transport, timeout=timeout)
+        self.tool = tool
+
+    async def __aenter__(self) -> Self:
+        await super().__aenter__()
+        # The MCP SDK takes a listing only from tools/list; this is the cache it fills.
+        session = self.session
+        session._tool_output_schemas.setdefault(  # noqa: SLF001
+            self.tool.name, self.tool.output_schema
+        )
+        validate = session.validate_tool_result
+
+        async def revalidated(name: str, result: CallToolResult) -> None:
+            try:
+                await validate(name, result)
+            except RuntimeError:
+                # The server may have changed the tool's output schema since discovery. The
+                # call already ran, so check the same result against what it lists now
+                # rather than fail a call that succeeded.
+                session._tool_output_schemas.pop(name, None)  # noqa: SLF001
+                await validate(name, result)
+
+        session.validate_tool_result = revalidated  # ty: ignore[invalid-assignment]
+        return self
+
+
+def _client(
+    record: MCPConnection, tool: Tool | None = None
+) -> Client[SSETransport | StreamableHttpTransport]:
+    """A client for ``record``; given the ``tool`` it will call, one that won't list tools."""
     headers = record.connection_headers()
 
     def factory(
@@ -202,6 +282,8 @@ def _client(record: MCPConnection) -> Client[SSETransport | StreamableHttpTransp
         transport = StreamableHttpTransport(
             record.url, headers=headers, httpx_client_factory=factory
         )
+    if tool is not None:
+        return _ListedClient(transport, tool=tool, timeout=_TIMEOUT_SECONDS)
     return Client(transport, timeout=_TIMEOUT_SECONDS)
 
 
@@ -216,8 +298,8 @@ async def _discover_tools(record: MCPConnection) -> list[Tool]:
                 break
         else:
             raise MCPDiscoveryError("MCP server returned too many pages of tools")
-    unusable = await record.unusable_tools()
-    tools = [tool for tool in tools if tool.name not in unusable]
+    keep = await record.tool_filter()
+    tools = [tool for tool in tools if keep(tool.name)]
     if len({tool.name for tool in tools}) != len(tools):
         raise MCPDiscoveryError("MCP server returned duplicate tool names")
     return tools
@@ -280,14 +362,8 @@ def _discovery_slots() -> asyncio.Semaphore:
     return slots
 
 
-async def discover_tools(
-    record: MCPConnection,
-    namespace: tuple[str, ...],
-    *,
-    listing: Callable[[], None] | None = None,
-) -> list[Tool]:
-    """The connection's tools, listed now; ``listing`` is called as the request goes out,
-    after a failure that is backing off has had its chance to raise."""
+async def discover_tools(record: MCPConnection, namespace: tuple[str, ...]) -> list[Tool]:
+    """The connection's tools, listed now, unless a failure is backing off."""
     from langgraph_api.cache import cache_get, cache_set
 
     key: str | None = None
@@ -307,8 +383,6 @@ async def discover_tools(
             and time() < failure[1]
         ):
             raise MCPDiscoveryError(failure[0])
-    if listing is not None:
-        listing()
     try:
         async with asyncio.timeout(_TIMEOUT_SECONDS), _discovery_slots():
             tools = await _discover_tools(record)
@@ -366,7 +440,7 @@ def _wrap_tool(
                 raise ToolException("MCP connection changed; start a new run")
             if not record.allows_tool(definition.name):
                 raise ToolException("This tool is no longer allowed by the MCP connection settings")
-            fresh = await as_langchain_tool(definition, _client(record))
+            fresh = await as_langchain_tool(definition, _client(record, definition))
             if not isinstance(fresh, StructuredTool) or fresh.coroutine is None:
                 raise ToolException("MCP tool has no async implementation")
             if (
@@ -399,14 +473,21 @@ def _wrap_tool(
         args_schema=definition.input_schema,
         response_format="content_and_artifact",
         handle_tool_error=True,
-        metadata={"mcp_tool_name": definition.name, "mcp_provenance": provenance},
+        metadata={
+            "mcp_tool_name": definition.name,
+            "mcp_provenance": provenance,
+            # Match the identity checked at invocation, independent of token rotation.
+            "mcp_target": hashlib.sha256(
+                json.dumps((namespace, name, url, transport, definition.name)).encode()
+            ).hexdigest(),
+        },
     )
 
 
-def _keep_listing(task: asyncio.Task[SWRResult[object]] | asyncio.Task[object]) -> None:
+def _keep_listing(task: _ListingTask) -> None:
     _DEFERRED_LISTINGS.add(task)
 
-    def finished(done: asyncio.Task[SWRResult[object]] | asyncio.Task[object]) -> None:
+    def finished(done: _ListingTask) -> None:
         _DEFERRED_LISTINGS.discard(done)
         if not done.cancelled() and (error := done.exception()) is not None:
             logger.warning("Deferred MCP discovery failed", exc_info=error)
@@ -415,33 +496,15 @@ def _keep_listing(task: asyncio.Task[SWRResult[object]] | asyncio.Task[object]) 
 
 
 async def _cached_definitions(
-    source: MCPSource, record: MCPConnection, listing_grace: float
+    source: MCPSource, record: MCPConnection, listing_wait: float
 ) -> tuple[list[Tool], CatalogOutcome]:
-    """The connection's tools for a run. A cached listing comes back at once, fresh or
-    stale (a stale one is listed again in the background). With none cached, the run waits
-    only until the listing goes to LangSmith (a kit LangSmith builds per caller takes
-    seconds), and starts without the connection's tools while the listing finishes for the
-    next run; a slow cache read is waited on for at most a second. A ``listing_grace``
-    longer than that second (an automation's) is waited out whatever the lookup waits on,
-    including another run's listing of the same connection, which this lookup joins
-    without listing it itself."""
-    # Set only when this lookup found nothing cached and lists the connection itself: a
-    # stale hit's background listing starts after the lookup has already returned.
-    listing = asyncio.Event()
-    catalog = await source.catalog(record, listing=listing.set)
+    """Read a shared listing, leaving an in-flight lookup to finish if it takes too long."""
+    catalog = await source.catalog(record)
     lookup = asyncio.ensure_future(catalog.lookup())
-    listed = asyncio.ensure_future(listing.wait())
-    try:
-        await asyncio.wait(
-            (lookup, listed), timeout=_CATALOG_GRACE, return_when=asyncio.FIRST_COMPLETED
-        )
-        if not lookup.done() and (listing.is_set() or listing_grace > _CATALOG_GRACE):
-            await asyncio.wait((lookup,), timeout=listing_grace)
-    finally:
-        listed.cancel()
+    await asyncio.wait((lookup,), timeout=listing_wait)
     if not lookup.done():
         _keep_listing(lookup)
-        logger.info("MCP catalog deferred past a run's start", extra={"mcp_name": record.name})
+        logger.info("MCP tool listing deferred", extra={"mcp_name": record.name})
         return [], "deferred"
     result = lookup.result()
     stored = await SealedListing.open(result.value)
@@ -473,10 +536,10 @@ async def _load_tools(
     sources: tuple[MCPSource, ...],
     overridden_scopes: list[MCPScope],
     failures: list[str],
-    listing_grace: float,
+    listing_wait: float,
 ) -> tuple[list[BaseTool], CatalogOutcome]:
     try:
-        definitions, outcome = await _cached_definitions(source, record, listing_grace)
+        definitions, outcome = await _cached_definitions(source, record, listing_wait)
         tools = [
             _wrap_tool(
                 record.name,
@@ -505,10 +568,9 @@ async def _load_tools(
 async def load_mcp_tools(
     *sources: MCPSource,
     connection_name: str | None = None,
-    listing_grace: float = LISTING_GRACE,
+    listing_wait: float | None = None,
 ) -> MCPTools:
-    """Combine sources in precedence order; later connections replace earlier names entirely.
-    ``listing_grace`` is how long a connection with nothing cached is waited on."""
+    """Combine sources in precedence order; later connections replace earlier names entirely."""
     result = MCPTools()
     try:
         catalogs = await asyncio.gather(*(source.list_connections() for source in sources))
@@ -537,7 +599,7 @@ async def load_mcp_tools(
                 sources,
                 scopes[record.name][:-1],
                 result.failures,
-                listing_grace,
+                _LISTING_WAIT if listing_wait is None else listing_wait,
             )
             for source, record in connections
         )
@@ -550,6 +612,7 @@ async def load_mcp_tools(
             for outcome in get_args(CatalogOutcome.__value__)
         },
     )
+    result.stale = bool(outcomes["stale"])
     result.extend(tool for tools, _ in groups for tool in tools)
     result.loading = [
         record.name

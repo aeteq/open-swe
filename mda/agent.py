@@ -43,8 +43,8 @@ from managed_deepagents import (
 from managed_deepagents.sandbox import SandboxDefinition
 from pydantic import BaseModel, ConfigDict
 from rt.backend import OpenSweBackend, RunContext
-from rt.browser import ReportedBrowserMiddleware
-from rt.call_tool import CallToolMiddleware
+from rt.browser import AgentBrowserMiddleware, ReportedBrowserMiddleware, ReviewBrowserMiddleware
+from rt.context_window import RoutedWindowMiddleware
 from rt.factory_timing import FactoryTiming
 from rt.file_tools import FILE_TOOLS, FileToolsMiddleware
 from rt.gateway import RUN_GATEWAY
@@ -56,13 +56,14 @@ from rt.managed_sandbox import (
     declared_sandbox,
     opened_sandbox,
 )
-from rt.message_times import MessageTimesMiddleware
+from rt.message_times import FoldedMessageTimesMiddleware
 from rt.middleware import (
     AsyncWorkerLaunchMiddleware,
     BackendRunMiddleware,
     DescribedToolsMiddleware,
     ReportRepliesMiddleware,
     RuntimeToolsMiddleware,
+    with_summary_failures,
 )
 from rt.model_calls import OutputLimitContinuationMiddleware, model_call_guards
 from rt.models import build_model
@@ -80,16 +81,25 @@ from rt.run_tools import (
 from rt.skills import HubSkillRoute, RunSkillRepos, RunSkillsMiddleware
 from rt.slack_move import SlackMoveMiddleware
 from rt.task_errors import TaskErrorMiddleware
-from rt.tracing import MIDDLEWARE_TRACE_POLICY, RootAgentTraceMiddleware
+from rt.tracing import (
+    MIDDLEWARE_TRACE_POLICY,
+    RootAgentTraceMiddleware,
+    keep_span_bookkeeping_on_the_loop,
+    trace_run_in,
+)
 from runtime_api.catalog import Catalog, ModelSpec
 from runtime_api.models import DEFAULT_ANTHROPIC_MODEL
 
 if TYPE_CHECKING:
+    from langchain.agents.middleware.types import AgentState
+    from langchain_quickjs.middleware import REPLState
+    from langgraph.runtime import Runtime
     from managed_deepagents.define_deep_agent import ManagedAsyncSubAgent, ManagedSubAgent
 
 # Middleware that sets no trace policy of its own, such as the SDK's channel middleware,
 # would otherwise trace every model request's full payload on each wrapper span.
 configure_trace_policy(MIDDLEWARE_TRACE_POLICY)
+keep_span_bookkeeping_on_the_loop()
 
 # What a graph built for no run's models, such as a read's, is declared with.
 _DEFAULT_MODEL: Final = DEFAULT_ANTHROPIC_MODEL
@@ -107,6 +117,12 @@ _SUBAGENTS: Final[dict[Graph, str]] = {
     "agent": "general-purpose",
     "reviewer": "reviewer",
     "review-scout": "general-purpose",
+}
+# A LangSmith browser per thread the dashboard shows, for the graphs that browse; the
+# deployment's workspace needs the LangSmith browser beta.
+_BROWSERS: Final[dict[Graph, type[ReportedBrowserMiddleware]]] = {
+    "agent": AgentBrowserMiddleware,
+    "reviewer": ReviewBrowserMiddleware,
 }
 # Callable from the reviewer's code mode, so large results can be filtered or written
 # to files without passing through the model. ``publish_review`` stays out: only a
@@ -143,7 +159,6 @@ class GraphInputs(BaseModel):
     # run's model and credentials; routing may still send a call to another model.
     model: ModelSpec | None = None
     subagent_model: ModelSpec | None = None
-    owner_group_stamps: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, graph: Graph, catalog: Catalog) -> Self:
@@ -164,7 +179,7 @@ class GraphInputs(BaseModel):
         return self._built(self.subagent_model)
 
     def _built(self, spec: ModelSpec | None) -> BaseChatModel | str:
-        return _DEFAULT_MODEL if spec is None else build_model(spec)
+        return _DEFAULT_MODEL if spec is None else with_summary_failures(build_model(spec))
 
 
 def _inputs(runtime: ManagedServerRuntime) -> GraphInputs:
@@ -173,18 +188,8 @@ def _inputs(runtime: ManagedServerRuntime) -> GraphInputs:
         # A read: through the reviewer's graph, which has every graph's persisted state.
         return GraphInputs(graph="reviewer")
     context = RunContext.model_validate(execution.context or {})
-    inputs = GraphInputs.of(context.graph, context.run().planned)
-    if context.worker_grant and context.owner_group_stamps:
-        # Worker launches carry context only. Bind the stamps before the native trace starts.
-        stamps = tuple(
-            sorted(
-                key
-                for key, value in context.owner_group_stamps.items()
-                if key.startswith("owner_ls_group_") and value is True
-            )
-        )
-        return inputs.model_copy(update={"owner_group_stamps": stamps})
-    return inputs
+    trace_run_in(context.trace_project)
+    return GraphInputs.of(context.graph, context.run().planned)
 
 
 @dataclass(frozen=True)
@@ -244,20 +249,23 @@ def _parts(graph: Graph) -> _Parts:
     # What the run calls that its catalog leaves out, as the backend names it.
     backend_tools = BackendTools(backend)
     skill_repos = RunSkillRepos(backend)
+    org_skills = HubSkillRoute(skill_repos, personal=False)
+    my_skills = HubSkillRoute(skill_repos, personal=True)
     routes: dict[str, BackendProtocol] = {
-        "/organization-skills/": HubSkillRoute(skill_repos, personal=False),
-        "/my-skills/": HubSkillRoute(skill_repos, personal=True),
+        "/organization-skills/": org_skills,
+        "/my-skills/": my_skills,
     }
     skill_files = CompositeBackend(
         default=FilesystemBackend(root_dir=str(Path(__file__).resolve().parent), virtual_mode=True),
         routes=routes,
     )
     skills = RunSkillsMiddleware(skill_files)
-    managed_sandbox = ManagedSandboxMiddleware()
+    managed_sandbox = ManagedSandboxMiddleware(toolsets.named)
+    message_times = FoldedMessageTimesMiddleware()
     # Every message carries when it was sent, and the backend's usage sees every reply
     # and every tool call.
     reports: list[AgentMiddleware] = [
-        MessageTimesMiddleware(),
+        message_times,
         ReportRepliesMiddleware(backend),
         RuntimeToolsMiddleware(backend, FILE_TOOLS),
     ]
@@ -275,13 +283,58 @@ def _parts(graph: Graph) -> _Parts:
                     skills,
                     files,
                     managed_sandbox,
-                    RunToolsMiddleware(toolsets, subagent=subagent),
+                    RunToolsMiddleware(
+                        toolsets, subagent=subagent, after_load=message_times.stamp_before_model
+                    ),
+                    toolsets.tool_search(subagent),
                     RunSubagentMiddleware(toolsets, subagent),
                     *model_call_guards(subagent=True),
                 ],
             ),
         }
     ]
+    slack_move = SlackMoveMiddleware(backend)
+    code_mode = _code_mode(graph, toolsets, files, backend_tools)
+
+    async def refresh_checkouts(state: object, _runtime: object) -> dict[str, object] | None:
+        return await files.checkout_refresh_before_model(cast("AgentState", state))
+
+    async def list_and_stamp(state: AgentState) -> dict[str, object] | None:
+        listed = await code_mode.listing_before_model(cast("REPLState", state))
+        listed_messages = listed.get("messages") if isinstance(listed, dict) else None
+        if isinstance(listed_messages, list):
+            message_times.stamp(listed_messages)
+        stamped = await message_times.stamp_before_model(state)
+        if listed is None:
+            return stamped
+        if stamped is None:
+            return listed
+        stamped_messages = stamped.get("messages")
+        merged = dict(listed)
+        merged["messages"] = [
+            *(stamped_messages if isinstance(stamped_messages, list) else []),
+            *(listed_messages if isinstance(listed_messages, list) else []),
+        ]
+        return merged
+
+    async def breakout_and_stamp(state: object, runtime: object) -> dict[str, object] | None:
+        result = await slack_move.breakout_before_model(
+            cast("AgentState", state), cast("Runtime", runtime)
+        )
+        if result is None:
+            return None
+        stamped = await message_times.stamp_before_model(cast("AgentState", state))
+        if stamped is None:
+            return result
+        stamped_messages = stamped.get("messages")
+        reply_messages = result.get("messages")
+        merged = dict(result)
+        merged["messages"] = [
+            *(stamped_messages if isinstance(stamped_messages, list) else []),
+            *(reply_messages if isinstance(reply_messages, list) else []),
+        ]
+        return merged
+
     # This agent's own, as the agent a worker is; deepagents passes no middleware down.
     # Middleware types are invariant in the state they extend; the agent merges them all.
     middleware = cast(
@@ -291,20 +344,22 @@ def _parts(graph: Graph) -> _Parts:
                 backend,
                 opened_sandbox,
                 booted_sandbox,
-                read_ahead=[RUN_GATEWAY.read_ahead],
+                read_ahead=[RUN_GATEWAY.read_ahead, org_skills.read_ahead, my_skills.read_ahead],
+                pre_model=[refresh_checkouts, breakout_and_stamp],
             ),
             managed_sandbox,
-            # Outside the reports, so a call through `call_tool` is reported as the tool it runs.
-            CallToolMiddleware(toolsets, backend_tools),
             *reports,
             files,
             TaskErrorMiddleware(),
             # A Slack conversation's move goes through MDA, before the backend's tool would.
-            SlackMoveMiddleware(backend),
-            RunToolsMiddleware(toolsets, backend_tools=backend_tools),
-            _code_mode(graph, toolsets, files, backend_tools),
+            slack_move,
+            RunToolsMiddleware(toolsets, backend_tools=backend_tools, after_load=list_and_stamp),
+            code_mode,
+            # Inside the run's tools, so it sees the tools each call offers; a call through
+            # `call_tool` is stored, reported and run as the tool it names.
+            toolsets.tool_search(),
             DescribedToolsMiddleware(backend),
-            *([ReportedBrowserMiddleware(backend, graph=graph)] if graph == "reviewer" else []),
+            *([browser(backend)] if (browser := _BROWSERS.get(graph)) else []),
             # The system prompt in the order of how many runs share each part, for the
             # provider's prompt cache (``rt.run_prompt``).
             RunPromptMiddleware(),
@@ -312,6 +367,7 @@ def _parts(graph: Graph) -> _Parts:
             OutputLimitContinuationMiddleware(),
             RunModelCallLimit(backend, _MODEL_CALL_LIMIT),
             *model_call_guards(),
+            RoutedWindowMiddleware(),
             # Innermost, so only the agent's own model calls are its thread's main conversation.
             RootAgentTraceMiddleware(lambda: backend.run.catalog.trace_metadata),
         ],
@@ -350,7 +406,6 @@ def agent(inputs: GraphInputs) -> DeepAgentDefinition:
         name="open-swe",
         model=inputs.agent_model(),
         context_schema=RunContext,
-        metadata=dict.fromkeys(inputs.owner_group_stamps, True),
         routes=parts.routes,
         # The thread's sandbox, for the file and shell tools run in it and for MDA's own use
         # of it, such as the browser's screenshots; the backend's operations work in the

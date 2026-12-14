@@ -19,7 +19,7 @@ class ModelOption(TypedDict):
     hidden: NotRequired[bool]
 
 
-SUPPORTED_MODELS: list[ModelOption] = [
+_ALL_MODELS: list[ModelOption] = [
     {
         "id": "anthropic:claude-opus-5-5",
         "label": "Opus 5.5",
@@ -54,8 +54,8 @@ SUPPORTED_MODELS: list[ModelOption] = [
         "can_be_default": False,
     },
     {
-        "id": "openai:gpt-6.2-astra",
-        "label": "GPT-6.2 Astra",
+        "id": "openai:gpt-6.3-astra",
+        "label": "GPT-6.3 Astra",
         "efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_effort": "low",
         "supports_images": True,
@@ -63,9 +63,17 @@ SUPPORTED_MODELS: list[ModelOption] = [
         "context_window": 272_000,
     },
     {
+        "id": "openai:gpt-6.2-astra",
+        "label": "GPT-6.2 Astra",
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_effort": "low",
+        "supports_images": True,
+        "context_window": 272_000,
+    },
+    {
         "id": "openai:gpt-6.2-sol",
         "label": "GPT-6.2 Sol",
-        "efforts": ["none", "low", "medium", "high", "xhigh"],
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
         "default_effort": "xhigh",
         "supports_images": True,
         "context_window": 272_000,
@@ -128,7 +136,15 @@ SUPPORTED_MODELS: list[ModelOption] = [
     },
 ]
 
+DISABLED_MODEL_PREFIXES = ("google_genai:",)
+SUPPORTED_MODELS = [m for m in _ALL_MODELS if not m["id"].startswith(DISABLED_MODEL_PREFIXES)]
+
 SUPPORTED_MODEL_IDS: frozenset[str] = frozenset(m["id"] for m in SUPPORTED_MODELS)
+DISABLED_MODEL_IDS = tuple(m["id"] for m in _ALL_MODELS if m["id"] not in SUPPORTED_MODEL_IDS)
+# The providers of the supported models, in catalog order.
+MODEL_PROVIDERS: tuple[str, ...] = tuple(
+    dict.fromkeys(m["id"].partition(":")[0] for m in SUPPORTED_MODELS)
+)
 # Models the deployment's Fable switch (ZDR) gates.
 FABLE_MODEL_IDS: frozenset[str] = frozenset(
     m["id"] for m in SUPPORTED_MODELS if m["id"].startswith("anthropic:claude-fable")
@@ -146,7 +162,8 @@ DEFAULT_ROUTING_PERFORMANCE_MODEL: Final[tuple[str, str]] = (DEFAULT_ANTHROPIC_M
 DEFAULT_REVIEW_SCOUT_MODEL: Final[tuple[str, str]] = (DEFAULT_MODEL_ID, DEFAULT_MODEL_EFFORT)
 DEFAULT_THREAD_TITLE_MODEL: Final[tuple[str, str]] = ("openai:gpt-6-luna", "low")
 
-# Cross-provider fallback used when a primary provider fails.
+# Cross-provider fallback used when a primary provider fails, unless an admin or the
+# deployment picks another (``runtime_api.models.FallbackModels``).
 PROVIDER_FALLBACK_MODELS: Final[Mapping[str, str]] = {
     "anthropic": "openai:gpt-6.2-sol",
     "openai": DEFAULT_ANTHROPIC_MODEL,
@@ -173,16 +190,3 @@ def model_supports_images(model_id: str) -> bool:
 def model_context_window(model_id: str) -> int | None:
     option = _option(model_id)
     return None if option is None else option["context_window"]
-
-
-def fallback_model_id_for(primary_model_id: str) -> str | None:
-    """Return the cross-provider fallback model id for a given primary, if any.
-
-    Anthropic primaries fall back to OpenAI and vice versa. Returns ``None``
-    when the provider has no configured cross-provider fallback (e.g. Google,
-    local, or self-hosted providers we don't want to silently route off-host).
-    """
-    provider, sep, _ = primary_model_id.partition(":")
-    if not sep:
-        return None
-    return PROVIDER_FALLBACK_MODELS.get(provider)

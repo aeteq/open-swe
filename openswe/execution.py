@@ -2,22 +2,29 @@
 
 import hashlib
 import json
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Self
+from typing import Final, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from openswe.dashboard.settings_records import SettingsRecords
 from openswe.database import postgres
 from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions
+from openswe.utils import ttl_cache
 from openswe.utils.json_types import JsonObject
 from openswe.utils.time import parse_iso
 
 _profile: ContextVar[ExecutionProfile | None] = ContextVar("execution_profile", default=None)
 _records = SettingsRecords("execution")
+# Profiles read by digest. A digest names one profile for good, so each process reads it once:
+# every call a run makes to the backend binds its profile.
+_kept: OrderedDict[str, ExecutionProfile] = OrderedDict()
+_KEPT_LIMIT: Final = 256
+_KEEP_CACHE_TTL_SECONDS: Final = 3600.0
 
 
 class SandboxAuthority(BaseModel):
@@ -76,21 +83,33 @@ class ExecutionProfile(BaseModel):
 
     async def keep(self) -> str:
         digest = self.digest()
-        key = f"run:{digest}"
-        if await _records.get(key) is None:
-            await _records.put(key, self.model_dump(mode="json"))
-        return digest
+
+        async def _persist() -> str:
+            key = f"run:{digest}"
+            if await _records.get(key) is None:
+                await _records.put(key, self.model_dump(mode="json"))
+            return digest
+
+        return await ttl_cache.cached(
+            f"execution-profile-kept:{digest}", _KEEP_CACHE_TTL_SECONDS, _persist
+        )
 
     @classmethod
     async def kept(cls, digest: str) -> Self:
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("Invalid execution profile reference")
+        if (kept := _kept.get(digest)) is not None:
+            _kept.move_to_end(digest)
+            return cast(Self, kept)
         data = await _records.get(f"run:{digest}")
         if data is None:
             raise LookupError("The run's execution profile is no longer available")
         profile = cls.model_validate(data)
         if profile.digest() != digest:
             raise ValueError("The run's execution profile has changed")
+        _kept[digest] = profile
+        while len(_kept) > _KEPT_LIMIT:
+            _kept.popitem(last=False)
         return profile
 
     @classmethod

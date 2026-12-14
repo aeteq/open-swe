@@ -10,7 +10,8 @@ its name reported, so the backend binds the thread to it; it boots while the run
 and calls the model, and the first call that needs it waits for it. Where preparing reaches
 no sandbox (``SandboxSpec.bind_after_prepare``), the sandbox is asked for while the run
 prepares and calls the model, and reported once it is open (``rt.sandbox_binding``); the
-run's first tool call, whichever it is, waits for that. Opening and booting are retried
+run's first tool call that may reach it waits for that, while one that cannot, such as
+``search_tools``, runs at once (``rt.sandbox_use``). Opening and booting are retried
 while the sandbox service fails transiently; otherwise the backend hears why, from preparing
 or from the call that needed the sandbox. A thread and its sandbox are one: nothing replaces
 a sandbox the thread is bound to, so one that is gone leaves the run unable to open it, and
@@ -46,6 +47,7 @@ from deepagents.backends.protocol import ExecuteResponse
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -67,6 +69,7 @@ from runtime_api.loop import SANDBOX_UNREACHABLE, SandboxGone
 from rt.backend import BackendCallError, Run, RunContext, current_run
 from rt.sandbox_binding import SandboxBinding
 from rt.sandbox_setup import SandboxUnavailableError
+from rt.sandbox_use import SandboxUse
 from rt.tool_errors import SandboxUnreachableError, sandbox_unreachable
 from rt.tools import run_id
 from rt.tracing import MIDDLEWARE_TRACE_POLICY
@@ -217,23 +220,31 @@ class OpenedSandbox:
         await cls._managed(backend).aexecute(_NO_OP)
 
     @staticmethod
-    async def retried[T](attempt: Callable[[], Awaitable[T]], *, failing: str) -> T:
+    async def retried[T](
+        attempt: Callable[[], Awaitable[T]], *, failing: str, write: bool = False
+    ) -> T:
         """``attempt``'s result, retried while the sandbox service fails transiently, for as
         long as a partial outage lasts; raises its last error. ``failing`` logs each retry."""
         deadline = time.monotonic() + OPEN_MAX_ELAPSED_SECONDS
-        for backoff in OPEN_BACKOFF_SECONDS:
+        for index, backoff in enumerate(OPEN_BACKOFF_SECONDS):
             try:
                 return await attempt()
+            except GraphBubbleUp:
+                raise
             except Exception as exc:
                 delay = backoff * random.uniform(0.8, 1.2)
-                if not _transient(exc) or time.monotonic() + delay > deadline:
+                # Always allow one retry after a long first attempt (such as a 120s boot timeout)
+                # so a sandbox that rolled back to stopped gets a fresh start before failing.
+                if not _transient(exc, write=write) or (
+                    index > 0 and time.monotonic() + delay > deadline
+                ):
                     raise
                 logger.warning(failing, exc_info=True, extra={"delay_seconds": delay})
                 await asyncio.sleep(delay)
         return await attempt()
 
 
-def _transient(exc: BaseException) -> bool:
+def _transient(exc: BaseException, *, write: bool = False) -> bool:
     """Whether opening the sandbox again may succeed: the service, not the request, failed."""
     if isinstance(
         exc,
@@ -250,17 +261,22 @@ def _transient(exc: BaseException) -> bool:
         return True
     if isinstance(exc, SandboxClientError):
         # The SDK maps some 5xx answers to errors of its own, or to none, such as a 503.
+        # Proxy config writes run an idempotent no-op probe, so transient 409s from a freshly
+        # booted sandbox closing the in-flight connection are safe to retry there too.
         status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
-        return isinstance(status, int) and status >= 500
+        if isinstance(status, int):
+            return status in _RETRIED_WRITE_STATUS if write else status >= 500
     if isinstance(exc, ProxyConfigRefusedError):
         # MDA's proxy config write keeps the sandbox API's answer only in its message.
         refused = _REFUSED_STATUS.search(str(exc))
         return refused is not None and int(refused[1]) in _RETRIED_WRITE_STATUS
     if isinstance(exc, httpx.TransportError):
         return True
+    if exc.__cause__ is not None:
+        return _transient(exc.__cause__, write=write)
     if exc.__suppress_context__ and exc.__context__ is not None:
         # MDA's proxy config write hides what failed behind its own error, credentials and all.
-        return _transient(exc.__context__)
+        return _transient(exc.__context__, write=write)
     return False
 
 
@@ -280,7 +296,7 @@ async def opened_sandbox(runtime: Runtime) -> OpenedSandbox:
     """Adopt the thread's sandbox or ask for it now, without waiting for it to boot.
 
     The backend reports a sandbox MDA could not open as unreachable when it prepares, with the
-    cause, or the run's first tool call does where the run reports the sandbox behind its
+    cause, or the run's first tool call that may reach it does where the run reports it behind its
     preparation; one that cannot boot is reported by the first call that needs it
     (``booted_sandbox``).
     """
@@ -309,6 +325,7 @@ async def booted_sandbox(runtime: Runtime) -> OpenedSandbox:
         await OpenedSandbox.retried(
             lambda: OpenedSandbox.write_proxy(backend),
             failing="Writing the sandbox's proxy config failed transiently; retrying",
+            write=True,
         )
     except GraphBubbleUp:
         raise
@@ -344,10 +361,28 @@ def _unbooted(exc: Exception) -> RunEndingError:
 
 
 class ManagedSandboxMiddleware(AgentMiddleware):
-    """Hold every tool call until the thread is bound to the sandbox the run opened and the
-    sandbox has booted."""
+    """Hold each tool call that may reach the sandbox until the thread is bound to the
+    sandbox the run opened and the sandbox has booted.
+
+    A call waits unless its tool is marked as reaching neither (``rt.sandbox_use``), or is
+    ``task``, whose subagent's own calls each meet this middleware; one of those waits once it
+    has run if the agent will write its result to the sandbox. ``tools`` finds the run's own
+    tool a call names, which the graph registers none of.
+    """
 
     trace_policy = MIDDLEWARE_TRACE_POLICY
+
+    # deepagents' sync subagent tool: the subagent's calls wait here themselves.
+    _DELEGATES: Final = frozenset({"task"})
+
+    def __init__(self, tools: Callable[[str], BaseTool | None] = lambda _name: None) -> None:
+        self._tools = tools
+
+    def _waits(self, request: ToolCallRequest) -> bool:
+        """Whether ``request``'s call may reach the sandbox, or anything the backend runs there."""
+        if request.tool is not None:
+            return request.tool.name not in self._DELEGATES and SandboxUse.waits(request.tool)
+        return SandboxUse.waits(self._tools(request.tool_call["name"]))
 
     @staticmethod
     async def _bound(run: Run) -> None:
@@ -365,16 +400,34 @@ class ManagedSandboxMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        # No call goes ahead of the thread's binding to its sandbox, nor of its boot: the
-        # backend may run it there, and its proxy callback answers only for a sandbox a thread
-        # is bound to. A sandbox that cannot boot ends the run here.
-        if (planned := _planned(request.runtime)) is not None:
-            await self._bound(planned[0])
-            try:
-                await OpenedSandbox.open(getattr(request.runtime, "backend", None))
-            except GraphBubbleUp, RunEndingError:
-                raise
-            except Exception as exc:
-                # The run ends, rather than the error reaching the model as the call's.
-                raise _unbooted(exc) from exc
-        return await handler(request)
+        # A call that may reach the sandbox goes ahead of neither the thread's binding to it
+        # nor its boot: the backend may run it there, and its proxy callback answers only for
+        # a sandbox a thread is bound to. A sandbox that cannot boot ends the run here.
+        if (planned := _planned(request.runtime)) is None:
+            return await handler(request)
+        if self._waits(request):
+            await self._ready(planned[0], request)
+            return await handler(request)
+        result = await handler(request)
+        # The agent's FilesystemMiddleware, outside this one, writes a long result to the
+        # sandbox: that waits here too, so a sandbox that cannot boot still ends the run.
+        if SandboxUse.offloads(result):
+            await self._ready(planned[0], request)
+        return result
+
+    @classmethod
+    async def _ready(cls, run: Run, request: ToolCallRequest) -> None:
+        """Wait for ``run``'s thread to be bound to its sandbox and for the sandbox to boot;
+        one that cannot boot ends the run."""
+        await cls._bound(run)
+        backend = getattr(request.runtime, "backend", None)
+        try:
+            await OpenedSandbox.retried(
+                lambda: OpenedSandbox.open(backend),
+                failing="Booting the thread's sandbox failed transiently; retrying",
+            )
+        except GraphBubbleUp, RunEndingError:
+            raise
+        except Exception as exc:
+            # The run ends, rather than the error reaching the model as the call's.
+            raise _unbooted(exc) from exc

@@ -8,6 +8,8 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
+from runtime_api import models as runtime_models
+from runtime_api.models import MODEL_PROVIDERS
 
 from openswe.audit_logs import tools as audit_tools
 from openswe.audit_logs.context import current_audit_log
@@ -21,14 +23,39 @@ from openswe.tools.execution_defaults import configure_execution_defaults, read_
 from openswe.tools.mcp_exposure import EXPOSED_TOOLS
 from openswe.users.repository_defaults import RepositoryDefaults
 from openswe.utils.json_types import JsonObject
+from tests.support.models import TestModels
 
 
 async def test_a_save_reaches_cached_reads_at_once(registry_db) -> None:
     assert (await settings_cache.cached_settings()).org_review_guidelines is None
     await upsert_instance_settings(SettingsUpdate(org_guidelines="Shared review policy"))
     assert (await settings_cache.cached_settings()).org_review_guidelines == "Shared review policy"
-    await upsert_instance_settings(SettingsUpdate(org_guidelines="Updated policy"))
+    await settings.INSTANCE_SETTINGS.put(
+        "", {"org_guidelines": "Shared review policy", "fallback_models": {"xai": "xai:retired"}}
+    )
+    await settings.Settings.patch({"org_guidelines": "Updated policy"})
     assert (await settings_cache.cached_settings()).org_review_guidelines == "Updated policy"
+
+
+async def test_unrelated_edit_preserves_disabled_defaults(
+    registry_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = "google_genai:gemini-4-carbon"
+    monkeypatch.setenv("LLM_MODEL_ID", model)
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "high")
+    saved = {
+        "default_agent_model": model,
+        "default_agent_reasoning_effort": "high",
+        "fallback_models": {"openai": model},
+    }
+    await settings.INSTANCE_SETTINGS.put("", saved)
+    await settings.Settings.patch({"org_guidelines": "Updated policy"})
+    assert (await settings_cache.cached_settings()).default_model("agent") == (
+        TestModels.DEFAULT,
+        TestModels.DEFAULT_EFFORT,
+    )
+    stored = await settings.INSTANCE_SETTINGS.get()
+    assert stored and saved.items() <= stored.items()
 
 
 async def test_a_failed_store_read_is_not_cached(
@@ -154,6 +181,51 @@ def test_protected_paths_are_plain_repository_pathspecs() -> None:
     for path in (":(exclude)src", "../secrets", "a/./b", "line\nbreak", "ci/[yml", "ci/\\"):
         with pytest.raises(ValidationError):
             SettingsUpdate(protected_paths=[path])
+
+
+@pytest.mark.parametrize(
+    ("backups", "error"),
+    [
+        ({"ollama": TestModels.OPENAI}, "isn't a model provider"),
+        ({"ollama": None}, "isn't a model provider"),
+        ({"anthropic": "openai:retired"}, "isn't a supported model"),
+        ({"openai": TestModels.FABLE}, "cannot be a backup model"),
+        ({"anthropic": TestModels.ANTHROPIC_ALT}, "must come from another provider"),
+        ({"openai": TestModels.FIREWORKS}, "isn't served through the LangSmith gateway"),
+    ],
+)
+def test_a_backup_model_is_another_gateway_providers_default_capable_model(
+    monkeypatch: pytest.MonkeyPatch, backups: dict[str, str | None], error: str
+) -> None:
+    # As if Fireworks models ran on the deployment's own hosts rather than through the gateway.
+    monkeypatch.delitem(runtime_models._GATEWAY_PROVIDER_PATHS, "fireworks")
+    with pytest.raises(ValidationError, match=error):
+        SettingsUpdate(fallback_models=backups)
+
+
+def test_backup_models_layer_an_admins_choice_over_the_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    update = SettingsUpdate(fallback_models={"anthropic": None, "fireworks": TestModels.OPENAI})
+    assert SettingsUpdate(fallback_models={}).fallback_models is None
+    monkeypatch.setenv("LLM_FALLBACK_MODEL_ID", TestModels.ANTHROPIC)
+    # A choice the catalog no longer allows falls back to the deployment's.
+    stored = settings.Settings(
+        {"fallback_models": {**(update.fallback_models or {}), "xai": "xai:retired"}}
+    )
+
+    assert stored.response()["fallback_models"] == update.fallback_models
+    assert stored.response()["fallback_model_defaults"] == dict.fromkeys(
+        MODEL_PROVIDERS, TestModels.ANTHROPIC
+    )
+    assert {
+        provider: (stored.fallbacks.for_provider(provider), stored.fallbacks.source(provider))
+        for provider in ("anthropic", "fireworks", "xai")
+    } == {
+        "anthropic": (None, "setting"),
+        "fireworks": (TestModels.OPENAI, "setting"),
+        "xai": (TestModels.ANTHROPIC, "env"),
+    }
 
 
 @pytest.mark.parametrize(

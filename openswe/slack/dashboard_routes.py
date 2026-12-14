@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.responses import RedirectResponse
 
 from openswe.audit_logs.middleware import audit_endpoint
-from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, session_is_admin
+from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, DashboardReadDep, session_is_admin
 from openswe.dashboard.oauth import session_user_id
 from openswe.slack.allowed_bots import (
     AllowedSlackBot,
@@ -17,9 +17,11 @@ from openswe.slack.allowed_bots import (
 )
 from openswe.slack.channel_options import (
     SlackChannelDirectory,
+    SlackChannelOption,
     list_slack_channels,
     refresh_directory,
 )
+from openswe.slack.channels import SlackChannel
 from openswe.slack.client import get_slack_user_names
 from openswe.slack.connect import router as connect_router
 from openswe.slack.dm import CONCIERGE_TS, open_dm
@@ -27,10 +29,9 @@ from openswe.slack.http import SlackClient, slack_http_errors, slack_identity
 from openswe.slack.links import SlackLink
 from openswe.slack.records import lookup_slack_thread_id
 from openswe.slack.user_options import SlackUserDirectory, SlackUserOption
+from openswe.threads.store import THREADS
 from openswe.threads.summary import assert_thread_readable
 from openswe.users import User
-from openswe.utils.json_types import thread_metadata
-from openswe.utils.thread_ops import langgraph_client
 
 router = APIRouter(tags=["slack"])
 router.include_router(connect_router)
@@ -89,8 +90,11 @@ async def api_concierge(
     channel_id = await open_dm(user.slack_user_id)
     thread_id = await lookup_slack_thread_id(channel_id, CONCIERGE_TS) if channel_id else None
     if thread_id:
-        thread = await langgraph_client().threads.get(thread_id)
-        assert_thread_readable(thread_metadata(thread), session["sub"], session.get("email"))
+        thread = await THREADS.get(thread_id)
+        if thread is None:
+            thread_id = None
+        else:
+            assert_thread_readable(thread.metadata, session["sub"], session.get("email"))
     return {"thread_id": thread_id, "channel_id": channel_id}
 
 
@@ -119,6 +123,19 @@ async def api_refresh_slack_channels(
     """Walk Slack's channels again now; the directory reloads when the walk ends."""
     await refresh_directory(by=session_user_id(session))
     return _visible_channels(await list_slack_channels(), session)
+
+
+@router.get("/slack/personal-listening-channels")
+async def api_personal_listening_channels(reader: DashboardReadDep) -> SlackChannelDirectory:
+    slack_user_id = reader.user.slack_user_id
+    await reader.close()
+    async with slack_http_errors():
+        channels = [
+            SlackChannelOption.of(channel)
+            async for channel in SlackChannel.personal_listening_channels(slack_user_id)
+        ]
+    channels.sort(key=lambda channel: channel.name.casefold())
+    return SlackChannelDirectory(channels=channels)
 
 
 def _visible_channels(

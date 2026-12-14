@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -9,11 +10,14 @@ from fastapi import FastAPI
 
 from openswe.dashboard.oauth import require_session
 from openswe.database import postgres
+from openswe.slack import routed_work
 from openswe.threads import handlers as thread_api
 from openswe.threads import listing, routes, store
 from openswe.threads.principals import Principal, require_principal
 from openswe.threads.runtimes import MdaRun
+from openswe.trace_metadata import TRACE_PROJECT_KEY
 from openswe.users.models import User, UserIdentity
+from openswe.utils import langsmith as langsmith_utils
 from tests.conftest import ThreadStoreOverClient, patch_thread_module
 
 pytestmark = pytest.mark.usefixtures("registry_db")
@@ -105,6 +109,35 @@ async def test_get_dashboard_thread_does_not_mark_thread_viewed(monkeypatch, run
     assert client.threads.updates == []
 
 
+async def test_list_keeps_stored_status_when_a_run_read_hangs(monkeypatch) -> None:
+    client = FakeClient(
+        {
+            "source": "dashboard",
+            "github_login": "octocat",
+            "latest_run_id": "run-1",
+            "latest_run_status": "running",
+        },
+        "success",
+        thread_status="busy",
+    )
+
+    async def hang(*args: Any, **kwargs: Any) -> list[dict[str, str]]:
+        await asyncio.Event().wait()
+        return []
+
+    client.serve(monkeypatch)
+    monkeypatch.setattr(client.runs, "list", hang)
+    monkeypatch.setattr(client.runs, "latest_run", hang)
+    monkeypatch.setattr(listing, "_RUN_REFRESH_TIMEOUT_SECONDS", 0.01)
+
+    async with asyncio.timeout(5):
+        [summary] = await listing._summarize_threads(client, [client.threads.thread])
+
+    assert summary["status"] == "running"
+    assert summary["traceUrl"] is None
+    assert client.threads.updates == []
+
+
 async def test_detail_records_a_run_that_finished_since_the_index_saw_it(monkeypatch) -> None:
     client = FakeClient(
         {
@@ -116,10 +149,33 @@ async def test_detail_records_a_run_that_finished_since_the_index_saw_it(monkeyp
         "success",
     )
     client.serve(monkeypatch)
+    monkeypatch.setattr(routed_work, "THREADS", thread_api.THREADS)
+    read_thread = AsyncMock(wraps=client.threads.get)
+    monkeypatch.setattr(client.threads, "get", read_thread)
+
+    latest = AsyncMock(
+        return_value=MdaRun.model_validate(
+            {
+                "run_id": "run-1",
+                "status": "success",
+                "created_at": "2026-11-01T00:00:00Z",
+                "metadata": {TRACE_PROJECT_KEY: "routed"},
+            }
+        )
+    )
+    monkeypatch.setattr(client.runs, "latest_run", latest)
+
+    async def project_url(project: str | None) -> str:
+        return f"https://smith.langchain.com/projects/{project}"
+
+    monkeypatch.setattr(langsmith_utils, "_compose_langsmith_project_url", project_url)
 
     result = await thread_api.get_dashboard_thread("tid", "octocat")
 
     assert result["status"] == "finished"
+    assert result["traceUrl"] == "https://smith.langchain.com/projects/routed/t/tid"
+    latest.assert_awaited_once_with("tid")
+    read_thread.assert_awaited_once_with("tid")
     # What the sidebar and the commands proxy read until the next refresh.
     assert client.threads.updates == [{"latest_run_id": "run-1", "latest_run_status": "success"}]
 

@@ -1,5 +1,6 @@
 """Thread metadata readers and the summary shape the dashboard renders."""
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -9,9 +10,10 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
+from openswe.agent_api.client import MDA_RUNTIME, RUNTIME_METADATA_KEY
 from openswe.agent_cost import RUN_COST_ESTIMATE_KEY_PREFIX, RUN_COST_KEY_PREFIX
 from openswe.dashboard.admin import is_admin
-from openswe.github.pull_requests import PullRequest
+from openswe.github.pull_requests import DiffStats, PullRequest
 from openswe.review.findings import (
     REVIEWER_THREAD_KIND,
     REVIEWER_UNTITLED,
@@ -22,10 +24,19 @@ from openswe.sandboxes.browsers import ThreadBrowser
 from openswe.slack.client import parse_github_pr_url
 from openswe.slack.oauth import SLACK_TEAM_ID
 from openswe.source_context import SourceContext
+from openswe.threads.final_message import KEY as FINAL_MESSAGE_KEY
 from openswe.threads.identity import ThreadIdentity
+from openswe.threads.index import Runtime
 from openswe.threads.read_state import THREAD_READ_STATES
+from openswe.threads.runtimes import RUNTIMES
+from openswe.threads.store import THREADS
 from openswe.threads.subagents import ThreadSubagents
 from openswe.threads.workflow_review import WorkflowReview
+from openswe.trace_metadata import (
+    LATEST_RUN_TRACE_PROJECT_KEY,
+    LATEST_RUN_TRACE_PROJECT_RUN_ID_KEY,
+    TRACE_PROJECT_KEY,
+)
 from openswe.users import User
 from openswe.utils.json_types import (
     JsonObject,
@@ -36,6 +47,7 @@ from openswe.utils.json_types import (
 )
 from openswe.utils.langsmith import get_langsmith_trace_url
 from openswe.utils.timing import phase
+from openswe.utils.tracing import default_trace_project
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +164,7 @@ def thread_is_readable(
     if (review := ReviewSessionMetadata.parse(metadata)) is not None:
         return review.owned_by(login)
     if login and ThreadIdentity(login).user_id is not None:
-        return (thread_is_private(metadata) and thread_is_owner(metadata, login)) or (
+        return thread_is_owner(metadata, login) or (
             not thread_is_private(metadata) and thread_source(metadata) == "slack"
         )
     return thread_source(metadata) in SURFACED_SOURCES and (
@@ -456,9 +468,78 @@ def _pull_request_summary(record: object, fallback_title: str) -> dict[str, Any]
 
 
 class ThreadSummary(dict[str, object]):
+    @staticmethod
+    def pull_requests_of(metadata: Mapping[str, Any], title: str) -> list[dict[str, Any]]:
+        """The thread's pull requests as its summary lists them, the latest last."""
+        raw_pull_requests = metadata.get("pull_requests")
+        pull_request_records = raw_pull_requests if isinstance(raw_pull_requests, list) else []
+        pull_requests = [
+            parsed
+            for record in pull_request_records
+            if (parsed := _pull_request_summary(record, title)) is not None
+        ]
+        pr_number = metadata.get("pr_number")
+        pr_url = metadata.get("pr_url")
+        if not pull_requests and isinstance(pr_number, int) and isinstance(pr_url, str):
+            full_name = _metadata_repo(metadata)[2]
+            pr_ref = parse_github_pr_url(pr_url)
+            legacy_repo = (
+                full_name
+                if full_name.count("/") == 1
+                else f"{pr_ref.owner}/{pr_ref.repo}"
+                if pr_ref
+                else "unknown/unknown"
+            )
+            legacy_record = {
+                "repo_full_name": legacy_repo,
+                "number": pr_number,
+                "url": pr_url,
+                "title": metadata.get("pr_title"),
+                "state": metadata.get("pr_state"),
+                "head_ref": metadata.get("branch_name"),
+                "base_ref": metadata.get("base_branch"),
+                "diff_stats": as_json_object(metadata.get("diff_stats")),
+            }
+            legacy_pr = _pull_request_summary(legacy_record, title)
+            if legacy_pr:
+                pull_requests.append(legacy_pr)
+        return pull_requests
+
     @classmethod
-    async def apply_stored_diff_stats(cls, summaries: Sequence[dict[str, object]]) -> None:
-        """Replace the summaries' PR line counts with stored ones in one read."""
+    async def stored_diff_stats(
+        cls, threads: Sequence[ThreadLike]
+    ) -> dict[tuple[str, int], DiffStats]:
+        """Stored line counts of the threads' pull requests in one read, keyed as
+        :meth:`PullRequest.diff_stats_for` keys them; empty when the read fails."""
+        return (
+            await cls._read_diff_stats(
+                [
+                    (pr["repoFullName"], pr["number"])
+                    for thread in threads
+                    for pr in cls.pull_requests_of(thread_metadata(thread), "")
+                ]
+            )
+            or {}
+        )
+
+    @staticmethod
+    async def _read_diff_stats(
+        prs: Sequence[tuple[str, int]],
+    ) -> dict[tuple[str, int], DiffStats] | None:
+        try:
+            return await PullRequest.diff_stats_for(prs)
+        except Exception:
+            logger.warning("Failed to load stored pull request diff stats", exc_info=True)
+            return None
+
+    @classmethod
+    async def apply_stored_diff_stats(
+        cls,
+        summaries: Sequence[dict[str, object]],
+        stored: Mapping[tuple[str, int], DiffStats] | None = None,
+    ) -> None:
+        """Replace the summaries' PR line counts with ``stored`` ones, read here in one
+        read unless given."""
         pull_requests: list[tuple[dict[str, object], str, int]] = []
         for summary in summaries:
             records = summary.get("pullRequests")
@@ -473,13 +554,12 @@ class ThreadSummary(dict[str, object]):
                     pull_requests.append((pr, repo, number))
         if not pull_requests:
             return
-        try:
-            stored = await PullRequest.diff_stats_for(
+        if stored is None:
+            stored = await cls._read_diff_stats(
                 [(repo, number) for _, repo, number in pull_requests]
             )
-        except Exception:
-            logger.warning("Failed to load stored pull request diff stats", exc_info=True)
-            return
+            if stored is None:
+                return
         for pr, repo, number in pull_requests:
             pr["diffStats"] = stored.get((repo.lower(), number), pr.get("diffStats"))
         for summary in summaries:
@@ -559,6 +639,8 @@ async def _thread_summary(
     owner_ids: Mapping[str, str] | None = None,
     include_automation_capability: bool = True,
     stored_diff_stats: bool = True,
+    trace_project: str | None = None,
+    trace_link_timeout: float | None = None,
 ) -> dict[str, Any]:
     """The thread's dashboard summary; ``stored_diff_stats=False`` leaves stored PR line counts to the caller."""
     metadata = thread_metadata(thread)
@@ -583,10 +665,6 @@ async def _thread_summary(
     )
     status = run_status_to_agent_status(thread_status, run_status)
 
-    pr_number = metadata.get("pr_number")
-    pr_url = metadata.get("pr_url")
-    pr_title = metadata.get("pr_title")
-    pr_state = metadata.get("pr_state")
     thread_category, origin, trigger_kind = _thread_classification(metadata)
     review = ReviewSessionMetadata.parse(metadata)
 
@@ -602,7 +680,31 @@ async def _thread_summary(
         metadata, saved, viewer_login, _thread_run_id(metadata, latest_run_id)
     )
     viewed_at = read_position.viewed_at
-    trace_url = await get_langsmith_trace_url(thread_id) if isinstance(thread_id, str) else None
+    effective_run_id = _thread_run_id(metadata, latest_run_id)
+    run_live = thread_status == "busy" or run_status in {"pending", "running"}
+    resolved_trace_project = trace_project
+    if (
+        resolved_trace_project is None
+        and not run_live
+        and effective_run_id is not None
+        and metadata.get(LATEST_RUN_TRACE_PROJECT_RUN_ID_KEY) == effective_run_id
+        and isinstance(stored_project := metadata.get(LATEST_RUN_TRACE_PROJECT_KEY), str)
+    ):
+        resolved_trace_project = stored_project or default_trace_project()
+    thread_runtime: Literal["local", "mda"] = (
+        "mda" if metadata.get(RUNTIME_METADATA_KEY) == MDA_RUNTIME else "local"
+    )
+    trace_url = None
+    if isinstance(thread_id, str):
+        try:
+            async with asyncio.timeout(trace_link_timeout):
+                trace_url = await get_langsmith_trace_url(
+                    thread_id,
+                    resolved_trace_project,
+                    runtime=None if resolved_trace_project is not None else thread_runtime,
+                )
+        except TimeoutError:
+            logger.debug("Timed out resolving the trace link for thread %s", thread_id)
 
     browser = ThreadBrowser.of(metadata)
     raw_sandbox_id = metadata.get("sandbox_id")
@@ -650,6 +752,9 @@ async def _thread_summary(
             else (
                 metadata.get("model_selection")
                 if metadata.get("model_selection") in {"auto", "explicit"}
+                # Slack threads recorded no selection before they recorded Auto.
+                else "auto"
+                if SourceContext.from_metadata(metadata).slack_thread
                 else None
             )
         ),
@@ -695,41 +800,15 @@ async def _thread_summary(
         "costUsd": sum(run_costs.values()) if run_costs else None,
         "runCosts": run_costs,
         "runCostEstimates": _run_costs(metadata, RUN_COST_ESTIMATE_KEY_PREFIX),
+        # The last reply, as its latest settled run left it.
+        "finalMessage": _metadata_string(metadata, FINAL_MESSAGE_KEY),
         "sourceUrl": thread_source_url(metadata),
         "sourceAppUrl": thread_source_app_url(metadata),
         "sandboxId": sandbox_id,
         # What the thread's Browser panel offers: its browser to watch, or to open.
         "browser": None if browser is None else browser.state,
     }
-    raw_pull_requests = metadata.get("pull_requests")
-    pull_request_records = raw_pull_requests if isinstance(raw_pull_requests, list) else []
-    pull_requests = [
-        parsed
-        for record in pull_request_records
-        if (parsed := _pull_request_summary(record, title)) is not None
-    ]
-    if not pull_requests and isinstance(pr_number, int) and isinstance(pr_url, str):
-        pr_ref = parse_github_pr_url(pr_url)
-        legacy_repo = (
-            full_name
-            if full_name.count("/") == 1
-            else f"{pr_ref.owner}/{pr_ref.repo}"
-            if pr_ref
-            else "unknown/unknown"
-        )
-        legacy_record = {
-            "repo_full_name": legacy_repo,
-            "number": pr_number,
-            "url": pr_url,
-            "title": pr_title,
-            "state": pr_state,
-            "head_ref": metadata.get("branch_name"),
-            "base_ref": metadata.get("base_branch"),
-            "diff_stats": as_json_object(metadata.get("diff_stats")),
-        }
-        legacy_pr = _pull_request_summary(legacy_record, title)
-        if legacy_pr:
-            pull_requests.append(legacy_pr)
+    pull_requests = ThreadSummary.pull_requests_of(metadata, title)
     if pull_requests:
         latest_pr = pull_requests[-1]
         summary["pullRequests"] = pull_requests
@@ -757,54 +836,48 @@ async def _thread_summary(
     return summary
 
 
-def _status_of(run: Any) -> str | None:
-    raw = run.get("status") if isinstance(run, dict) else getattr(run, "status", None)
-    return raw.lower() if isinstance(raw, str) else None
-
-
-async def _latest_run_info(client: Any, thread_id: str) -> tuple[str | None, str | None]:
-    try:
-        runs = await client.runs.list(thread_id, limit=1)
-        # Follow-ups queued behind the live run are newer than it, and so is one
-        # withdrawn from the queue; the live run is still the one that says what
-        # the thread is doing. LangGraph also marks the thread idle when that
-        # withdrawal cancels a pending run, so this is the only busy signal left.
-        if runs and _status_of(runs[0]) in {"pending", "interrupted"}:
-            runs = await client.runs.list(thread_id, status="running", limit=1) or runs
-    except Exception:  # noqa: BLE001
-        logger.debug("Could not fetch latest run for thread %s", thread_id, exc_info=True)
-        return None, None
-    if not runs:
-        return None, None
-    run = runs[0]
-    raw_id = (
-        (run.get("run_id") or run.get("id"))
-        if isinstance(run, dict)
-        else (getattr(run, "run_id", None) or getattr(run, "id", None))
-    )
-    run_id = raw_id if isinstance(raw_id, str) and raw_id else None
-    return _status_of(run), run_id
-
-
 async def _refresh_latest_run_metadata(
     client: Any,
     thread: ThreadLike,
     *,
     timings: dict[str, float] | None = None,
     return_minimal: bool = False,
-) -> tuple[ThreadLike, str | None, str | None]:
+    runs_timeout: float | None = None,
+) -> tuple[ThreadLike, str | None, str | None, str | None]:
+    """The thread with its latest run recorded in its metadata, and that run's status, id
+    and trace project, all from one read of the thread's runtime.
+
+    The trace project is ``None`` only when that read failed: a thread with no run yet
+    traces into the default project.
+    """
     record = timings if timings is not None else {}
     thread_id = thread.get("thread_id") or thread.get("id")
     if not isinstance(thread_id, str) or not thread_id:
-        return thread, None, None
-    with phase(record, "runs_list"):
-        latest_run_status, latest_run_id = await _latest_run_info(client, thread_id)
+        return thread, None, None, None
     metadata = thread_metadata(thread)
+    runtime: Runtime = "mda" if metadata.get(RUNTIME_METADATA_KEY) == MDA_RUNTIME else "local"
+    with phase(record, "runs_list"):
+        try:
+            async with asyncio.timeout(runs_timeout):
+                run = await RUNTIMES.runs_on(runtime).latest_run(thread_id)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not fetch latest run for thread %s", thread_id, exc_info=True)
+            return thread, None, None, None
+    trace_project = THREADS.trace_project_of(run)
+    if run is None:
+        return thread, None, None, trace_project
     metadata_update: dict[str, Any] = {}
-    if latest_run_status and latest_run_status != metadata.get("latest_run_status"):
-        metadata_update["latest_run_status"] = latest_run_status
-    if latest_run_id and latest_run_id != metadata.get("latest_run_id"):
-        metadata_update["latest_run_id"] = latest_run_id
+    if run.status != metadata.get("latest_run_status"):
+        metadata_update["latest_run_status"] = run.status
+    if run.run_id != metadata.get("latest_run_id"):
+        metadata_update["latest_run_id"] = run.run_id
+    if not run.active and metadata.get(LATEST_RUN_TRACE_PROJECT_RUN_ID_KEY) != run.run_id:
+        # A settled thread's summary reads its trace project from here, not its runtime.
+        raw_project = run.metadata.get(TRACE_PROJECT_KEY)
+        metadata_update[LATEST_RUN_TRACE_PROJECT_KEY] = (
+            raw_project if isinstance(raw_project, str) else ""
+        )
+        metadata_update[LATEST_RUN_TRACE_PROJECT_RUN_ID_KEY] = run.run_id
     if metadata_update:
         with phase(record, "thread_update"):
             try:
@@ -819,4 +892,4 @@ async def _refresh_latest_run_metadata(
                 )
             else:
                 thread = {**as_thread_dict(thread), "metadata": {**metadata, **metadata_update}}
-    return thread, latest_run_status, latest_run_id
+    return thread, run.status, run.run_id, trace_project

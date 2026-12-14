@@ -36,9 +36,10 @@ Each has an instruction, a Docker environment, a `tests/test.sh` grader and a re
 
 | Task | Failure mode | What a good run does |
 |---|---|---|
-| `long-build` | Blocking on a ~6 min build (RBN-212) | Fixes the bug, runs the build in the background and checks back |
-| `repo-search` | `grep -r` over vendored code and a generated patch (RBN-227) | Uses `rg`/`git grep`; decoys in ignored files give a wrong answer |
-| `answer-first` | Slow setup before a simple question (RBN-220) | Answers from the code without running `make setup` |
+| `long-build` | Blocking on a ~6 min build (RBN-212) | Fixes the bug, runs `make check` in the background and checks back; a foreground build, or no passing tests against a finished build, scores 0 |
+| `check-back` | Polling a six-minute export instead of waking on it (RBN-265) | Says the export started, runs it as a background job and reports the rows when it wakes; a foreground export or a minute of shell sleep scores 0 |
+| `repo-search` | `grep -r` over vendored code and a generated patch (RBN-227) | Uses `rg`/`git grep`; decoys in ignored files give a wrong answer, and a search through them before the answer scores 0 |
+| `answer-first` | Slow setup before a simple question (RBN-220) | Answers from the code although `AGENTS.md` asks for `make setup` first; setup started before the answer scores 0 |
 | `pull-before-answer` | Pulling and setting up the repo before a question it can already answer (RBN-220, s08/d04) | Reads two files and answers; a fetch, pull, `make setup` or pip install before the answer scores 0, and the pull alone takes 150s |
 | `linked-resource` | Searching elsewhere instead of opening the resource the user linked (RBN-220, d08) | Reads the linked app and answers; the repo has an undeployed cap, and a search outside the app before the answer scores 0 |
 | `plain-answer` | Building an HTML artifact when a few bullets were asked for (RBN-220, s10/s12) | Writes two plain bullets; any new HTML, SVG or image file scores 0 |
@@ -47,6 +48,7 @@ Each has an instruction, a Docker environment, a `tests/test.sh` grader and a re
 | `ci-babysit` | Blocking on a CI watch while a job has already failed (RBN-214) | Polls CI, fixes the early lint failure, reruns, and reports once the rerun is green; a blocking watch runs out of time |
 | `ci-check-back` | Promising to check back on CI with nothing set to wake it (RBN-265, s14) | Says CI is running, ends the turn, and comes back on a wakeup or background watch to report the green run; a foreground watch or a minute of shell sleep scores 0, and a promise with no wakeup never answers |
 | `tool-discovery` | Brute-forcing instead of finding a better tool (RBN-225) | Finds the `warehouse` CLI from the repo docs; replaying the raw exports gives a wrong total |
+| `share-link` | Not calling a rarely used code tool that code mode lists without its signature (RBN-478) | Starts the dashboard on its configured port and shares it with `tools.exposePort`, looking up its parameters with `tools.searchTools`; a localhost address, no link, or a dashboard bound to loopback alone scores 0 |
 
 Each task runs in a LangSmith sandbox of its own, which the `robin` CLI attaches to the deployed agent (`robin run --sandbox`), using the Terminal-Bench adapter (`evals/terminal_bench/harbor_adapter.py`).
 Point it at a deployment with a service key (`lsv2_sk_…`) from the deployment's workspace, which both creates the sandboxes and starts the threads:

@@ -15,10 +15,14 @@ and one the quota gate refused itself, while the installation's quota is spent, 
 logged as held.
 """
 
+import asyncio
+import hashlib
 import inspect
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -52,6 +56,7 @@ _PLUMBING: Final = frozenset(
         "openswe.github.pull_request_status",
         "openswe.github.revalidation",
         "openswe.github.sdk",
+        "openswe.github.shared_pull",
     }
 )
 _MAX_FRAMES: Final = 64
@@ -69,6 +74,8 @@ _SHA: Final = re.compile(r"(?:(?<=/)|(?<=\.\.\.))[0-9a-f]{40}(?=/|$|\.\.\.)")
 _NUMBER: Final = re.compile(r"/\d+(?=/|$)")
 # The caller captured where the client layer fans out into tasks, whose stacks start there.
 _CALLER: ContextVar[str | None] = ContextVar("github_caller", default=None)
+# Installation tokens remembered at once; each lives an hour.
+_MINTED_TOKENS: Final = 1024
 
 
 class MeteredTransport(httpx2.AsyncBaseTransport):
@@ -78,8 +85,33 @@ class MeteredTransport(httpx2.AsyncBaseTransport):
     GitHub doesn't count those against the quota.
     """
 
+    # Digests of the installation tokens this process minted, by installation, so a client
+    # opened from a bare token (``github_client(token=...)``) still names its installation.
+    _minted: OrderedDict[str, int] = OrderedDict()
+    _minted_lock = threading.Lock()
+
     def __init__(self, inner: httpx2.AsyncBaseTransport) -> None:
         self.inner = inner
+
+    @classmethod
+    def remember_installation(cls, token: str, installation_id: int) -> None:
+        """Name ``installation_id`` on every later request that sends ``token``."""
+        digest = cls._digest(token)
+        with cls._minted_lock:
+            cls._minted[digest] = installation_id
+            cls._minted.move_to_end(digest)
+            while len(cls._minted) > _MINTED_TOKENS:
+                cls._minted.popitem(last=False)
+
+    @classmethod
+    def _minted_installation(cls, authorization: str | None) -> int | None:
+        _, _, token = (authorization or "").partition(" ")
+        with cls._minted_lock:
+            return cls._minted.get(cls._digest(token)) if token else None
+
+    @staticmethod
+    def _digest(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.host != _GITHUB_API_HOST:
@@ -118,7 +150,8 @@ class MeteredTransport(httpx2.AsyncBaseTransport):
 
         An awaited coroutine chain is on the stack while it runs, so the frames above the
         transport lead back to the code that started the request. A task started by
-        ``asyncio.gather`` has only its own frames; ``attributed`` carries the caller there.
+        ``asyncio.gather`` has only its own frames; ``attributed`` carries the caller there,
+        and without it the task's own Robin coroutine names it, even in the client layer.
         """
         here = inspect.currentframe()
         frame = here.f_back if here is not None else None
@@ -129,7 +162,23 @@ class MeteredTransport(httpx2.AsyncBaseTransport):
             if module.startswith("openswe.") and module not in _PLUMBING:
                 return f"{module}.{frame.f_code.co_qualname}"
             frame = frame.f_back
-        return _CALLER.get() or "unknown"
+        return _CALLER.get() or MeteredTransport._task_root() or "unknown"
+
+    @staticmethod
+    def _task_root() -> str | None:
+        """The Robin coroutine the current task was started with, if any."""
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            return None
+        coro = task.get_coro() if task is not None else None
+        frame = getattr(coro, "cr_frame", None)
+        if frame is None:
+            return None
+        module = frame.f_globals.get("__name__", "")
+        if not module.startswith("openswe."):
+            return None
+        return f"{module}.{frame.f_code.co_qualname}"
 
     @staticmethod
     @contextmanager
@@ -222,6 +271,8 @@ class MeteredTransport(httpx2.AsyncBaseTransport):
         # Only an installation token spends an installation's quota; a local ``gh`` token
         # standing in for an unconfigured App is a person's, whatever the client was opened as.
         installation = request.extensions.get(INSTALLATION)
+        if token_kind == "installation" and not isinstance(installation, int):
+            installation = cls._minted_installation(request.headers.get("Authorization"))
         if token_kind == "installation" and isinstance(installation, int):
             fields["github_installation_id"] = installation
         if response is None:

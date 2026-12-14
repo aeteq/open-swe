@@ -245,6 +245,7 @@ async def api_update_pull_request_description(
 ) -> None:
     async with _as_viewer(session, owner, repo) as repository:
         await repository.pull_request(pr_number).update_description(update.body)
+    await Topic.wrote_to_github(PullRequestKey.of(owner, repo, pr_number))
 
 
 @router.get("/reviews/{owner}/{repo}/{pr_number}/labels")
@@ -253,9 +254,12 @@ async def api_get_pull_request_labels(
     repo: str,
     pr_number: int,
     session: dict[str, Any] = SESSION_DEP,
+    selected_only: bool = False,
 ) -> PullRequestLabels:
     async with _as_viewer(session, owner, repo) as repository:
-        return await PullRequestLabels.read(repository.pull_request(pr_number))
+        return await PullRequestLabels.read(
+            repository.pull_request(pr_number), selected_only=selected_only
+        )
 
 
 @router.patch("/reviews/{owner}/{repo}/{pr_number}/labels", status_code=204)

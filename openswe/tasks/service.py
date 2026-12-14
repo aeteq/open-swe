@@ -32,8 +32,10 @@ from openswe.tasks.schemas import LaunchedThread, Run, Thread, ThreadMetadata, u
 from openswe.threads.access import resolve_run_email
 from openswe.threads.creation import create_thread
 from openswe.threads.identity import ThreadIdentity
-from openswe.threads.runtimes import RUNTIMES
+from openswe.threads.index import MDA_TENANT_KEY
+from openswe.threads.runtimes import RUNTIMES, MdaRuntime
 from openswe.threads.status import refresh_thread_status
+from openswe.threads.store import THREADS
 from openswe.threads.summary import assert_thread_postable, assert_thread_readable
 from openswe.tools.schedule_thread_wakeup import cancel_thread_wakeups
 from openswe.tools.threads import resolve_thread_actor
@@ -440,8 +442,11 @@ async def index_worker(
     delegation: store.TaskDelegation,
     metadata: ThreadMetadata,
     extra: Mapping[str, JsonValue] | None = None,
+    *,
+    tenant: str | None = None,
 ) -> None:
-    """Make the reserved worker an indexed thread with its coordinator's owner and sandbox."""
+    """Make the reserved worker an indexed thread with its coordinator's owner and sandbox,
+    written in ``tenant``, the one MDA scoped the thread to when it launched it."""
     if delegation.cancelled:
         raise ValueError("This worker was cancelled; create a new worker for further work")
     if not metadata.sandbox_id:
@@ -455,7 +460,7 @@ async def index_worker(
         delegation.worker_thread_id,
         title=delegation.instructions[:80],
         if_exists="do_nothing",
-        metadata=worker_metadata,
+        metadata={**worker_metadata, **({MDA_TENANT_KEY: tenant} if tenant else {})},
     )
     persisted = Thread.model_validate(
         await client.threads.get(delegation.worker_thread_id)
@@ -534,7 +539,7 @@ class Delegation:
             effort=self.effort,
             launch_request_id=request_id,
         )
-        await Topic.TASK_WORKERS.invalidate(key=self.actor.thread_id)
+        await workers_changed(self.actor.thread_id)
         return reserved
 
     async def launched_by(self, request_id: str) -> tuple[store.Task, store.TaskDelegation] | None:
@@ -607,7 +612,11 @@ async def register_async_worker(
         delegation = await delegation.picking(model, effort)
     task, reserved = await delegation.reserve(worker_thread_id, resolved_instructions, request_id)
     await index_worker(
-        task, reserved, delegation.metadata, {MDA_GRAPH_METADATA_KEY: MDA_WORKER_GRAPH_ID}
+        task,
+        reserved,
+        delegation.metadata,
+        {MDA_GRAPH_METADATA_KEY: MDA_WORKER_GRAPH_ID},
+        tenant=MdaRuntime.scoped_tenant(child),
     )
     # MDA started its run, not the thread router, which marks the threads it runs busy.
     await refresh_thread_status(worker_thread_id)
@@ -781,7 +790,13 @@ async def cancel_worker(worker_thread_id: str, *, silently: bool = False) -> Non
         await TaskMessage.withdraw(coordinator_thread_id, sender_thread_id=worker_thread_id)
     await cancel_thread_wakeups(worker_thread_id)
     if coordinator_thread_id is not None:
-        await Topic.TASK_WORKERS.invalidate(key=coordinator_thread_id)
+        await workers_changed(coordinator_thread_id)
+
+
+async def workers_changed(coordinator_thread_id: str) -> None:
+    await Topic.TASK_WORKERS.invalidate(key=coordinator_thread_id)
+    if (coordinator := await THREADS.get(coordinator_thread_id)) is not None:
+        await Topic.THREADS.activity(None, coordinator.metadata)
 
 
 async def control_worker(

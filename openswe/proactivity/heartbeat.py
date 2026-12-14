@@ -1,15 +1,12 @@
-"""Robin's proactive check-in: gather what changed around a person and suggest what to do.
+"""Robin's proactive heartbeat: keep track of a person's work and offer help where it moved.
 
 Once an hour, one job beats for every opted-in person. A beat
 outside 5am to midnight on a weekday in their Slack timezone, or while Slack says they are out of
 office, does nothing. Without a Slack timezone, only UTC weekdays are eligible.
-Otherwise it gathers signals
-Robin already recorded since the last check-in (``CheckInSignals``). When something
-changed, or a day has passed since the last check-in, it starts a run in the person's
-private check-in thread with those signals. That run looks further with its own
-tools and suggests what Robin could do; it never acts without the person saying yes.
-Earlier check-ins and the person's answers stay in that thread, so the run sees what it
-already suggested.
+Otherwise it starts a run in the person's hidden heartbeat thread that goes through their work
+streams in their user memory and updates them, searches their data sources (starting from what
+Robin recorded since the last beat, ``CheckInSignals``) for where Robin can help, and suggests
+that help in the thread about it; it never acts without the person saying yes.
 """
 
 import logging
@@ -34,7 +31,6 @@ from openswe.threads.index import IndexedThread, ThreadSearch
 from openswe.threads.runs import start_dashboard_thread
 from openswe.threads.store import THREADS
 from openswe.threads.summary import (
-    DASHBOARD_SOURCE,
     thread_is_owner,
     thread_is_private,
     thread_is_unlisted,
@@ -46,23 +42,21 @@ from openswe.utils.thread_participants import participant_search_filters
 logger = logging.getLogger(__name__)
 
 LOOKBACK: Final = timedelta(days=7)
-# A check-in runs at least this often, even when no signal changed, to look further.
-FULL_CHECK_IN_AFTER: Final = timedelta(hours=20)
-# How far back the first check-in looks.
+# How far back the first beat looks.
 FIRST_CHECK_IN_SINCE: Final = timedelta(days=1)
-CHECK_IN_THREAD_TITLE: Final = "Robin check-ins"
+CHECK_IN_THREAD_TITLE: Final = "Robin heartbeat"
 CHECK_IN_HOURS: Final = WorkHours(5, 24)
 _MAX_THREADS: Final = 20
 _SEARCH_PAGE: Final = 50
 _SEARCH_SCAN_CAP: Final = 500
 _SYSTEM: Final[SystemIdentity] = {
     "id": "system:proactive-heartbeat",
-    "display_name": "Robin check-in",
+    "display_name": "Robin heartbeat",
     "platform": "open-swe",
 }
 
 # How a beat ended for one person.
-type BeatOutcome = Literal["started", "checking_in", "nothing_changed", "busy", "away"]
+type BeatOutcome = Literal["started", "checking_in", "busy", "away"]
 
 
 @dataclass(frozen=True)
@@ -116,9 +110,9 @@ class ProactiveHeartbeat:
         preferences: UserPreferences,
         conn: AsyncConnection | None = None,
     ) -> None:
-        """Check in right away with someone who just turned Proactive Robin on.
+        """Beat right away for someone who just turned Proactive Robin on.
 
-        Otherwise their first check-in waits for the next hourly beat in their check-in hours."""
+        Otherwise their first beat waits for the next hourly one in their check-in hours."""
         if preferences.experimental_proactivity and not was_on:
             await cls.trigger(user, conn=conn)
 
@@ -146,10 +140,10 @@ class ProactiveHeartbeat:
                 raise
 
     async def beat(self) -> BeatOutcome:
-        """Check in with this person when something changed, or a day went by, while they work."""
+        """Look over this person's work while they work."""
         counts: dict[str, int] = {}
         if self.manual or await self._at_work():
-            outcome, counts = await self._check_in_if_due()
+            outcome, counts = await self._check_in_unless_busy()
         else:
             outcome = "away"
         logger.info(
@@ -175,22 +169,21 @@ class ProactiveHeartbeat:
             return self.now.astimezone(UTC).weekday() < 5
         return availability.on_shift(self.now)
 
-    async def _check_in_if_due(self) -> tuple[BeatOutcome, dict[str, int]]:
+    async def _check_in_unless_busy(self) -> tuple[BeatOutcome, dict[str, int]]:
         """How the beat ended, and the signals it gathered."""
-        thread = await self._check_in_thread()
+        thread = await self.engine.own_thread(
+            self.engine.user.typed_preferences.proactive_thread_id, unlisted=True
+        )
         threads = await self._recent_threads()
         signals = await CheckInSignals.gather(self.engine.user, threads, self._since())
-        if thread is not None and self._busy(thread):
+        if thread is not None and self.engine.busy(thread):
             outcome: BeatOutcome = "busy"
-        elif not (signals.changed or self.manual or self._due_for_full_check_in()):
-            outcome = "nothing_changed"
         else:
             outcome = await self._check_in(
                 prompt(
-                    "proactivity/check-in",
+                    "proactivity/heartbeat",
                     now=self.now.isoformat(timespec="minutes"),
                     since=signals.since.isoformat(timespec="minutes"),
-                    first=thread is None,
                     signals=signals,
                     threads=[
                         {
@@ -206,7 +199,6 @@ class ProactiveHeartbeat:
                     ],
                 ),
                 thread,
-                signals.headline(),
             )
         return outcome, signals.counts()
 
@@ -220,13 +212,8 @@ class ProactiveHeartbeat:
                 logger.warning("Unreadable proactive_checked_at", extra={"value": checked_at})
         return self.now - FIRST_CHECK_IN_SINCE
 
-    def _due_for_full_check_in(self) -> bool:
-        return self.now - self._since() >= FULL_CHECK_IN_AFTER
-
-    async def _check_in(
-        self, check_in: str, thread: IndexedThread | None, headline: str
-    ) -> BeatOutcome:
-        """Start the check-in run; it surfaces the thread only once it records a suggestion."""
+    async def _check_in(self, check_in: str, thread: IndexedThread | None) -> BeatOutcome:
+        """Start the beat's run in the hidden heartbeat thread, which the person never sees."""
         context: InputMessageContext = {
             "sender_id": _SYSTEM["id"],
             "surface": "automation",
@@ -234,10 +221,7 @@ class ProactiveHeartbeat:
         }
         checked_at = self.now.isoformat()
         check_in_run = {"proactive_check_in": True}
-        metadata = {
-            "proactive_check_in_id": check_in_id(self.engine.user.id, checked_at),
-            "proactive_check_in_headline": headline,
-        }
+        metadata = {"proactive_check_in_id": check_in_id(self.engine.user.id, checked_at)}
         if thread is not None:
             await dispatch_agent_run(
                 thread.thread_id,
@@ -249,6 +233,7 @@ class ProactiveHeartbeat:
                 systems=[_SYSTEM],
                 metadata={"proactive_review": "checking_in", **metadata},
                 multitask_strategy="enqueue",
+                on_behalf_of=self.engine.user.id,
             )
             outcome: BeatOutcome = "checking_in"
             patch = UserPreferencesPatch(proactive_checked_at=checked_at)
@@ -260,10 +245,12 @@ class ProactiveHeartbeat:
                 prompt=check_in,
                 repos=[],
                 visibility="private",
+                unlisted=True,
                 context=context,
                 systems=[_SYSTEM],
                 run_metadata={"proactive_review": "started", **metadata},
                 run_configurable=check_in_run,
+                on_behalf_of=self.engine.user.id,
             )
             outcome = "started"
             patch = UserPreferencesPatch(
@@ -271,32 +258,6 @@ class ProactiveHeartbeat:
             )
         await self.engine.user.merge_preferences(patch)
         return outcome
-
-    async def _check_in_thread(self) -> IndexedThread | None:
-        """The person's check-in thread, while it is still their own private dashboard thread."""
-        thread_id = self.engine.user.typed_preferences.proactive_thread_id
-        thread = await THREADS.get(thread_id) if thread_id else None
-        if thread is None:
-            return None
-        meta = thread.metadata
-        if (
-            thread_source(meta) != DASHBOARD_SOURCE
-            or not thread_is_private(meta)
-            or not thread_is_owner(meta, self.engine.login)
-            or thread_is_unlisted(meta)
-        ):
-            return None
-        return await THREADS.with_current_run(thread)
-
-    @staticmethod
-    def _busy(thread: IndexedThread) -> bool:
-        """A check-in or conversation is still going, or waits on the person; a failed run doesn't block."""
-        return thread.status in {"busy", "interrupted"} or thread.metadata.get(
-            "latest_run_status"
-        ) in {
-            "pending",
-            "running",
-        }
 
     async def _recent_threads(self) -> list[IndexedThread]:
         """The person's own threads active within ``LOOKBACK``, newest activity first."""

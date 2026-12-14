@@ -28,6 +28,7 @@ from runtime_api.model_errors import LAST_MODEL_ERROR_KEY, code_for_error_type
 
 from openswe import event_claims
 from openswe.agent_cost import finalize_agent_invocation_usage
+from openswe.baby_sit import stop_after_refusal
 from openswe.config import ENV
 from openswe.dashboard.langsmith_oauth import LangSmithModelAccess
 from openswe.dashboard.ttft import DashboardRunTimeline
@@ -51,7 +52,9 @@ from openswe.slack.run_timing import SlackRunTimeline
 from openswe.slack.thinking import refresh_slack_background_status
 from openswe.source_context import SourceContext
 from openswe.tasks.messages import TASK_MESSAGE_KIND, TaskMessage
+from openswe.threads import final_message
 from openswe.threads.status import refresh_thread_status
+from openswe.trace_metadata import TRACE_PROJECT_KEY
 from openswe.ui_invalidations import Topic
 from openswe.utils.langsmith import LangSmithErrorLink, get_langsmith_error_url
 from openswe.utils.thread_ops import langgraph_client
@@ -112,6 +115,7 @@ _REASON_TEXT = {
     "context_too_long": "the conversation outgrew the model's context window",
     "model_unavailable": "the selected model isn't available to this workspace",
     "model_refused": "the model provider blocked the model's reply",
+    "model_bad_tool_call": "the model provider twice failed to read a tool call the model wrote",
     "sandbox_unreachable": "the run lost its sandbox",
     "backend_interrupted": "the connection to the Robin backend was interrupted",
     "step_limit": "the run hit its step limit",
@@ -122,6 +126,7 @@ _REASON_FOLLOW_UP = {
     "context_too_long": "Start a new thread to continue.",
     "model_unavailable": "Pick a different model in Robin Web, then retry.",
     "model_refused": "Rephrase the request or pick a different model, then retry.",
+    "model_bad_tool_call": "Send your message again, or pick a different model for this turn.",
     "backend_interrupted": "Re-trigger the run to try again.",
     "run_stalled": "Send your message again to retry.",
 }
@@ -185,6 +190,7 @@ async def _post_failure_reply(
     *,
     invocation_id: str | None = None,
     terminal_error: str | None = None,
+    trace_project: str | None = None,
 ) -> bool:
     """Post a failure reply to the run's originating channel. Best-effort."""
     source = metadata.get("source")
@@ -193,7 +199,9 @@ async def _post_failure_reply(
     if source == "slack" or ctx.slack_thread is not None:
         location = ctx.slack_location
         if location is not None:
-            trace_link = await get_langsmith_error_url(thread_id, invocation_id, terminal_error)
+            trace_link = await get_langsmith_error_url(
+                thread_id, invocation_id, terminal_error, project_name=trace_project
+            )
             from openswe.slack.retry import SlackRetry
 
             slack_text = _failure_text(status, trace_link, reason_code)
@@ -321,14 +329,20 @@ async def _finalize_agent_usage_telemetry(
             state["messages"] = convert_to_messages(state["messages"])
         except _MESSAGE_CONVERSION_ERRORS:
             state = None
+
+    metadata = payload.get("metadata")
+    trace_project = metadata.get(TRACE_PROJECT_KEY) if isinstance(metadata, dict) else None
+    invocation_started_at = (
+        metadata.get("invocation_started_at") if isinstance(metadata, dict) else None
+    )
+
     await finalize_agent_invocation_usage(
+        trace_project=trace_project if isinstance(trace_project, str) else None,
         invocation_id=invocation_id,
         thread_id=thread_id,
-        invocation_started_at=(
-            payload.get("metadata", {}).get("invocation_started_at")
-            if isinstance(payload.get("metadata"), dict)
-            else None
-        ),
+        invocation_started_at=invocation_started_at
+        if isinstance(invocation_started_at, str)
+        else None,
         state=state,
         status=str(status),
     )
@@ -398,6 +412,22 @@ async def _spend_changed(metadata: dict[str, Any]) -> None:
 _CHANNELS_REPORTING_FAILURES = frozenset({"linear", "slack"})
 
 
+async def _stop_baby_sitting(thread_id: str) -> None:
+    """Keep CI watches from waking a thread whose model provider blocked its run."""
+    try:
+        stopped = await stop_after_refusal(thread_id)
+    except Exception:
+        logger.exception(
+            "Could not stop baby-sitting a blocked thread", extra={"thread_id": thread_id}
+        )
+        return
+    if stopped:
+        logger.info(
+            "Stopped baby-sitting after a blocked run",
+            extra={"run_completion": {"thread_id": thread_id, "pull_requests": stopped}},
+        )
+
+
 async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
     """Settle a completed run, enqueue cost refreshes, and post failure replies."""
     status = payload.get("status")
@@ -411,13 +441,27 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
         DashboardRunTimeline.settle_in_background(payload, failed=failed)
         SlackRunTimeline.settle_in_background(payload, failed=failed)
     payload_metadata = payload.get("metadata")
+    terminal_status = (
+        status if isinstance(status, str) and status in _TERMINAL_RUN_STATUSES else None
+    )
+    completed_trace_project: str | None = None
+    if terminal_status is not None and isinstance(payload_metadata, dict):
+        raw_project = payload_metadata.get(TRACE_PROJECT_KEY)
+        completed_trace_project = raw_project if isinstance(raw_project, str) else ""
     try:
-        await refresh_thread_status(thread_id)
+        await refresh_thread_status(
+            thread_id,
+            run_id=run_id,
+            run_status=terminal_status,
+            trace_project=completed_trace_project,
+        )
     except Exception:
         # The reconcile job settles it later; the rest of completion must still run.
         logger.warning(
             "Could not refresh the thread status", extra={"thread_id": thread_id}, exc_info=True
         )
+    if status in _TERMINAL_RUN_STATUSES:
+        await final_message.record(thread_id, payload.get("values"), payload.get("run_ended_at"))
     await _finalize_agent_usage_telemetry(thread_id, status, payload)
     from openswe.review.events import ReviewEvents
 
@@ -455,7 +499,10 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
             await Topic.PULL_REQUESTS.invalidate(key=pull_request)
         await _spend_changed(payload_metadata)
     if status in _TERMINAL_RUN_STATUSES:
-        await RoutedWork(thread_id).settle_origins()
+        routed = RoutedWork(thread_id)
+        if run_id:
+            await routed.report_back(run_id, str(status), payload)
+        await routed.settle_origins()
     if is_worker:
         await refresh_slack_background_status(thread_id)
         if status in _TERMINAL_FAILURE_STATUSES:
@@ -499,6 +546,8 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
         return {"status": "ignored", "reason": "failure reply already posted for run"}
 
     reason_code = _failure_reason_code(error, metadata, run_id)
+    if reason_code == "model_refused":
+        await _stop_baby_sitting(thread_id)
     review_failure = ReviewRunFailure.of(
         thread_id=thread_id,
         run_id=run_id,
@@ -549,6 +598,9 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
     ):
         return {"status": "ignored", "reason": "failure reply already posted for run"}
     error_message = error.get("message") if isinstance(error, dict) else error
+    project = (
+        payload_metadata.get(TRACE_PROJECT_KEY) if isinstance(payload_metadata, dict) else None
+    )
     try:
         posted = await _post_failure_reply(
             thread_id,
@@ -557,6 +609,7 @@ async def handle_run_completion(payload: dict[str, Any]) -> dict[str, str]:
             reason_code,
             invocation_id=_invocation_id(payload),
             terminal_error=error_message if isinstance(error_message, str) else None,
+            trace_project=project if isinstance(project, str) else None,
         )
     except BaseException:
         if claim_key is not None:

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import logging
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -18,18 +19,30 @@ from jwt.algorithms import OKPAlgorithm
 from langsmith.sandbox import SandboxTokenVerifier
 from langsmith.sandbox import _verify as langsmith_verify
 
+from openswe.connections.sandbox_use import BotSandboxUse, PersonSandboxUse, ThreadConnections
+from openswe.connections.tokens import ConnectionTokens, Token
 from openswe.dashboard.settings import Settings
 from openswe.database import postgres
 from openswe.github import sandbox_budget
 from openswe.github.repositories import Repository
 from openswe.github.sandbox_access import SandboxGitHubAccess
-from openswe.github.sandbox_budget import WINDOW, SandboxGitHubBudget, SandboxGitHubCalls
+from openswe.github.sandbox_budget import (
+    WINDOW,
+    ProxiedCall,
+    SandboxGitHubBudget,
+    SandboxGitHubCalls,
+)
+from openswe.mcp import managed
+from openswe.mcp.managed import ManagedServer
 from openswe.message_queue import QueuedMessage
 from openswe.sandboxes import lifecycle, proxy_callback, state
+from openswe.sandboxes.managed import ManagedSandbox
+from openswe.sandboxes.providers.langsmith import AdoptedSandbox, LiveSandboxProxy
 from openswe.sandboxes.proxy_callback import SandboxProxyCallback
-from openswe.sandboxes.proxy_callback_routes import ProxyCallbackAnswer, router
-from openswe.sandboxes.tool_access import PROXY_CALLBACK_PATH
+from openswe.sandboxes.proxy_callback_routes import ProxyCallbackAnswer, ProxyCallbackDenial, router
+from openswe.sandboxes.tool_access import PROXY_CALLBACK_PATH, SANDBOX_FEDERATED_RULES_KEY
 from openswe.threads import index
+from tests.conftest import LangSmithUsers
 
 pytestmark = pytest.mark.usefixtures("registry_db")
 
@@ -65,9 +78,11 @@ class _Signer:
         return jwt.encode(claims, key or self.key, algorithm="EdDSA", headers={"kid": _KID})
 
 
-def _body(host: str = "github.com", *, tenant_id: str = _TENANT, path: str | None = None) -> bytes:
+def _body(
+    host: str = "github.com", *, tenant_id: str = _TENANT, path: str | None = None, port: int = 443
+) -> bytes:
     identity = {"tenant_id": tenant_id, "sandbox_id": _BOX_ID, "organization_id": str(uuid.uuid4())}
-    payload: dict[str, object] = {"host": host, "port": 443, "identity": identity}
+    payload: dict[str, object] = {"host": host, "port": port, "identity": identity}
     if path is not None:
         payload["request"] = {
             "method": "GET",
@@ -255,11 +270,155 @@ async def _call(signer: _Signer, path: str = "/repos/acme/api/pulls") -> int:
         await SandboxProxyCallback.answer(body, signer.sign(body))
     except HTTPException as refused:
         return refused.status_code
+    except ProxyCallbackDenial as denied:
+        return denied.status
     return 200
 
 
 async def _notes(thread_id: str) -> list[str]:
     return [str(queued.content) for queued in await QueuedMessage.for_thread(thread_id)]
+
+
+async def test_a_private_threads_sandbox_uses_only_its_owners_own_github(
+    signer: _Signer,
+    minted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    langsmith_users: LangSmithUsers,
+) -> None:
+    """On GitHub, a private thread's sandbox is always its owner's own account, the one they
+    linked in Robin, outside Robin's app and its budget. Without a working sign-in its calls
+    go without credentials, never Robin's token, and the thread is told once to have its
+    owner reconnect."""
+    _budget(monkeypatch, "enforce", per_hour=1)
+    linked: dict[str, str | None] = {"value": "ghu_linked"}
+    own = AsyncMock(side_effect=lambda _person: linked["value"])
+    monkeypatch.setattr(proxy_callback, "own_github_token", own)
+    owner = langsmith_users.add("octocat")
+    thread_id = await _thread(
+        "box-1",
+        owner_type="user",
+        owner_user_id=str(owner.id),
+        visibility="private",
+        github_token_repositories=["elsewhere/repo"],
+    )
+    api = _body("api.github.com", path="/repos/elsewhere/repo/pulls")
+    git = _body("github.com", path="/elsewhere/repo.git/info/refs")
+
+    async def headers(body: bytes) -> dict[str, str]:
+        return (await SandboxProxyCallback.answer(body, signer.sign(body))).headers
+
+    for _ in range(3):
+        assert await headers(api) == {"Authorization": "Bearer ghu_linked"}
+    assert (await headers(git))["Authorization"].startswith("Basic ")
+    assert own.await_args is not None and own.await_args.args[0].id == owner.id
+    assert (await SandboxGitHubCalls.window(thread_id)).total == 0
+
+    linked["value"] = None
+    assert await headers(api) == {}
+    assert await headers(git) == {}
+    minted.assert_not_awaited()
+    notes = await _notes(thread_id)
+    assert len(notes) == 1
+    assert "connect GitHub under Connections" in notes[0]
+
+
+async def test_a_personal_automation_keeps_robins_scoped_app_token(
+    signer: _Signer,
+    minted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    langsmith_users: LangSmithUsers,
+) -> None:
+    """A personal automation is private to its creator but runs on what others write (an
+    issue's author, a commenter), so its sandbox keeps Robin's app token, narrowed to the
+    repository its trigger recorded, and never gets its creator's own."""
+    own = AsyncMock(return_value="ghu_creator")
+    monkeypatch.setattr(proxy_callback, "own_github_token", own)
+    creator = langsmith_users.add("octocat")
+    await _thread(
+        "box-1",
+        owner_type="user",
+        owner_user_id=str(creator.id),
+        automation_creator_user_id=str(creator.id),
+        thread_category="automation",
+        source="schedule",
+        visibility="private",
+        github_token_repositories=["acme/public-issues"],
+    )
+    body = _body("api.github.com", path="/repos/acme/public-issues/issues")
+
+    answer = await SandboxProxyCallback.answer(body, signer.sign(body))
+
+    assert answer.headers == {"Authorization": "Bearer scoped-token"}
+    own.assert_not_awaited()
+    assert minted.await_args is not None
+    assert minted.await_args.kwargs["repositories"] == ["acme/public-issues"]
+
+
+async def test_an_owner_who_links_github_after_starting_a_private_thread_gets_it_there(
+    minted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    langsmith_users: LangSmithUsers,
+) -> None:
+    """A thread started before its owner linked GitHub records them as ``user:<id>``. Its
+    sandbox uses the account they have linked now, and until they link one the thread is
+    told to connect GitHub."""
+    own = AsyncMock()
+    monkeypatch.setattr(proxy_callback, "own_github_token", own)
+    linked = langsmith_users.add("octocat")
+    unlinked = langsmith_users.add("user:nobody")
+    for person, token in ((linked, "ghu_linked_later"), (unlinked, None)):
+        thread_id = await _thread(
+            f"box-{person.id}",
+            owner_type="user",
+            owner_user_id=str(person.id),
+            owner_login=f"user:{person.id}",
+            visibility="private",
+        )
+        stored = await index.get(thread_id)
+        assert stored is not None
+        reaches = await lifecycle.SandboxCredentialPolicy.reaches_github(thread_id, stored.metadata)
+        sandbox = proxy_callback.CallingSandbox(
+            name=f"box-{person.id}", thread_id=thread_id, metadata=stored.metadata
+        )
+        own.return_value = token
+        answer = await sandbox.headers_for("api.github.com")
+        if token:
+            assert reaches
+            assert answer.headers == {"Authorization": f"Bearer {token}"}
+        else:
+            assert not reaches
+            assert answer.headers == {}
+            notes = await _notes(thread_id)
+            assert len(notes) == 1 and "connect GitHub under Connections" in notes[0]
+    minted.assert_not_awaited()
+
+
+async def test_a_private_threads_sandbox_reaches_github_where_robins_app_is_not_installed(
+    minted: AsyncMock, langsmith_users: LangSmithUsers
+) -> None:
+    """``gh`` in a private thread's sandbox finds its token placeholder for repositories a
+    recent lookup didn't find Robin's app installed on: its owner's token still reads public
+    ones as them. A shared thread's reads those anonymously, and an owner with no linked
+    GitHub account gets none."""
+    await Repository.record_github_ids({"samples/demo": None}, checked_at=datetime.now(UTC))
+    owner = langsmith_users.add("octocat")
+    unlinked = langsmith_users.add("user:nobody")
+    private: dict[str, object] = {
+        "owner_type": "user",
+        "owner_user_id": str(owner.id),
+        "visibility": "private",
+        "github_token_repositories": ["samples/demo"],
+    }
+
+    async def reaches(**metadata: object) -> bool:
+        thread_id = await _thread(f"box-{uuid.uuid4()}", **metadata)
+        stored = await index.get(thread_id)
+        assert stored is not None
+        return await lifecycle.SandboxCredentialPolicy.reaches_github(thread_id, stored.metadata)
+
+    assert await reaches(**private)
+    assert not await reaches(**{**private, "visibility": "public"})
+    assert not await reaches(**{**private, "owner_user_id": str(unlinked.id)})
 
 
 def test_metering_gives_api_calls_a_callback_the_proxy_calls_every_time(
@@ -283,6 +442,26 @@ async def test_enforce_caps_each_thread_and_tells_it_once(
     thread_id = await _thread("box-1", github_token_repositories=["acme/api"])
 
     assert [await _call(signer) for _ in range(4)] == [200, 200, 429, 429]
+    body = _body("api.github.com", path="/repos/acme/api/pulls")
+    app = FastAPI()
+    app.include_router(router)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="https://robin.invalid"
+    ) as client:
+        response = await client.post(
+            PROXY_CALLBACK_PATH,
+            content=body,
+            headers={"X-LangSmith-Signature-JWT": signer.sign(body)},
+        )
+    # The proxy answers the sandbox with this deny: a 429 its client can wait out, and why.
+    # It honours one only with the same 4xx status and nothing beside ``deny``.
+    assert response.status_code == 429
+    assert set(response.json()) == {"deny"}
+    deny = response.json()["deny"]
+    assert deny["status"] == 429
+    assert deny["headers"]["Content-Type"] == "application/json"
+    assert 0 < int(deny["headers"]["Retry-After"]) <= WINDOW.total_seconds() + 60
+    assert "budget of 2 GitHub API calls an hour" in json.loads(deny["body"])["message"]
 
     notes = await _notes(thread_id)
     assert len(notes) == 1
@@ -321,6 +500,23 @@ async def test_brake_refuses_the_low_quota_until_it_resets(
     minted.assert_not_awaited()
     assert await _call(signer, path="/graphql") == 200
     assert "close to its hourly GitHub API limit" in (await _notes(thread_id))[0]
+
+
+async def test_a_cap_outlasting_the_brake_sets_when_calls_work_again(
+    signer: _Signer, minted: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _budget(monkeypatch, "enforce", per_hour=1)
+    thread_id = await _thread("box-1", github_token_repositories=["acme/api"])
+    assert await _call(signer) == 200
+    budget = await SandboxGitHubBudget.configured()
+    await budget.sampled(
+        "core", limit=15_000, remaining=0, reset_at=datetime.now(UTC) + timedelta(minutes=5)
+    )
+
+    refusal = await budget.admit(thread_id, ProxiedCall(method="GET", path="/repos/acme/api"))
+    # The brake lifts in 5 minutes, but the thread's cap holds for most of an hour.
+    assert refusal is not None and refusal.reason == "cap"
+    assert refusal.retry_after() > 50 * 60
 
 
 async def test_turning_the_brake_off_lifts_one_already_engaged(
@@ -365,3 +561,311 @@ async def test_window_keeps_a_minute_until_its_last_call_is_an_hour_old() -> Non
         session.add(SandboxGitHubCalls(thread_id="thread-a", minute=oldest, calls=3))
 
     assert (await SandboxGitHubCalls.window("thread-a")).total == 3
+
+
+_EXPIRES = datetime(2030, 1, 1, tzinfo=UTC)
+_PRIVATE = {"owner_type": "user", "visibility": "private", "owner_login": "alice"}
+
+
+def _kit() -> list[ManagedServer]:
+    """A kit listing the connections these tests turn on."""
+    return [
+        ManagedServer(id="linear", name="Linear", kind="oauth", connection_slug="langsmith-linear"),
+        ManagedServer(id="gmail", name="Gmail", kind="oauth", connection_slug="langsmith-google"),
+        ManagedServer(
+            id="notion",
+            name="Notion",
+            kind="oauth",
+            connection_slug="notion-oauth",
+            upstream_url="https://mcp.notion.com/mcp",
+        ),
+    ]
+
+
+@pytest.fixture
+def kits(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[ManagedServer]]:
+    """The runs' cached copy of each LMT kit's servers: the person's and the bot's."""
+    servers: dict[str, list[ManagedServer]] = {"person": _kit(), "bot": _kit()}
+    for tools, caller in ((managed.PersonalTools, "person"), (managed.BotTools, "bot")):
+        monkeypatch.setattr(tools, "configured", lambda self: True)
+        monkeypatch.setattr(
+            tools,
+            "kit_servers",
+            AsyncMock(side_effect=lambda caller=caller, **_: servers[caller]),
+        )
+    return servers
+
+
+@pytest.fixture
+def tokens(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Agent Auth's tokens: the person's own, and the bot's."""
+    person = AsyncMock(return_value=Token(value="fake-person-token", expires_at=_EXPIRES))
+    bot = AsyncMock(return_value=Token(value="fake-bot-token"))
+    monkeypatch.setattr(ConnectionTokens, "for_person", person)
+    monkeypatch.setattr(ConnectionTokens, "for_bot", bot)
+    return SimpleNamespace(person=person, bot=bot)
+
+
+async def _headers(signer: _Signer, host: str, *, port: int = 443) -> dict[str, str]:
+    body = _body(host, port=port)
+    return (await SandboxProxyCallback.answer(body, signer.sign(body))).headers
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+async def test_personal_thread_gets_owner_token_on_connection_host(
+    signer: _Signer, minted: AsyncMock, tokens: SimpleNamespace, langsmith_users: LangSmithUsers
+) -> None:
+    """A private thread's sandbox gets its owner's own token, read as the LangSmith user
+    linked by the owner it pins, whose opt-ins it follows, on a host they turned the
+    connection on for; never the bot's, nor a LangSmith user the thread recorded otherwise.
+    One pinning no owner gets none, and a plain-HTTP request (port 80) gets no token."""
+    pinned = langsmith_users.add("alice")
+    await PersonSandboxUse(pinned.id).set("notion-oauth", enabled=True, hosts=["api.notion.com"])
+    await BotSandboxUse().set("notion-oauth", enabled=True, hosts=["api.notion.com"])
+    await _thread("box-1", **_PRIVATE, owner_user_id=str(pinned.id), owner_ls_user_id="ls-bob")
+    body = _body("api.notion.com")
+
+    answer = await SandboxProxyCallback.answer(body, signer.sign(body))
+
+    assert answer.headers == {"Authorization": "Bearer fake-person-token"}
+    assert answer.expires_at == _EXPIRES
+    tokens.person.assert_awaited_once_with("ls-alice", "notion-oauth", "api.notion.com")
+    tokens.bot.assert_not_awaited()
+    assert await _headers(signer, "api.notion.com", port=80) == {}
+    assert tokens.person.await_count == 1
+
+    async def unpinned() -> dict[str, str]:
+        thread_id = await _thread("box-2", **_PRIVATE, owner_ls_user_id="ls-alice")
+        stored = await index.get(thread_id)
+        assert stored is not None
+        sandbox = proxy_callback.CallingSandbox(
+            name="box-2", thread_id=thread_id, metadata=stored.metadata
+        )
+        return (await sandbox.headers_for("api.notion.com")).headers
+
+    assert await unpinned() == {}
+    assert tokens.person.await_count == 1
+
+
+@pytest.mark.usefixtures("user_records")
+async def test_shared_thread_uses_bot_connections(
+    signer: _Signer,
+    minted: AsyncMock,
+    kits: dict[str, list[ManagedServer]],
+    tokens: SimpleNamespace,
+) -> None:
+    """A shared thread's sandbox gets the bot's tokens, never its owner's, and a connection
+    never answers its own MCP server's host, even where its wildcard covers it."""
+    await BotSandboxUse().set("langsmith-linear", enabled=True, hosts=None)
+    await BotSandboxUse().set("docs-oauth", enabled=True, hosts=["*.docs.example.com"])
+    kits["bot"].append(
+        ManagedServer(
+            id="docs",
+            name="Docs",
+            kind="oauth",
+            connection_slug="docs-oauth",
+            upstream_url="https://mcp.docs.example.com/mcp",
+        )
+    )
+    await _thread("box-1", owner_login="alice")
+
+    assert await _headers(signer, "api.linear.app") == {"Authorization": "Bearer fake-bot-token"}
+    assert await _headers(signer, "api.docs.example.com") == {
+        "Authorization": "Bearer fake-bot-token"
+    }
+    assert await _headers(signer, "mcp.docs.example.com") == {}
+    assert [call.args for call in tokens.bot.await_args_list] == [
+        ("langsmith-linear", "api.linear.app"),
+        ("docs-oauth", "api.docs.example.com"),
+    ]
+    tokens.person.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+@pytest.mark.parametrize(
+    "failure", ["bot-no-credential", "person-no-credential", "opt-ins-unreadable", "kit-unreadable"]
+)
+async def test_disconnected_credential_answers_nothing(
+    signer: _Signer,
+    minted: AsyncMock,
+    tokens: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    langsmith_users: LangSmithUsers,
+    failure: str,
+) -> None:
+    """A connection without a credential sends the request without headers rather than fail
+    the proxy's callback, and so does one whose opt-ins or kit Robin can't read: without the
+    kit's MCP hosts it can't tell which hosts the connection must never answer."""
+    alice = langsmith_users.add("alice")
+    await BotSandboxUse().set("langsmith-linear", enabled=True, hosts=None)
+    await PersonSandboxUse(alice.id).set("langsmith-linear", enabled=True, hosts=None)
+    personal = failure.startswith("person")
+    owner = {**_PRIVATE, "owner_user_id": str(alice.id)} if personal else {}
+    await _thread("box-1", **owner, owner_ls_user_id="ls-alice")
+    if failure.endswith("no-credential"):
+        (tokens.person if personal else tokens.bot).return_value = None
+    elif failure == "opt-ins-unreadable":
+        monkeypatch.setattr(BotSandboxUse, "enabled", AsyncMock(side_effect=RuntimeError("down")))
+    else:
+        monkeypatch.setattr(
+            managed.BotTools,
+            "kit_servers",
+            AsyncMock(side_effect=managed.ManagedToolsError("LangSmith is down")),
+        )
+
+    assert await _headers(signer, "api.linear.app") == {}
+    if not failure.endswith("no-credential"):
+        tokens.bot.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+@pytest.mark.parametrize("owner", ["person", "bot"])
+async def test_a_failed_token_read_never_logs_the_token(
+    signer: _Signer,
+    minted: AsyncMock,
+    tokens: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    langsmith_users: LangSmithUsers,
+    owner: str,
+) -> None:
+    alice = langsmith_users.add("alice")
+    await PersonSandboxUse(alice.id).set("langsmith-linear", enabled=True, hosts=None)
+    await BotSandboxUse().set("langsmith-linear", enabled=True, hosts=None)
+    pinned = {**_PRIVATE, "owner_user_id": str(alice.id)} if owner == "person" else {}
+    await _thread("box-1", **pinned, owner_ls_user_id="ls-alice")
+    read = tokens.person if owner == "person" else tokens.bot
+    read.side_effect = RuntimeError("Bearer fake-leaked-token")
+    caplog.set_level(logging.DEBUG)
+
+    assert await _headers(signer, "api.linear.app") == {}
+
+    read.assert_awaited_once()
+    formatter = logging.Formatter()
+    assert caplog.records
+    for record in caplog.records:
+        assert "fake-leaked-token" not in formatter.format(record)
+        assert "fake-leaked-token" not in repr(record.__dict__)
+
+
+def _gcp_rule(*match_hosts: str) -> dict[str, object]:
+    return {
+        "name": "gcp",
+        "type": "gcp",
+        **({"match_hosts": list(match_hosts)} if match_hosts else {}),
+        "gcp": {
+            "workload_identity_provider": "//iam.googleapis.com/projects/1/locations/global/"
+            "workloadIdentityPools/robin/providers/langsmith"
+        },
+    }
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+async def test_gcp_identity_host_is_not_answered_by_a_connection(
+    signer: _Signer, minted: AsyncMock, tokens: SimpleNamespace
+) -> None:
+    """Where the sandbox federates with GCP for every googleapis.com host, Google's
+    connection neither lists those hosts on its callback nor answers them."""
+    gcp = _gcp_rule("*.googleapis.com")
+    await BotSandboxUse().set("langsmith-google", enabled=True, hosts=None)
+    await _thread("box-1", **{SANDBOX_FEDERATED_RULES_KEY: {"sandbox_id": "box-1", "rules": [gcp]}})
+
+    assert await _headers(signer, "gmail.googleapis.com") == {}
+    tokens.bot.assert_not_awaited()
+    connections = await ThreadConnections.for_sandbox({})
+    callbacks = SandboxProxyCallback.proxy_config({"rules": [gcp]}, connections=connections)[
+        "callbacks"
+    ]
+    assert isinstance(callbacks, list) and len(callbacks) == 1
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+async def test_storage_only_gcp_identity_leaves_gmail_to_the_connection(
+    signer: _Signer, minted: AsyncMock, tokens: SimpleNamespace
+) -> None:
+    """A GCP rule narrowed to Cloud Storage answers only that host, so Google's connection
+    still lists and answers Gmail and the rest; a wildcard the rule covers only in part
+    stays on the callback, which refuses the host the rule does cover."""
+    gcp = _gcp_rule("storage.googleapis.com")
+    await BotSandboxUse().set("langsmith-google", enabled=True, hosts=None)
+    await BotSandboxUse().set("notion-oauth", enabled=True, hosts=["*.googleapis.com"])
+    await _thread("box-1", **{SANDBOX_FEDERATED_RULES_KEY: {"sandbox_id": "box-1", "rules": [gcp]}})
+
+    assert await _headers(signer, "gmail.googleapis.com") == {
+        "Authorization": "Bearer fake-bot-token"
+    }
+    assert await _headers(signer, "storage.googleapis.com") == {}
+    assert [call.args for call in tokens.bot.await_args_list] == [
+        ("langsmith-google", "gmail.googleapis.com")
+    ]
+    connections = await ThreadConnections.for_sandbox({})
+    callbacks = SandboxProxyCallback.proxy_config({"rules": [gcp]}, connections=connections)[
+        "callbacks"
+    ]
+    assert isinstance(callbacks, list) and isinstance(answering := callbacks[-1], dict)
+    hosts = answering["match_hosts"]
+    assert isinstance(hosts, list)
+    assert {"gmail.googleapis.com", "*.googleapis.com"} <= set(hosts)
+    assert SandboxProxyCallback.cloud_identity_host([gcp], "*.googleapis.com") is False
+    assert SandboxProxyCallback.cloud_identity_host([_gcp_rule()], "*.googleapis.com") is True
+
+
+@pytest.mark.usefixtures("kits", "user_records")
+async def test_env_vars_carry_placeholder_not_token(
+    signer: _Signer, minted: AsyncMock, tokens: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread's sandbox config names each enabled connection's placeholder and lists its
+    hosts on a callback after GitHub's, leaving out those GitHub's covers; writing it reads
+    no token."""
+    await BotSandboxUse().set("langsmith-linear", enabled=True, hosts=None)
+    await BotSandboxUse().set(
+        "notion-oauth", enabled=True, hosts=["api.notion.com", "*.notion.so", "uploads.github.com"]
+    )
+    thread_id = await _thread("box-1")
+    adopt = AsyncMock(return_value=AdoptedSandbox(rules=[], env_vars={}))
+    monkeypatch.setattr(LiveSandboxProxy, "adopt", adopt)
+
+    sandbox = await ManagedSandbox.for_thread(thread_id)
+
+    assert sandbox.env_vars["LINEAR_API_KEY"] == "proxy-injected"
+    assert sandbox.env_vars["NOTION_API_TOKEN"] == "proxy-injected"
+    assert adopt.await_args is not None and adopt.await_args.kwargs["env_vars"] == sandbox.env_vars
+    assert sandbox.proxy_config is not None
+    callbacks = sandbox.proxy_config["callbacks"]
+    assert isinstance(callbacks, list)
+    # Metered or not, GitHub's callback comes first: the first one matching a host answers it.
+    *_, github, connections = callbacks
+    assert isinstance(github, dict) and isinstance(hosts := github["match_hosts"], list)
+    assert "github.com" in hosts
+    assert connections == {
+        "match_hosts": ["api.linear.app", "api.notion.com", "*.notion.so"],
+        "url": _URL,
+        "ttl_seconds": proxy_callback.CONNECTION_CALLBACK_TTL_SECONDS,
+    }
+    assert github["ttl_seconds"] == proxy_callback.CALLBACK_TTL_SECONDS
+    tokens.bot.assert_not_awaited()
+    tokens.person.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("signer")
+async def test_a_private_threads_api_calls_get_no_callback_the_proxy_calls_every_time(
+    monkeypatch: pytest.MonkeyPatch, langsmith_users: LangSmithUsers
+) -> None:
+    """The budget counts only the calls made with Robin's app token, so the proxy asks about
+    every call only in a sandbox whose thread makes them with it. A private thread's go out
+    as its owner, and its proxy keeps the answer as it does any other host's. A personal
+    automation an event started is private too, but keeps Robin's token."""
+    _budget(monkeypatch, "enforce")
+    adopt = AsyncMock(return_value=AdoptedSandbox(rules=[], env_vars={}))
+    monkeypatch.setattr(LiveSandboxProxy, "adopt", adopt)
+    owner = langsmith_users.add("octocat")
+    private = {"owner_type": "user", "owner_user_id": str(owner.id), "visibility": "private"}
+
+    async def asked_every_time(**metadata: object) -> bool:
+        thread_id = await _thread(f"box-{uuid.uuid4()}", **metadata)
+        config = (await ManagedSandbox.for_thread(thread_id)).proxy_config
+        assert config is not None and isinstance(callbacks := config["callbacks"], list)
+        return any(isinstance(each, dict) and "full_request" in each for each in callbacks)
+
+    assert await asked_every_time()
+    assert not await asked_every_time(**private)
+    assert await asked_every_time(**private, automation_creator_user_id=str(owner.id))

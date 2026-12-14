@@ -15,8 +15,9 @@ Each action waits for your approval in a native popup within its thread that nam
 The popup appears only while that thread is open, leaves the sidebar usable, and never brings the app to the foreground.
 Navigating away hides it without answering the request; threads with pending requests show **Needs approval** in the sidebar.
 Requests still expire on their original deadline while hidden.
-**Allow in <folder> for this thread** lets that thread act in the folder without asking for 30 minutes, for actions the runtime's reviewer clears and paths that cannot hold credentials.
+**Allow in <folder> for this thread** lets that thread act in the folder without asking, for actions the runtime's reviewer clears and paths that cannot hold credentials.
 Grants live only in the running app: quitting or signing out ends them.
+Choose an app-wide approval mode from the composer on private threads: **Ask for approval** (default), **Approve for me** (auto-approves routine writes, transfers, and commands cleared by the reviewer; reads and listings outside a folder grant, credentials, and flagged actions still ask), or **Full access** (runs local actions without asking; widening permissions requires a native confirmation dialog).
 
 The app serves these actions through a local-access bridge: it long-polls the backend for the run's `local_action` requests, asks you, runs what you approve, and posts the results back.
 It uses the shared `bridge-client` package.
@@ -48,7 +49,7 @@ Running agents requires the backend.
 
 **Release Desktop UI** publishes `ui.json.gz` and `descriptor.json` as immutable `desktop-ui-<commit>` prereleases on main/preview pushes.
 Backend images select that exact commit through their stamped build identity.
-To run a local UI instead, build `ui/` (`pnpm --filter open-swe-dashboard run build`) and launch the app with `OPEN_SWE_DESKTOP_UI_ARCHIVE=<repo>/ui/.output/desktop/ui.json.gz`; it installs that archive on every load instead of contacting the backend's descriptor.
+To run a local UI instead, build Robin in smith-frontend (`pnpm --dir ../smith-frontend run build:robin-desktop`) and launch the app with `OPEN_SWE_DESKTOP_UI_ARCHIVE=<langchainplus>/smith-frontend/build/robin-desktop-ui/ui.json.gz`; it installs that archive on every load instead of contacting the backend's descriptor.
 
 Electron proxies `/dashboard/api/*` requests to the selected backend, so the browser never receives a LangSmith API key and never calls the raw LangGraph API directly.
 Choose LangSmith or GitHub sign-in from the desktop login screen.
@@ -111,8 +112,8 @@ make web
 ```
 
 `pnpm run dev:desktop` is equivalent to `make desktop`.
-Both build `ui/` first and run the app on that build through `OPEN_SWE_DESKTOP_UI_ARCHIVE`, so the window shows this checkout's UI rather than the one the backend publishes.
-After changing `ui/`, rerun `make desktop`, or rebuild the UI and use View → Reload.
+Both build Robin from smith-frontend first and run the app on that build through `OPEN_SWE_DESKTOP_UI_ARCHIVE`, so the window shows this checkout's UI rather than the one the backend publishes.
+After changing `smith-frontend/src/Pages/Robin`, rerun `make desktop`, or rebuild the UI and use View → Reload.
 The desktop app connects to the backend at `http://localhost:2024`; approved local actions reach it through the bridge, which needs that backend's PostgreSQL.
 
 The app keeps the original `com.langchain.openswe` bundle ID and `Open SWE` production Electron profile for existing sessions, caches, and instance locks.

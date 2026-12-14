@@ -1,9 +1,11 @@
 """FastAPI application composition."""
 
 import asyncio
+import importlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Final
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +43,7 @@ from openswe.users.authorization import AccountConflict
 from openswe.users.records import UnknownUser
 from openswe.utils.dashboard_ui import mount_dashboard_ui
 from openswe.utils.event_loop import GcPauses, pin_single_event_loop, watch_for_stalls
+from openswe.utils.held_streams import SERVER_EXIT
 from openswe.utils.http_pool import close_pool as close_http_pool
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,13 @@ logger = logging.getLogger(__name__)
 pin_single_event_loop()
 
 AGENT_MCP = agent_mcp_server.build_mount()
+
+# Imported on first use by the requests and jobs that follow a deploy, each holding the
+# loop for up to a second and a half in production: LangSmith's runs API, which loads
+# every resource the SDK has, and the OpenAI chat models behind model profiles.
+_FIRST_USE_IMPORTS: Final = ("langsmith.resources", "langchain_openai")
+_WARM_MDA_CONNECTIONS: Final = 8
+_WARM_CONNECTIONS_SECONDS: Final = 10.0
 
 
 @asynccontextmanager
@@ -71,6 +81,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     from openswe.sandboxes.providers.registry import validate_sandbox_startup_config
     from openswe.slack.http import validate_slack_startup_config
     from openswe.threads.local_writes import LOCAL_WRITES
+    from openswe.threads.runtimes import RUNTIMES
     from openswe.ui_invalidations.hub import HUB
     from openswe.users import User
     from openswe.utils.datadog_spans import DatadogSpans
@@ -127,10 +138,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         # Runs still build whatever is missing on first use, just more slowly.
         logger.warning("Warming the agent build failed", exc_info=True)
+    for module in _FIRST_USE_IMPORTS:
+        try:
+            importlib.import_module(module)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Importing a module ahead of use failed",
+                extra={"import_module": module},
+                exc_info=True,
+            )
+    try:
+        async with asyncio.timeout(_WARM_CONNECTIONS_SECONDS):
+            await asyncio.gather(database.warm(), RUNTIMES.mda_runtime.warm(_WARM_MDA_CONNECTIONS))
+    except TimeoutError:
+        # Whatever is still opening is opened again by the request that needs it.
+        logger.warning("Opening pooled connections at startup timed out")
     try:
         async with AsyncExitStack() as stack:
             stack.enter_context(WorkerShutdown(JOB_WORKER, SEGMENT_WORKER))
             stack.enter_context(watch_for_stalls())
+            stack.enter_context(SERVER_EXIT.watch())
             stack.enter_context(GcPauses.watch())
             if AGENT_MCP is not None:
                 for mcp_app in AGENT_MCP.apps:

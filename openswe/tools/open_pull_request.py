@@ -28,6 +28,8 @@ from openswe.github.http import GitHubClient
 from openswe.github.pull_requests import AGENT_OPENED_LINK_SOURCE, PullRequest, ThreadLink
 from openswe.github.token import GitHubUserAuthRequired
 from openswe.notion.notifications import record_pull_request
+from openswe.prompts import prompt
+from openswe.run_auth import PRRequesterRequired
 from openswe.run_config import RunConfig
 from openswe.slack.client import (
     get_active_slack_thread,
@@ -35,11 +37,16 @@ from openswe.slack.client import (
     parse_github_pr_url,
 )
 from openswe.slack.dm import is_concierge_thread
+from openswe.slack.pr_handoff import PrHandoff
 from openswe.threads.plan_store import get_plan_content
 from openswe.threads.store import THREADS
 from openswe.threads.summary import upsert_pull_request_record
 from openswe.utils.authorship import PR_ATTRIBUTION_TEXTS, add_pr_collaboration_note
-from openswe.utils.dashboard_links import dashboard_plan_url, dashboard_thread_url
+from openswe.utils.dashboard_links import (
+    dashboard_base_url,
+    dashboard_plan_url,
+    dashboard_thread_url,
+)
 from openswe.utils.http_pool import pooled_transport
 from openswe.utils.langsmith import create_langsmith_thread_feedback
 from openswe.utils.run_usage import summarize_run_usage
@@ -258,6 +265,8 @@ def _failure_payload(
     )
     return {
         "success": False,
+        "code": code,
+        "http_status": http_status,
         "error": (
             "Failed to open an attributed PR with open_pull_request. "
             f"Reason: {reason}. Likely cause: {likely_cause}. "
@@ -1000,11 +1009,19 @@ async def _stamp_attribution_footer(body: str, state: dict[str, Any] | None = No
                     effort = value
         except Exception:
             logger.debug("Could not read the thread's model for the PR footer", exc_info=True)
+    automated = bool(
+        cfg.automation_invocation_id and cfg.automation_invocation_id == cfg.invocation_id
+    )
+    automation_url = None
+    if automated and cfg.schedule_id and (base_url := dashboard_base_url()):
+        automation_url = f"{base_url}/agents/automations/{quote(cfg.schedule_id, safe='')}"
     return add_pr_collaboration_note(
         body,
         thread_url=dashboard_thread_url(cfg.thread_id) if cfg.thread_id else None,
         model_id=model_id,
         reasoning_effort=effort,
+        automated=automated,
+        automation_url=automation_url,
     )
 
 
@@ -1057,8 +1074,48 @@ async def _open_pull_request(
     retitle_thread: bool = True,
     state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    handoff = RunConfig.from_runtime().slack_pr_handoff
+    if handoff is not None and not handoff.allows(owner=owner, repo=repo, head=head, base=base):
+        return _failure_payload(
+            code="pr_handoff_target_mismatch",
+            owner=owner,
+            repo=repo,
+            head=head,
+            base=base,
+            token_kind="none",
+            http_status=None,
+            reason=(
+                "This run may only open the PR the Open draft PR click approved: "
+                f"{handoff.owner}/{handoff.repo}:{handoff.head} into {handoff.base}"
+            ),
+            likely_cause="the requested repository or branches differ from the approved ones",
+            branch_pushed=None,
+            failed_step="pr_handoff_target",
+        )
     ask_channel = await GitHubCredentialScope.is_public_listening_channel()
-    token, kind = await _resolve_pr_author_token()
+    try:
+        token, kind = await _resolve_pr_author_token()
+    except PRRequesterRequired:
+        if not await PrHandoff.offer(owner=owner, repo=repo, head=head, base=base):
+            raise
+        _record_open_pr_failure_telemetry(
+            code="pr_requester_handoff",
+            owner=owner,
+            repo=repo,
+            head=head,
+            base=base,
+            token_kind="none",
+            http_status=None,
+            branch_pushed=None,
+            failed_step="resolve_pr_author_token",
+        )
+        return {
+            "success": False,
+            "handoff_offered": True,
+            "error": prompt(
+                "tools/open-pull-request-handoff", owner=owner, repo=repo, head=head
+            ).strip(),
+        }
     if ask_channel and kind != "user":
         raise GitHubUserAuthRequired(RunConfig.from_runtime().source or "slack", None)
     if not token:
@@ -1077,7 +1134,7 @@ async def _open_pull_request(
         )
 
     async with (
-        DraftPreference(draft) as preference,
+        DraftPreference(True if ask_channel else draft) as preference,
         httpx2.AsyncClient(transport=pooled_transport(), timeout=30.0) as client,
     ):
         if (
@@ -1119,7 +1176,7 @@ async def _open_pull_request(
             await _maybe_append_references(client, token, owner, repo, body),
             state,
         )
-        draft = True if ask_channel else preference.value
+        draft = True if handoff is not None else preference.value
         payload = {
             "title": title,
             "head": head,
@@ -1301,6 +1358,23 @@ async def open_pull_request(
         retitle_thread=retitle_thread,
         state=state,
     )
+    handoff = RunConfig.from_runtime().slack_pr_handoff
+    if (
+        handoff is not None
+        and handoff.allows(owner=owner, repo=repo, head=head, base=base)
+        and result.get("http_status") in (401, 403, 404)
+        and result.get("code")
+        in (
+            _ACCESS_FAILURE_CODE,
+            _BRANCH_FAILURE_CODE,
+            "github_user_auth_revoked",
+            "github_pr_create_failed",
+        )
+        and (head_branch := _head_branch_for_repo(owner, head)) is not None
+        and await PrHandoff.branches_exist(owner=owner, repo=repo, head=head_branch, base=base)
+        and await PrHandoff.offer(owner=owner, repo=repo, head=head, base=base)
+    ):
+        result["handoff_offered"] = True
     await _record_on_notion_task(result, opened=result.get("created") is True)
     return result
 

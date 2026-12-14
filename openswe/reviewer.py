@@ -91,7 +91,11 @@ from openswe.runtime import (
 )
 from openswe.sandboxes.errors import SandboxHandedOverError, SandboxUnreachableError
 from openswe.sandboxes.paths import resolve_sandbox_work_dir
-from openswe.sandboxes.repo_prep import materialize_trusted_skills, prepare_review_repo
+from openswe.sandboxes.repo_prep import (
+    TrustedSkillFiles,
+    materialize_trusted_skills,
+    prepare_review_repo,
+)
 from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels, SurfaceSubagent, ToolSurface
 from openswe.search_policy import SHELL_SEARCH_EXCLUDED_TOOLS
 from openswe.threads.store import THREADS
@@ -104,14 +108,13 @@ from openswe.tools import (
     publish_review,
     reply_to_finding_thread,
     resolve_finding_thread,
-    suggest_task,
     update_finding,
 )
 from openswe.tools.review_apps import ReviewAppTools
 from openswe.utils import ttl_cache
 from openswe.utils.agents_md import fetch_agents_md, fetch_scoped_agents_md
 from openswe.utils.api_standards_skill import fetch_api_standards_skill
-from openswe.utils.startup_trace import aphase
+from openswe.utils.startup_trace import aphase, asubphase
 
 REVIEWER_SUBAGENT_SYSTEM_PROMPT = prompt("reviewer/subagent")
 
@@ -524,27 +527,35 @@ async def _trusted_skills_prompt(
     error_type = None
     try:
         async with asyncio.timeout(_TRUSTED_SKILLS_TIMEOUT_SECONDS):
-            sources, extraction_failed = await materialize_trusted_skills(
-                sandbox_backend, repo_dir=repo_dir, trusted_ref=trusted_ref
-            )
+            async with asubphase("review_skills.extract"):
+                sources, extraction_failed = await materialize_trusted_skills(
+                    sandbox_backend, repo_dir=repo_dir, trusted_ref=trusted_ref
+                )
             if extraction_failed:
                 error_type = "SkillsExtractionFailed"
             if sources:
-                middleware = SkillsMiddleware(backend=sandbox_backend, sources=sources)
-                update = (
-                    await middleware.abefore_agent(cast(SkillsState, {}), runtime, config) or {}
-                )
+                files = TrustedSkillFiles(sandbox_backend, sources, repo_dir, trusted_ref)
+                cached = None if extraction_failed else await files.cached_prompt()
+                async with asubphase("review_skills.catalog", cache_hit=cached is not None):
+                    if cached is not None:
+                        return cached, False
+                    middleware = SkillsMiddleware(backend=files, sources=sources)
+                    update = (
+                        await middleware.abefore_agent(cast(SkillsState, {}), runtime, config) or {}
+                    )
                 errors = update.get("skills_load_errors", [])
                 if errors and error_type is None:
                     error_type = "SkillsSourceLoadFailed"
                 if middleware.system_prompt_template:
                     prompt = middleware.system_prompt_template.format(
-                        skills_locations=middleware._format_skills_locations(),  # noqa: SLF001
+                        skills_locations=middleware.format_skills_locations(),
                         skills_load_warnings=middleware._format_skills_load_warnings(errors),  # noqa: SLF001
-                        skills_list=middleware._format_skills_list(  # noqa: SLF001
+                        skills_list=middleware.format_skills_list(
                             update.get("skills_metadata", [])
                         ),
                     )
+                if error_type is None and prompt is not None:
+                    await files.remember_prompt(prompt)
     except Exception as exc:  # noqa: BLE001
         error_type = type(exc).__name__
     if error_type is not None:
@@ -616,7 +627,9 @@ class PrepareReviewerRunMiddleware(BasePrepareRunMiddleware):
                         user_email=cfg.user_email,
                         model_id=self._model.model_id,
                         effort=self._model.effort,
-                        source=cfg.source,
+                        # A re-review on push or a finding reply carries its event only as
+                        # the run's origin; without it the run would count as unknown.
+                        source=cfg.source or cfg.origin,
                         repository=cfg.repo_full_name or None,
                     )
         except Exception:
@@ -994,7 +1007,7 @@ async def prepare_reviewer_run(
         scoped_agents_md=scoped_agents_md,
         api_standards_skill=api_standards_skill,
         skills_prompt=checkout.skills_prompt,
-        review_apps=await ReviewApps.of(cfg),
+        review_apps=(configured_apps := await ReviewApps.configured(cfg)),
         concise_findings=bool(repo_owner and repo_name)
         and await PullRequest.concise_for_repo(repo_owner, repo_name),
     )
@@ -1007,6 +1020,12 @@ async def prepare_reviewer_run(
             ),
             thread=system_prompt.thread,
         )
+    # Which configured apps this run works for: the system prompt names them all, so it
+    # stays the same from run to run.
+    run_apps_note = ""
+    if configured_apps is not None:
+        run_apps = await ReviewApps.of(cfg)
+        run_apps_note = prompt("reviewer/run-apps", apps=run_apps.apps if run_apps else [])
     run_context = prompt(
         "reviewer/run-context",
         blocks=[
@@ -1021,6 +1040,7 @@ async def prepare_reviewer_run(
                     head_sha=head_sha,
                 ),
                 review_context,
+                run_apps_note,
             )
             if block
         ],
@@ -1117,13 +1137,12 @@ async def resolve_reviewer_models(cfg: RunConfig) -> ReviewerModels:
 
 # A run for a newly deployed preview does only the apps' work (``reviewer_event``
 # ``"preview_ready"``): it can add and publish findings that work turns up, but gets nothing
-# that changes the review's existing findings, replies on the pull request or suggests tasks.
+# that changes the review's existing findings or replies on the pull request.
 PREVIEW_READY_EXCLUDED_TOOLS: Final = frozenset(
     {
         "update_finding",
         "resolve_finding_thread",
         "reply_to_finding_thread",
-        "suggest_task",
     }
 )
 
@@ -1198,7 +1217,6 @@ def reviewer_tools(mcp_tools: Sequence[BaseTool] = ()) -> list[BaseTool]:
                 reply_to_finding_thread,
                 fetch_url,
                 http_request,
-                suggest_task,
             ]
         ),
         *mcp_tools,
@@ -1216,6 +1234,8 @@ async def reviewer_catalog(config: RunnableConfig, surface: ToolSurface) -> None
         mcp = await ReviewerMCP.of_run(cfg)
 
     surface.base_tools = reviewer_tools(mcp.tools)
+    if (offered := await ReviewAppTools.of_thread(cfg)) is not None:
+        await offered.offer_always(surface)
     if (app_tools := await ReviewAppTools.of_run(cfg)) is not None:
         await app_tools.offer(surface)
     surface.inbox = InboxSpec(surface=WEB_REPLY_SURFACE, model_id=cfg.agent_model_id)

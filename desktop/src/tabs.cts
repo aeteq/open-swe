@@ -6,18 +6,18 @@ type MenuItem = Electron.MenuItemConstructorOptions;
 
 const THEME_TOKENS = [
   "--bg-surface-level-1",
-  "--bg-surface-level-2",
   "--bg-surface-level-2-hover",
+  "--bg-surface-level-4",
   "--text-primary",
-  "--text-secondary",
-  "--border-default",
+  "--text-tertiary",
+  "--border-muted",
   "--radius-md",
   "--font-sans",
   "--page-background",
   "--strip-background",
 ] as const;
 
-const STRIP_HEIGHT = 40;
+const STRIP_HEIGHT = 44;
 const ACTION_URL = "robin-tabs://";
 
 interface Options {
@@ -34,8 +34,8 @@ interface Options {
 
 /**
  * A view that comes into sight before it has drawn shows white for a frame or
- * two. So the strip is drawn beneath the pages and uncovered by moving them
- * down, and a tab is drawn beneath the front one before it is raised.
+ * two. The full-width strip draws beneath the pages before they move down,
+ * and a tab draws beneath the front one before it is raised.
  */
 class AppTabs {
   readonly tabs: Tab[] = [];
@@ -49,7 +49,11 @@ class AppTabs {
   private readonly themes = new WeakMap<Tab, Record<string, string>>();
   private readonly painted = new WeakSet<Tab>();
   private readonly onPainted = new WeakMap<Tab, () => void>();
-  private readonly tabbed = new WeakMap<Tab, boolean>();
+  private readonly tabbed = new WeakMap<
+    Tab,
+    "hidden" | "stacked" | "beside-sidebar"
+  >();
+  private readonly sidebarInsets = new WeakMap<Tab, number>();
 
   constructor(
     readonly window: BaseWindow,
@@ -79,11 +83,17 @@ class AppTabs {
     const background = this.color("--page-background");
     if (background) tab.setBackgroundColor(background);
     // Beneath every other tab, so it loads and draws out of sight.
-    this.window.contentView.addChildView(tab, this.strip ? 1 : 0);
+    this.window.contentView.addChildView(tab, 0);
     if (this.options.createStrip) {
       if (!this.strip) this.createStrip(this.options.createStrip());
       this.watchCommandKey(tab);
       tab.webContents.on("page-title-updated", () => this.render());
+      tab.webContents.on(
+        "did-navigate-in-page",
+        (_event, _url, isMainFrame) => {
+          if (isMainFrame) this.render();
+        },
+      );
     }
     tab.webContents.on("did-finish-load", () => this.sendTabbed(tab, true));
     this.layout();
@@ -149,6 +159,8 @@ class AppTabs {
     await AppTabs.drawn(tab);
     if (this.active !== tab || this.window.isDestroyed()) return;
     this.window.contentView.addChildView(tab);
+    if (this.top && this.sidebarInset && this.strip)
+      this.window.contentView.addChildView(this.strip);
     this.options.onLaidOut();
     // Hidden pages stop drawing; the one still loading keeps going.
     for (const other of this.tabs)
@@ -253,8 +265,9 @@ class AppTabs {
       if (
         route &&
         !route.searchParams.has("subagent") &&
+        route.searchParams.get("draftFocused") !== "true" &&
         /^\/agents\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i.test(
-          route.pathname,
+          AppTabs.appPath(route.pathname),
         )
       ) {
         items.push({
@@ -276,8 +289,115 @@ class AppTabs {
     return this.tabs.find((tab) => tab.webContents === contents);
   }
 
+  findThread(
+    target: URL,
+    pendingUrl: (tab: Tab) => string | undefined,
+    preferred?: Tab,
+    standaloneOnly = false,
+  ) {
+    const pathname = AppTabs.appPath(target.pathname).replace(/\/$/, "");
+    const id = AppTabs.threadId(pathname);
+    if (!id) return undefined;
+    const priority = [preferred, this.active, ...this.tabs];
+    for (const tab of new Set(priority)) {
+      if (!tab || tab.webContents.isDestroyed()) continue;
+      const pending = pendingUrl(tab);
+      const loaded = pending ? "" : tab.webContents.getURL();
+      const route = URL.parse(pending || loaded);
+      if (
+        !route ||
+        route.protocol !== target.protocol ||
+        route.host !== target.host
+      )
+        continue;
+      const currentId = AppTabs.threadId(route.pathname);
+      const raw = route.searchParams.get("panes") ?? "";
+      const keys =
+        raw.length <= 770
+          ? [
+              ...new Set(
+                raw
+                  .split(",")
+                  .filter(
+                    (key) =>
+                      /^[a-z0-9_-]{1,256}$/i.test(key) &&
+                      key !== "new-thread-draft",
+                  ),
+              ),
+            ].slice(0, 3)
+          : [];
+      const panes = currentId && keys.includes(currentId) ? keys : [];
+      const draft =
+        panes.length < 3 && route.searchParams.get("draft") === "true";
+      if (standaloneOnly && (draft || panes.length > 1)) continue;
+      if (currentId !== id && !panes.includes(id)) continue;
+      const subagent = target.searchParams.get("subagent");
+      if (
+        currentId === id &&
+        route.searchParams.get("subagent") === subagent &&
+        route.searchParams.get("draftFocused") !== "true"
+      )
+        return { tab };
+      // A tab still loading navigates to focusHref, so it keeps its workspace prefix.
+      const prefix = loaded
+        ? ""
+        : route.pathname.slice(0, -AppTabs.appPath(route.pathname).length);
+      route.pathname = prefix + pathname;
+      if (panes.length) route.searchParams.set("panes", panes.join(","));
+      else route.searchParams.delete("panes");
+      route.searchParams.delete("draftFocused");
+      if (subagent) route.searchParams.set("subagent", subagent);
+      else route.searchParams.delete("subagent");
+      return {
+        tab,
+        pathname,
+        focusHref: route.pathname + route.search + route.hash,
+        loaded: Boolean(loaded),
+      };
+    }
+  }
+
+  /** `pathname` without the `/o/<workspace>/robin` prefix of workspace-scoped pages. */
+  static appPath(pathname: string): string {
+    return pathname.replace(/^\/o\/[^/]+\/robin(?=\/)/, "");
+  }
+
+  static threadId(pathname: string): string | undefined {
+    const id = /^\/agents\/([a-z0-9_-]+)\/?$/i.exec(
+      AppTabs.appPath(pathname),
+    )?.[1];
+    if (
+      id &&
+      ![
+        "automations",
+        "bots",
+        "chat",
+        "connections",
+        "plugins",
+        "reviews",
+        "skills",
+      ].includes(id)
+    )
+      return id;
+  }
+
   get top(): number {
-    return this.tabs.length > 1 ? STRIP_HEIGHT : 0;
+    return this.strip ? STRIP_HEIGHT : 0;
+  }
+
+  private get sidebarInset(): number {
+    if (!this.active) return 0;
+    const { width } = this.window.getContentBounds();
+    const inset = this.sidebarInsets.get(this.active) ?? 0;
+    return inset < width ? inset : 0;
+  }
+
+  setSidebarInset(tab: Tab, inset: unknown): void {
+    if (typeof inset !== "number" || !Number.isSafeInteger(inset) || inset < 0)
+      return;
+    if ((this.sidebarInsets.get(tab) ?? 0) === inset) return;
+    this.sidebarInsets.set(tab, inset);
+    if (tab === this.active) this.layout();
   }
 
   setTheme(tab: Tab, tokens: unknown): void {
@@ -312,12 +432,11 @@ class AppTabs {
   layout(): void {
     if (this.window.isDestroyed()) return;
     const { width } = this.window.getContentBounds();
-    // Shown before it draws: a hidden page does not run animation frames.
-    if (this.top > 0) this.strip?.setVisible(true);
-    this.strip?.setBounds({ x: 0, y: 0, width, height: STRIP_HEIGHT });
+    const x = this.top ? this.sidebarInset : 0;
+    this.strip?.setBounds({ x, y: 0, width: width - x, height: STRIP_HEIGHT });
     const drawn = this.render();
     // Uncover the strip only after it has drawn the new tab.
-    if (this.top > this.placedTop && drawn)
+    if (!x && this.top > this.placedTop && drawn)
       void drawn.then(() => this.placeTabs());
     else this.placeTabs();
   }
@@ -325,24 +444,34 @@ class AppTabs {
   private placeTabs(): void {
     if (this.window.isDestroyed()) return;
     const { width, height } = this.window.getContentBounds();
-    const top = this.top;
+    const besideSidebar = this.top > 0 && this.sidebarInset > 0;
+    const top = besideSidebar ? 0 : this.top;
     this.placedTop = top;
+    if (this.strip) {
+      if (besideSidebar) this.window.contentView.addChildView(this.strip);
+      else this.window.contentView.addChildView(this.strip, 0);
+    }
     for (const tab of this.tabs) {
       tab.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
       this.sendTabbed(tab);
     }
-    // macOS takes a visible view's drag region even under the page, so the
-    // covered strip would catch clicks on the page's title-bar buttons.
-    if (top === 0) this.strip?.setVisible(false);
     this.options.onLaidOut();
   }
 
   private sendTabbed(tab: Tab, force = false): void {
-    const tabbed = this.placedTop > 0;
-    if (!force && this.tabbed.get(tab) === tabbed) return;
-    this.tabbed.set(tab, tabbed);
-    if (!tab.webContents.isDestroyed())
-      tab.webContents.send("desktop:tabbed", tabbed);
+    const state = this.placedTop
+      ? "stacked"
+      : this.top
+        ? "beside-sidebar"
+        : "hidden";
+    if (!force && this.tabbed.get(tab) === state) return;
+    this.tabbed.set(tab, state);
+    if (tab.webContents.isDestroyed()) return;
+    if (state === "beside-sidebar")
+      tab.webContents.send("desktop:tabbed", false, STRIP_HEIGHT);
+    else if (state === "stacked")
+      tab.webContents.send("desktop:tabbed", true, STRIP_HEIGHT);
+    else tab.webContents.send("desktop:tabbed", false);
   }
 
   private createStrip(strip: Tab): void {
@@ -350,7 +479,7 @@ class AppTabs {
     // A view shown for the first time paints this before its page draws.
     strip.setBackgroundColor(
       this.color("--strip-background") ??
-        (this.options.dark?.() ? "#15171c" : "#f4f5f7"),
+        (this.options.dark?.() ? "#111521" : "#ffffff"),
     );
     this.watchCommandKey(strip);
     strip.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -419,11 +548,19 @@ class AppTabs {
     if (!strip || !this.stripReady || strip.webContents.isDestroyed())
       return null;
     const state = {
-      inset: this.platform === "darwin" && !this.window.isFullScreen() ? 92 : 8,
+      inset:
+        !this.sidebarInset &&
+        this.platform === "darwin" &&
+        !this.window.isFullScreen()
+          ? 92
+          : 8,
       theme: (this.active && this.themes.get(this.active)) ?? {},
       tabs: this.tabs.map((tab) => ({
         id: tab.webContents.id,
-        title: AppTabs.title(tab.webContents.getTitle()),
+        title: AppTabs.title(
+          tab.webContents.getTitle(),
+          tab.webContents.getURL(),
+        ),
         active: tab === (this.opening ?? this.active),
       })),
     };
@@ -435,10 +572,13 @@ class AppTabs {
       );
   }
 
-  static title(value: string): string {
+  static title(value: string, url: string): string {
+    const route = URL.parse(url);
+    if (route && /^\/agents\/?$/.test(AppTabs.appPath(route.pathname)))
+      return "New Chat";
     const title = value.replace(/\s+·\s+Robin(?: Development)?$/, "").trim();
     return title || "Robin";
   }
 }
 
-module.exports = { AppTabs, THEME_TOKENS };
+export { AppTabs, THEME_TOKENS };

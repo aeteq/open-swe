@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from openswe.analytics.gateway import GatewaySpend
+from openswe.analytics.gateway_history import GatewaySpendHistory, SpendPeriod
 from openswe.analytics.health import UsageHealthPayload
 from openswe.analytics.queries import (
     InvalidUsageCursor,
@@ -57,6 +58,14 @@ async def api_telemetry_config() -> TelemetryConfig:
 @router.get("/analytics/gateway-spend")
 async def api_gateway_spend(session: dict[str, object] = SESSION_DEP) -> GatewaySpend:
     return await GatewaySpend.for_person(DashboardPrincipal.from_session(session))
+
+
+@router.get("/analytics/gateway-spend/history")
+async def api_gateway_spend_history(
+    session: dict[str, object] = SESSION_DEP,
+    period: SpendPeriod | None = None,
+) -> GatewaySpendHistory:
+    return await GatewaySpendHistory.for_person(DashboardPrincipal.from_session(session), period)
 
 
 @router.get("/analytics/usage-health")

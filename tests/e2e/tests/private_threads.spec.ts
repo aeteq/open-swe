@@ -11,6 +11,7 @@ test("private threads require owner confirmation to expose the entire thread", a
   const sharedId = crypto.randomUUID();
   let createdId: string | undefined;
   let continuedId: string | undefined;
+  let publishedId: string | undefined;
   try {
     const seed = await api.post("/threads", {
       data: {
@@ -163,22 +164,28 @@ test("private threads require owner confirmation to expose the entire thread", a
     await expect(
       page.getByRole("button", { name: "Thread visibility" }),
     ).toHaveText(/Shared/);
-    await expect(page).toHaveURL(new RegExp(`/agents/${createdId}$`));
-    const shared = await (
+    await expect(page).not.toHaveURL(new RegExp(`/agents/${createdId}$`));
+    publishedId = new URL(page.url()).pathname.split("/").pop();
+    expect(publishedId).toBeTruthy();
+    const original = await (
       await page.request.get(`/dashboard/api/threads/${createdId}`)
+    ).json();
+    expect(original.visibility).toBe("private");
+    const shared = await (
+      await page.request.get(`/dashboard/api/threads/${publishedId}`)
     ).json();
     expect(shared.visibility).toBe("public");
     expect(shared.adminThread).toBe(false);
     await page.request.post("/control/login", { data: { login: "bob" } });
-    await page.goto(`/agents/${createdId}`);
+    await page.goto(`/agents/${publishedId}`);
     await expect(
       page.getByText("Private planning notes", { exact: true }).first(),
     ).toBeVisible();
     expect(
-      (await page.request.get(`/dashboard/api/threads/${createdId}`)).ok(),
-    ).toBeTruthy();
+      (await page.request.get(`/dashboard/api/threads/${createdId}`)).status(),
+    ).toBe(404);
   } finally {
-    for (const threadId of [createdId, continuedId, sharedId]) {
+    for (const threadId of [createdId, continuedId, publishedId, sharedId]) {
       if (threadId) await api.delete(`/threads/${threadId}`);
     }
     await api.dispose();

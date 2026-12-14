@@ -189,7 +189,7 @@ async def _click(
     return await voting.handle_vote(
         current,
         decision=decision,
-        user=await User.for_person({"id": f"slack:{slack_user}", "platform": "slack"}),
+        user=await User.for_person({"id": f"slack:{slack_user}"}),
     )
 
 
@@ -263,9 +263,11 @@ async def test_the_author_cannot_approve_their_own_pull_request(
 
 
 async def test_a_draft_waits_for_its_author_to_mark_it_ready(
-    harness: _Harness, open_approval: OpenApproval
+    harness: _Harness, open_approval: OpenApproval, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approval = await open_approval(awaiting_ready=True)
+    wake = AsyncMock(return_value="watching")
+    monkeypatch.setattr(lifecycle.baby_sit, "wake_watch", wake)
 
     early = await _click(approval, "U_GRACE")
     stranger = await _click(approval, "U_GRACE", decision="ready")
@@ -279,6 +281,8 @@ async def test_a_draft_waits_for_its_author_to_mark_it_ready(
     assert harness.marked_ready == ["token-ada"]
     assert not stored.awaiting_ready
     assert stored.approvers == ["grace"]
+    # A green draft's baby-sit watch rests until the card stops waiting.
+    wake.assert_awaited_once()
 
 
 @pytest.mark.parametrize("app_available", [True, False])
@@ -699,7 +703,7 @@ async def test_a_copied_card_leaves_the_other_channel_once_it_closes_and_is_offe
     monkeypatch.setattr(voting, "sendable_channel", AsyncMock(return_value=_OtherChannel()))
     monkeypatch.setattr(voting, "still_internal", AsyncMock(return_value=True))
     approval = await open_approval()
-    grace = await User.for_person({"id": "slack:U_GRACE", "platform": "slack"})
+    grace = await User.for_person({"id": "slack:U_GRACE"})
 
     sent = await voting.request_copy(await _stored(approval), "C_OTHER", grace)
     again = await voting.request_copy(await _stored(approval), "C_OTHER", grace)

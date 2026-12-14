@@ -18,6 +18,8 @@ from openswe.github.http import (
     github_request,
 )
 from openswe.github.pull_request_status import (
+    BackgroundMergePending,
+    BackgroundMergeRefused,
     MergeOutcome,
     PullRequestClient,
     pull_request_identity,
@@ -135,6 +137,7 @@ class MergeAction(_PullRequestActionBase):
     merge_method: MergeMethod
     auto_merge: bool = False
     resolve_conversations: bool = False
+    resolve_thread_ids: list[str] = Field(default_factory=list, max_length=1000)
     bypass_rules: bool = False
     queue_only: bool = False
 
@@ -155,7 +158,12 @@ class MergeAction(_PullRequestActionBase):
             raise HTTPException(422, "Auto-merge cannot bypass repository rules.")
         pull = GitHubClient(client).repo(owner, repo).pull_request(number)
         resolved: list[str] = []
-        if self.resolve_conversations and not self.bypass_rules:
+        thread_ids = (
+            self.resolve_thread_ids if "resolve_thread_ids" in self.model_fields_set else None
+        )
+        if not self.bypass_rules and (
+            thread_ids or (thread_ids is None and self.resolve_conversations)
+        ):
             current = await pull.pull()
             head = current.get("head")
             if not isinstance(head, dict) or head.get("sha") != self.sha:
@@ -170,7 +178,7 @@ class MergeAction(_PullRequestActionBase):
                 raise HTTPException(
                     409, "The PR is not ready to merge. No conversations were resolved."
                 )
-            result = await resolve_review_threads(pull)
+            result = await resolve_review_threads(pull, thread_ids)
             resolved = result.resolved
             if result.failed:
                 raise HTTPException(
@@ -207,19 +215,16 @@ class MergeAction(_PullRequestActionBase):
         if self.action == "enable-auto-merge":
             return await self._enable_auto_merge(pull, message)
         if self.bypass_rules:
-            await self._merge_now(client, owner, repo, number, message)
-            return "merged"
+            return await self._merge_now(client, pull, owner, repo, number, message)
         if self.auto_merge:
             try:
                 return await self._enable_auto_merge(pull, message)
             except HTTPException as exc:
                 if exc.status_code != 422 or not _MERGEABLE_NOW.search(str(exc.detail)):
                     raise
-            await self._merge_now(client, owner, repo, number, message)
-            return "merged"
+            return await self._merge_now(client, pull, owner, repo, number, message)
         try:
-            await self._merge_now(client, owner, repo, number, message)
-            return "merged"
+            return await self._merge_now(client, pull, owner, repo, number, message)
         except HTTPException as refusal:
             if refusal.status_code != 405:
                 raise
@@ -250,22 +255,46 @@ class MergeAction(_PullRequestActionBase):
     async def _merge_now(
         self,
         client: httpx2.AsyncClient,
+        pull: PullRequestClient,
         owner: str,
         repo: str,
         number: int,
         message: str | None,
-    ) -> None:
+    ) -> Literal["merged", "queued"]:
         payload: dict[str, object] = {"sha": self.sha, "merge_method": self.merge_method}
         if message is not None:
             payload["commit_message"] = message
-        await self._confirm(
+        response, parsed = await self._request(
             client,
             "PUT",
             f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/merge",
             payload,
-            "merged",
-            True,
         )
+        if response.is_success and parsed.get("merged") is True:
+            return "merged"
+        refusal = self._refusal(response, parsed)
+        if response.is_success or not PullRequestClient.merges_only_in_background(
+            str(refusal.detail)
+        ):
+            raise refusal
+        try:
+            return await pull.merge_in_background(
+                sha=self.sha,
+                method=self.merge_method,
+                commit_message=message,
+                bypass_rules=self.bypass_rules,
+            )
+        except GitHubError as exc:
+            status = exc.response.status_code
+            raise HTTPException(status if 400 <= status < 500 else 502, exc.message) from exc
+        except BackgroundMergeRefused as exc:
+            raise HTTPException(422, exc.message) from exc
+        except BackgroundMergePending as exc:
+            raise HTTPException(
+                504, "GitHub is still merging this pull request. Refresh to check it."
+            ) from exc
+        except (httpx2.HTTPError, ValueError) as exc:
+            raise HTTPException(502, self.transport_failure) from exc
 
     async def _squash_message(
         self, client: httpx2.AsyncClient, owner: str, repo: str, number: int

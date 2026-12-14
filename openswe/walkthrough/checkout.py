@@ -8,19 +8,27 @@ so only an index of hunks and the rendered chunks come back.
 """
 
 import re
+import secrets
 import shlex
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Self
 
 import httpx2
-from deepagents.backends.protocol import SandboxBackendProtocol
+from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from openswe.github.http import GitHubAppUnavailable, GitHubError
 from openswe.github.pull_request_status import PullRequestClient
-from openswe.sandboxes.paths import resolve_checkout_dir, resolve_sandbox_work_dir
+from openswe.sandboxes.paths import (
+    WORKSPACE_DIR,
+    CheckoutSearch,
+    declared_work_dir,
+    remember_work_dir,
+    resolve_checkout_dir,
+    resolve_sandbox_work_dir,
+)
 from openswe.sandboxes.repo_prep import BLOBLESS_CLONE_ARGS
 from openswe.sandboxes.scripts import SandboxScript, SandboxScriptError
 from openswe.walkthrough.diff import Carry, DiffIndex, LineMaps
@@ -67,31 +75,105 @@ class _ReadPage(BaseModel):
 class PinnedCheckout:
     backend: SandboxBackendProtocol
     repo_dir: str
+    revisions: tuple[str, str] = (MERGE_BASE_REF, HEAD_REF)
+
+    def at(self, revisions: tuple[str, str]) -> Self:
+        return replace(self, revisions=revisions)
 
     @classmethod
     async def locate(cls, backend: SandboxBackendProtocol, repo: str) -> Self:
+        checkout, _ = await cls._locate(backend, repo, read_pins=False)
+        return checkout
+
+    @classmethod
+    async def locate_pinned(
+        cls, backend: SandboxBackendProtocol, repo: str
+    ) -> tuple[Self, ExecuteResponse | None]:
+        """``locate``, also reading the refs ``pinned`` reads, in one command.
+
+        Returns the answer to hand ``pinned`` as ``probed``, or ``None`` when the
+        command could not settle where the checkout is and ``pinned`` must ask again.
+        Every sandbox command opens its own connection, which costs more than these checks.
+        """
+        return await cls._locate(backend, repo, read_pins=True)
+
+    @classmethod
+    async def _locate(
+        cls, backend: SandboxBackendProtocol, repo: str, *, read_pins: bool
+    ) -> tuple[Self, ExecuteResponse | None]:
+        cls._check_name(repo)
+        work_dir = declared_work_dir(backend) or WORKSPACE_DIR
+        search = CheckoutSearch(work_dir, repo)
+        quoted_work_dir = shlex.quote(work_dir)
+        # Fresh each call, so nothing a checkout or the sandbox prints can pass for it.
+        located = f"open-swe-checkout-located-{secrets.token_hex(16)}"
+        command = (
+            f"test -d {quoted_work_dir} && test -w {quoted_work_dir} || exit 0\n"
+            f"found=$({search.command})\n"
+            "found_status=$?\n"
+            f'printf "%s:%s{located}" "$found_status" "$found"\n'
+        )
+        if read_pins:
+            command += (
+                f'if [ "$found_status" -eq 0 ] && [ -n "$found" ]; then dir=$found; '
+                f"else dir={shlex.quote(search.repo_dir)}; fi\n" + cls._pinned_command('"$dir"')
+            )
+        result = await backend.aexecute(command, timeout=GIT_TIMEOUT_SECONDS)
+        found, marked, refs = result.output.partition(located)
+        if not marked:
+            # An unwritable work dir, or a command cut short: search as ``locate`` does.
+            work_dir = await resolve_sandbox_work_dir(backend)
+            return cls(backend, await resolve_checkout_dir(backend, work_dir, repo)), None
+        remember_work_dir(backend, work_dir)
+        status, _, shell_dir = found.partition(":")
+        exit_code = int(status) if status.isdigit() else None
+        repo_dir = search.found(shell_dir, exit_code)
+        checkout = cls(backend, repo_dir)
+        if not read_pins:
+            return checkout, None
+        # The refs were read in the directory the shell picked; trust them only if it is this one.
+        if repo_dir != (shell_dir if exit_code == 0 and shell_dir else search.repo_dir):
+            return checkout, None
+        return checkout, ExecuteResponse(
+            output=refs, exit_code=result.exit_code, truncated=result.truncated
+        )
+
+    @staticmethod
+    def _check_name(repo: str) -> None:
         if not _REPO_NAME_RE.fullmatch(repo):
             raise CheckoutError("walkthrough repository name is invalid")
-        work_dir = await resolve_sandbox_work_dir(backend)
-        return cls(backend, await resolve_checkout_dir(backend, work_dir, repo))
 
-    async def _run(self, script: str, *, cwd: str = "") -> str:
+    @staticmethod
+    def _pinned_command(repo_dir: str) -> str:
+        """Prints the pinned merge base and head of the checkout at ``repo_dir``, a shell word."""
+        return (
+            f"cd {repo_dir} 2>/dev/null && "
+            f"test -e .git || exit 72\n"
+            f"git rev-parse -q --verify {MERGE_BASE_REF} && git rev-parse -q --verify {HEAD_REF}"
+        )
+
+    async def _run(self, script: str, *, cwd: str = "", setup: str = "") -> str:
+        """Run ``script`` in ``cwd``, stopping at its first failure; ``setup`` runs first, unchecked."""
         result = await self.backend.aexecute(
-            f"set -e\ncd {shlex.quote(cwd or self.repo_dir)}\n{script}",
+            f"{setup}set -e\ncd {shlex.quote(cwd or self.repo_dir)}\n{script}",
             timeout=GIT_TIMEOUT_SECONDS,
         )
         if result.exit_code not in (0, None):
             raise CheckoutError(result.output.strip()[-2000:])
         return result.output
 
-    async def pinned(self, *, allow_missing: bool = False) -> tuple[str, str] | None:
-        """The ``(merge base, head)`` this checkout is pinned to, or ``None`` when there is none."""
-        result = await self.backend.aexecute(
-            f"cd {shlex.quote(self.repo_dir)} 2>/dev/null && "
-            f"test -e .git || exit 72\n"
-            f"git rev-parse -q --verify {MERGE_BASE_REF} && git rev-parse -q --verify {HEAD_REF}",
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
+    async def pinned(
+        self, *, allow_missing: bool = False, probed: ExecuteResponse | None = None
+    ) -> tuple[str, str] | None:
+        """The ``(merge base, head)`` this checkout is pinned to, or ``None`` when there is none.
+
+        ``probed`` is the answer ``locate_pinned`` already read, so none is asked for again.
+        """
+        result = probed
+        if result is None:
+            result = await self.backend.aexecute(
+                self._pinned_command(shlex.quote(self.repo_dir)), timeout=GIT_TIMEOUT_SECONDS
+            )
         if result.exit_code == 72:
             if allow_missing:
                 return None
@@ -104,7 +186,9 @@ class PinnedCheckout:
             return None
         return lines[0], lines[1]
 
-    async def pin(self, *, full_name: str, pr_number: int, head_sha: str) -> bool:
+    async def pin(
+        self, *, full_name: str, pr_number: int, head_sha: str, against: str | None = None
+    ) -> bool:
         """Fetch and pin the PR's head and its merge base, cloning the repository if it is missing.
 
         The merge base is GitHub's, against the base branch as it is now, so a
@@ -114,7 +198,7 @@ class PinnedCheckout:
         owner, _, repo = full_name.partition("/")
         try:
             async with PullRequestClient.as_app(owner, repo, pr_number) as pull:
-                merge_base_sha = await pull.merge_base(head_sha)
+                merge_base_sha = await pull.merge_base(head_sha, against=against)
         except httpx2.HTTPStatusError as exc:
             error = exc if isinstance(exc, GitHubError) else GitHubError(exc.response)
             if error.rate_limited:
@@ -122,15 +206,23 @@ class PinnedCheckout:
             raise CheckoutError(f"could not find the pull request's merge base: {exc}") from exc
         except (GitHubAppUnavailable, httpx2.HTTPError, ValueError) as exc:
             raise CheckoutError(f"could not find the pull request's merge base: {exc}") from exc
-        if await self.pinned(allow_missing=True) == (merge_base_sha, head_sha):
-            return False
         work_dir, _, name = self.repo_dir.rpartition("/")
         merge_base, head = shlex.quote(merge_base_sha), shlex.quote(head_sha)
         pull_ref = shlex.quote(f"refs/pull/{pr_number}/head")
-        await self.backend.aexecute(
-            f"mkdir -p {shlex.quote(work_dir)}", timeout=GIT_TIMEOUT_SECONDS
+        # Fresh each call, so nothing a checkout or the sandbox prints can pass for it.
+        already = f"open-swe-already-pinned-{secrets.token_hex(16)}"
+        # One command, as each opens its own connection: a checkout already pinned here
+        # stops before the work dir is made, and the clone and fetches never run.
+        setup = (
+            f"if ( cd {shlex.quote(self.repo_dir)} 2>/dev/null && test -e .git"
+            f' && [ "$(git rev-parse -q --verify {MERGE_BASE_REF} 2>/dev/null)" = {merge_base} ]'
+            f' && [ "$(git rev-parse -q --verify {HEAD_REF} 2>/dev/null)" = {head} ] ); then\n'
+            f"  printf %s {already}\n"
+            "  exit 0\n"
+            "fi\n"
+            f"mkdir -p {shlex.quote(work_dir)} >/dev/null 2>&1 || true\n"
         )
-        await self._run(
+        output = await self._run(
             f"[ -d {shlex.quote(name)}/.git ] || gh repo clone {shlex.quote(full_name)} "
             f"{shlex.quote(name)} -- --quiet {BLOBLESS_CLONE_ARGS}\n"
             f"cd {shlex.quote(name)}\n"
@@ -146,12 +238,13 @@ class PinnedCheckout:
             f"git update-ref {MERGE_BASE_REF} {merge_base}\n"
             f"git update-ref {HEAD_REF} {head}",
             cwd=work_dir,
+            setup=setup,
         )
-        return True
+        return already not in output
 
     async def diff(self) -> str:
         """The PR's diff from its merge base, with git's default context."""
-        return await self._run(f"{_DIFF} {MERGE_BASE_REF} {HEAD_REF}")
+        return await self._run(f"{_DIFF} {shlex.join(self.revisions)}")
 
     @cached_property
     def _script(self) -> SandboxScript:
@@ -164,7 +257,9 @@ class PinnedCheckout:
     async def _ask(self, request: dict[str, JsonValue]) -> dict[str, JsonValue]:
         try:
             return await self._script.run(
-                self.backend, {"repo": self.repo_dir, **request}, timeout=GIT_TIMEOUT_SECONDS
+                self.backend,
+                {"repo": self.repo_dir, "revisions": list(self.revisions), **request},
+                timeout=GIT_TIMEOUT_SECONDS,
             )
         except (SandboxScriptError, RuntimeError) as exc:
             raise CheckoutError(str(exc)) from exc

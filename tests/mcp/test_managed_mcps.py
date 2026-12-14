@@ -18,99 +18,16 @@ from openswe.mcp import cards, managed, routes, runtime
 from openswe.mcp.transport import MCPCredentialMissing, MCPDiscoveryError
 from openswe.users.models import User
 from tests.conftest import serve_threads_from
-
-ORIGINAL_PAGES = managed.ManagedTools._pages
-ORIGINAL_CACHED = managed.ManagedTools._cached
-LINEAR_ID = "01a0f8da-0000-7000-8000-000000000001"
-NOTION_ID = "01a0f8da-0000-7000-8000-000000000002"
-
-
-def server(server_id, name, *, connected, kind="oauth", enabled=True):
-    return {
-        "id": server_id,
-        "name": name,
-        "connection": {"type": kind},
-        "connected": connected,
-        "has_credential": connected,
-        "enabled": enabled,
-    }
-
-
-BOT_KIT_ID = "01a1a619-0000-7000-8000-00000000b0c1"
-PEOPLE_KIT_ID = "01a11414-ed0f-79f6-b282-f7c7dc563801"
-PROFILE_ID = "01a1a619-0000-7000-8000-0000000b0700"
-
-
-@pytest.fixture(autouse=True)
-def lmt(monkeypatch):
-    """LMT as plain data: each caller's server list and the kit's links, with no cache."""
-    monkeypatch.delenv("LMT_TENANT_ID", raising=False)
-    monkeypatch.delenv("LMT_KIT_ID", raising=False)
-    monkeypatch.setenv("LANGSMITH_API_KEY", "openswe-key")
-    monkeypatch.setenv("LMT_BOT_KIT_ID", BOT_KIT_ID)
-    monkeypatch.setenv("LMT_BOT_PROFILE_ID", PROFILE_ID)
-    monkeypatch.setattr(managed, "langsmith_oauth_configured", lambda: True)
-
-    async def access_token(login):
-        return {"alice": "alice-langsmith-token"}.get(login.lower())
-
-    monkeypatch.setattr(managed, "langsmith_access_token", access_token)
-    state = SimpleNamespace(
-        servers={
-            "alice": [
-                server(LINEAR_ID, "Linear", connected=True),
-                server(NOTION_ID, "Notion", connected=False),
-                server("exa", "Exa", connected=False, kind="secret"),
-                server("off", "Off", connected=True, enabled=False),
-                server("sentry", "Sentry", connected=False),
-            ],
-        },
-        bot_kit_links=[],
-        people_kit_links=[],
-        listed_as=[],
-        bot_listing_status=None,
-        kit_headers=[],
-        posts=[],
-        registered=[],
-    )
-
-    async def cached(self, listing, *, fresh=False):
-        return await self._loaders()[listing]()
-
-    async def pages(self, path, headers=None):
-        # A person reads the people kit's servers from its connections.
-        if path == f"{managed.KITS_PATH}/{PEOPLE_KIT_ID}/connections":
-            linked = {link["server_id"] for link in state.people_kit_links}
-            return [{"id": server_id, "tool_names": []} for server_id in sorted(linked)]
-        assert path == managed.SERVERS_PATH
-        caller = getattr(self, "login", "bot")
-        profile = (headers or {}).get("X-LangSmith-Profile")
-        state.listed_as.append(f"{caller} as {profile}" if profile else caller)
-        if caller == "bot" and state.bot_listing_status:
-            raise managed.ManagedToolsError("refused", state.bot_listing_status)
-        return state.servers.get("bot" if profile else caller, [])
-
-    async def request(self, method, path, *, body=None, ok=()):
-        # An admin reads the bot kit's record.
-        if (method, path) == ("GET", f"{managed.KITS_PATH}/{BOT_KIT_ID}"):
-            state.kit_headers.append(await self.headers())
-            return httpx.Response(200, json={"id": BOT_KIT_ID, "tools": state.bot_kit_links})
-        if (method, path) == ("POST", managed.SERVERS_PATH):
-            kind = body["connection"]["type"]
-            added = server(f"own-{len(state.registered)}", body["name"], connected=kind == "none")
-            added |= {"connection": body["connection"], "scope": body["scope"]}
-            state.registered.append(body)
-            state.servers[self.login].append(added)
-            return httpx.Response(201, json=added)
-        state.posts.append((method, path))
-        return httpx.Response(
-            201, json={"verification_url": "https://smith.langchain.com/c/1", "auth_id": "a1"}
-        )
-
-    monkeypatch.setattr(managed.ManagedTools, "_cached", cached)
-    monkeypatch.setattr(managed.ManagedTools, "_pages", pages)
-    monkeypatch.setattr(managed.ManagedTools, "_request", request)
-    return state
+from tests.lmt_fake import (  # noqa: F401
+    BOT_KIT_ID,
+    LINEAR_ID,
+    NOTION_ID,
+    ORIGINAL_CACHED,
+    ORIGINAL_PAGES,
+    PEOPLE_KIT_ID,
+    PROFILE_ID,
+    server,
+)
 
 
 def private_thread(monkeypatch, owner: str) -> dict[str, str]:
@@ -445,10 +362,11 @@ async def stored_catalog(person):
 
 
 async def test_a_run_reads_its_owners_kit_tools_from_their_own_cached_listing(monkeypatch, lmt):
-    """A run's start never waits on LangSmith listing the owner's kit: a cached list, up to a
-    day old, comes back at once and is listed again in the background; with none cached
-    the run starts without the kit's tools as soon as the listing goes out. Each person's
-    list is their own, holds no credential, and Robin lists it again after a change."""
+    """A cached list of the owner's kit, up to a day old, comes back at once and is listed
+    again in the background; with none cached, or one past its max age, the run waits for
+    the listing, and starts without the kit only if the listing outlasts that wait. Each
+    person's list is their own, holds no credential, and Robin lists it again after a
+    change."""
     from langgraph_api import cache
 
     tokens = {"alice": "alice-langsmith-token", "carol": "carol-langsmith-token"}
@@ -482,28 +400,20 @@ async def test_a_run_reads_its_owners_kit_tools_from_their_own_cached_listing(mo
         await asyncio.gather(*runtime._DEFERRED_LISTINGS)
         await asyncio.gather(*(state.task for state in cache._SWR_STATES.values() if state.task))
 
-    # Nothing cached: the run starts without the kit's tools, its prompt says they are still
-    # loading, and the listing finishes.
-    started = await asyncio.wait_for(runtime.load_mcp_tools(alice.source()), 0.5)
-    assert list(started) == []
-    assert started.loading == [managed.KIT_CONNECTION]
-    assert "Do not tell them to connect or enable it" in started.catalog_note
-    assert listings == ["alice-langsmith-token"]
-    # An automation waits out a listing that a chat would not: its own (carol), and one it
-    # joins that an earlier run started (alice), past the second a cache read gets.
-    monkeypatch.setattr(runtime, "_CATALOG_GRACE", runtime.LISTING_GRACE)
-    automations = [
-        asyncio.ensure_future(
-            runtime.load_mcp_tools(person.source(), listing_grace=runtime.UNATTENDED_LISTING_GRACE)
-        )
-        for person in (alice, carol)
+    # Nothing cached: each run waits for its owner's listing, and a second run of alice's
+    # joins the listing the first started rather than listing her kit again.
+    runs = [
+        asyncio.ensure_future(runtime.load_mcp_tools(person.source()))
+        for person in (alice, alice, carol)
     ]
-    await asyncio.sleep(runtime.LISTING_GRACE * 3)
+    await asyncio.sleep(0.1)
+    assert not any(run.done() for run in runs)
     gate.set()
-    joined, own = await asyncio.gather(*automations)
+    first, joined, own = await asyncio.gather(*runs)
+    assert [tool.name for tool in first] == [tool.name for tool in joined]
     assert [tool.name for tool in joined] == ["mcp_lmt_linear_list_issues"]
     assert [tool.name for tool in own] == ["mcp_lmt_notion_search"]
-    assert joined.loading == own.loading == []
+    assert first.loading == joined.loading == own.loading == []
     await settled()
 
     # Cached: no listing at all. Carol listed her own kit, as herself, and never sees alice's.
@@ -531,11 +441,34 @@ async def test_a_run_reads_its_owners_kit_tools_from_their_own_cached_listing(mo
     await settled()
     assert await names(alice) == ["mcp_lmt_linear_create_issue", "mcp_lmt_linear_list_issues"]
 
+    # Past its max age (a thread idle for days): the run waits for the listing rather than
+    # starting without the kit.
+    kits["alice-langsmith-token"].remove("linear_create_issue")
+    gate.clear()
+    monkeypatch.setattr(cache, "_now_ms", lambda: now() + 3 * 24 * 60 * 60 * 1000)
+    expired = asyncio.ensure_future(runtime.load_mcp_tools(alice.source()))
+    await asyncio.sleep(0.1)
+    assert not expired.done()
+    gate.set()
+    assert [tool.name for tool in await expired] == ["mcp_lmt_linear_list_issues"]
+    await settled()
+
+    # A listing that outlasts the wait stays in flight to be picked up by tool search.
+    gate.clear()
+    monkeypatch.setattr(runtime, "_LISTING_WAIT", 0.05)
+    monkeypatch.setattr(cache, "_now_ms", lambda: now() + 6 * 24 * 60 * 60 * 1000)
+    started = await asyncio.wait_for(runtime.load_mcp_tools(alice.source()), 1)
+    assert list(started) == []
+    assert started.loading == [managed.KIT_CONNECTION]
+    assert started.pending
+    gate.set()
+    await settled()
+
     # A change Robin makes (connect, disconnect, add, remove) lists the kit again at once.
     monkeypatch.setattr(cache, "_now_ms", now)
-    kits["alice-langsmith-token"].remove("linear_create_issue")
+    kits["alice-langsmith-token"].append("linear_create_issue")
     await alice.refresh()
-    assert await names(alice) == ["mcp_lmt_linear_list_issues"]
+    assert await names(alice) == ["mcp_lmt_linear_create_issue", "mcp_lmt_linear_list_issues"]
     assert await names(carol) == ["mcp_lmt_notion_search"]
     await settled()
 
@@ -752,15 +685,110 @@ async def test_a_server_added_after_the_last_listing_still_runs_its_tools(monkey
     )
     monkeypatch.setattr(backend, "_integrations", {})
     monkeypatch.setattr(backend, "private_credential_login", AsyncMock(return_value="alice"))
-    listings = AsyncMock(side_effect=[[old], [old, new]])
+    listings = AsyncMock(side_effect=[runtime.MCPTools([old]), runtime.MCPTools([old, new])])
     monkeypatch.setattr(backend, "_run_mcp_tools", listings)
     monkeypatch.setattr(agent, "agent_tools_by_name", dict)
     config = {"configurable": {"thread_id": "t"}}
 
+    await backend.AgentMcpCatalog.discover(
+        "t",
+        config,
+        backend.RunConfig.from_config(config),
+        asyncio.sleep(0, result=("alice", True)),
+        listing_wait=0.25,
+        connectable=True,
+    )
     kind = agent.AgentKind()
     assert await kind.tool(config, old.name) is old
+    assert listings.await_count == 1
     assert await kind.tool(config, new.name) is new
     assert listings.await_count == 2
+    listings.assert_awaited_with("t", "alice", connectable=False)
+
+
+@pytest.mark.parametrize("state", ["pending", "failed", "superseded"])
+async def test_incomplete_or_slow_discovery_keeps_the_better_listing(monkeypatch, state):
+    from openswe import server as backend
+
+    monkeypatch.setattr(backend, "_integrations", {})
+    monkeypatch.setattr(backend, "private_credential_login", AsyncMock(return_value="alice"))
+    good = SimpleNamespace(name="current")
+    partial = runtime.MCPTools([SimpleNamespace(name="partial")])
+    if state == "pending":
+        partial.loading = ["other"]
+    elif state == "failed":
+        partial.failures = ["other unavailable"]
+
+    async def discover(*args, **kwargs):
+        if state == "superseded":
+            backend._keep_integrations("alice", {good.name: good})
+        return partial
+
+    if state != "superseded":
+        backend._keep_integrations("alice", {good.name: good})
+    monkeypatch.setattr(backend, "_run_mcp_tools", discover)
+    config = {"configurable": {"thread_id": "t"}}
+    await backend.AgentMcpCatalog.discover(
+        "t",
+        config,
+        backend.RunConfig.from_config(config),
+        asyncio.sleep(0, result=("alice", True)),
+        listing_wait=0.25,
+        connectable=True,
+    )
+    assert await backend.integration_tools(config) == {good.name: good}
+
+
+async def test_parallel_tool_calls_share_a_cold_listing_only_for_the_same_owner(monkeypatch):
+    from openswe import server as backend
+
+    monkeypatch.setattr(backend, "_integrations", {})
+    monkeypatch.setattr(
+        backend, "private_credential_login", AsyncMock(side_effect=["alice", "alice", None])
+    )
+
+    async def load(thread, login, *, connectable):
+        assert not connectable
+        await asyncio.sleep(0)
+        return runtime.MCPTools([SimpleNamespace(name=login or "bot")])
+
+    listings = AsyncMock(side_effect=load)
+    monkeypatch.setattr(backend, "_run_mcp_tools", listings)
+    config = {"configurable": {"thread_id": "t"}}
+    first, second, bot = await asyncio.gather(
+        *(backend.integration_tools(config) for _ in range(3))
+    )
+    assert list(first) == list(second) == ["alice"]
+    assert list(bot) == ["bot"]
+    assert listings.await_count == 2
+
+
+async def test_a_cancelled_call_leaves_another_call_its_listing(monkeypatch):
+    from openswe import server as backend
+
+    monkeypatch.setattr(backend, "_integrations", {})
+    monkeypatch.setattr(backend, "private_credential_login", AsyncMock(return_value="alice"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def load(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return runtime.MCPTools([SimpleNamespace(name="current")])
+
+    listings = AsyncMock(side_effect=load)
+    monkeypatch.setattr(backend, "_run_mcp_tools", listings)
+    config = {"configurable": {"thread_id": "t"}}
+    first = asyncio.create_task(backend.integration_tools(config))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(backend.integration_tools(config))
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert list(await second) == ["current"]
+    assert listings.await_count == 1
+    assert not backend._integration_loads
 
 
 async def test_the_bot_calls_its_own_kit_as_its_profile_with_robins_key(monkeypatch, remote):
@@ -789,10 +817,20 @@ async def test_the_bot_leaves_out_tools_of_services_its_profile_has_not_connecte
 
     pages = [
         ListToolsResult(
-            tools=[Tool(name="linear_list_issues", input_schema={"type": "object"})],
+            tools=[
+                Tool(name="linear_list_issues", input_schema={"type": "object"}),
+                # A connected server the kit links whole names no tools.
+                Tool(name="gong_search", input_schema={"type": "object"}),
+            ],
             next_cursor="2",
         ),
-        ListToolsResult(tools=[Tool(name="notion_search", input_schema={"type": "object"})]),
+        ListToolsResult(
+            tools=[
+                Tool(name="notion_search", input_schema={"type": "object"}),
+                # LMT's connect tool for a service the caller has not connected.
+                Tool(name="connect_notion", input_schema={"type": "object"}),
+            ]
+        ),
     ]
 
     class Client:
@@ -811,7 +849,8 @@ async def test_the_bot_leaves_out_tools_of_services_its_profile_has_not_connecte
             notion = {"id": "notion", "connected": False, "tool_names": ["notion_search"]}
             return httpx.Response(200, json={"items": [notion]})
         linear = {"id": "linear", "connected": True, "tool_names": ["linear_list_issues"]}
-        return httpx.Response(200, json={"items": [linear], "next_cursor": "2"})
+        gong = {"id": "gong", "connected": True, "tool_names": []}
+        return httpx.Response(200, json={"items": [linear, gong], "next_cursor": "2"})
 
     monkeypatch.setattr(runtime, "_client", lambda record: Client())
     monkeypatch.setattr(
@@ -820,13 +859,18 @@ async def test_the_bot_leaves_out_tools_of_services_its_profile_has_not_connecte
         lambda url, timeout: httpx.AsyncClient(transport=httpx.MockTransport(connections)),
     )
     bot = (await managed.BotTools().connections())[0]
-    assert [tool.name for tool in await runtime._discover_tools(bot)] == ["linear_list_issues"]
+    assert [tool.name for tool in await runtime._discover_tools(bot)] == [
+        "linear_list_issues",
+        "gong_search",
+    ]
     # A person can connect what they lack, so their kit keeps every tool.
     private_thread(monkeypatch, "alice")
     person = (await managed.PersonalTools("alice").connections())[0]
     assert [tool.name for tool in await runtime._discover_tools(person)] == [
         "linear_list_issues",
+        "gong_search",
         "notion_search",
+        "connect_notion",
     ]
 
 
@@ -844,7 +888,7 @@ async def test_the_bot_fails_discovery_when_langsmith_cannot_check_its_connectio
     )
     bot = (await managed.BotTools().connections())[0]
     with pytest.raises(MCPDiscoveryError, match="could not check"):
-        await bot.unusable_tools()
+        await bot.tool_filter()
 
 
 @pytest.mark.parametrize(
@@ -894,7 +938,6 @@ async def test_private_threads_load_the_kit_as_the_owner_and_others_as_the_bot(
     # While the kit loads, the services not yet connected keep their connect instruction.
     loading = runtime.catalog_note(tools.failures, tools.connectable, ["lmt"])
     assert ("connect_managed_tools" in loading) is private
-    assert ("not one listed above as not connected yet" in loading) is private
 
 
 def test_a_connect_challenge_survives_the_client_wrapping_it():
@@ -1032,6 +1075,22 @@ async def test_admins_read_the_bot_kit_as_themselves_and_its_state_as_the_bot(lm
     # An admin who has not signed in with LangSmith is asked to, not shown an error.
     signed_out = await routes.api_bot_managed_tools({"sub": "bob"})
     assert (signed_out.configured, signed_out.langsmith_connected) == (True, False)
+
+
+async def test_the_bot_kit_view_shows_servers_the_kit_links_whole(lmt):
+    """A kit can link a server as a whole, with no tool of it named in ``tools``."""
+    lmt.servers["bot"] = [
+        server("incident", "incident-io-bot", connected=True, kind="secret"),
+        server("linear", "linear-bot", connected=True),
+        server("other", "Other", connected=True),
+    ]
+    lmt.bot_kit_links = [{"server_id": "incident", "tool_name": "incident_list"}]
+    lmt.bot_kit_servers = [
+        {"server_id": "linear", "exclude_tools": ["share_document"], "mcp_name_prefix": "linear"}
+    ]
+
+    view = await routes.api_bot_managed_tools({"sub": "alice"})
+    assert [server.name for server in view.servers] == ["incident-io-bot", "linear-bot"]
 
 
 async def test_the_bot_kit_view_is_off_without_a_bot_profile(monkeypatch):
@@ -1328,47 +1387,3 @@ async def test_a_pending_consent_polls_again_through_the_queue_until_it_expires(
     scheduled.assert_not_awaited()
     with pytest.raises(managed.ManagedToolsError):
         await managed.PersonalTools("alice").consent_status("b")
-
-
-async def test_alert_only_bot_tools_load_only_in_a_named_bots_own_thread(monkeypatch):
-    """The bot kit acts as Robin, so its production-write servers must not reach a run a
-    person started, or a bot's run in another channel."""
-    from langchain_core.tools import StructuredTool
-
-    from openswe.run_config import RunConfig
-
-    async def answer() -> str:
-        return "ok"
-
-    def tool(name: str) -> StructuredTool:
-        return StructuredTool.from_function(
-            coroutine=answer,
-            name=f"mcp_lmt_{name}",
-            description=name,
-            metadata={"mcp_tool_name": name},
-        )
-
-    tools = runtime.MCPTools(
-        [tool("homebase_bot_data_planes_recover"), tool("homebase_bot_crons_list")]
-    )
-    alerts = RunConfig(source="slack", slack_thread={"channel_id": "CALERTS", "thread_ts": "1.0"})
-    elsewhere = RunConfig(source="slack", slack_thread={"channel_id": "COTHER", "thread_ts": "1.0"})
-    datadog = SimpleNamespace(bot_id="BDATADOG")
-    authorized = AsyncMock(return_value=datadog)
-    monkeypatch.setattr(managed, "authorized_slack_bot_run", authorized)
-
-    async def names(cfg: RunConfig) -> list[str]:
-        return [t.name for t in await managed.BotTools.for_run(tools, cfg)]
-
-    # Nothing names the alert channel, so no run gets them.
-    assert await names(alerts) == ["mcp_lmt_homebase_bot_crons_list"]
-
-    monkeypatch.setenv("LMT_BOT_ALERT_TRIGGERS", "CALERTS:BDATADOG")
-    assert await names(alerts) == [
-        "mcp_lmt_homebase_bot_data_planes_recover",
-        "mcp_lmt_homebase_bot_crons_list",
-    ]
-    assert await names(elsewhere) == ["mcp_lmt_homebase_bot_crons_list"]
-    # A person's run in the alert thread is no bot's own run.
-    authorized.return_value = None
-    assert await names(alerts) == ["mcp_lmt_homebase_bot_crons_list"]

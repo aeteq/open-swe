@@ -26,6 +26,7 @@ calls, so its tool calls and replies land under the subagent.
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
 from typing import Final, cast
@@ -88,7 +89,7 @@ from runtime_api.loop import (
     ToolCallReport,
     ToolResultReport,
 )
-from runtime_api.model_errors import LAST_MODEL_ERROR_KEY
+from runtime_api.model_errors import LAST_MODEL_ERROR_KEY, model_failure_kind
 from runtime_api.operations import (
     CHECK_SHELL,
     OPERATION,
@@ -110,10 +111,12 @@ from runtime_api.slack import (
     SlackMoveResult,
 )
 from runtime_api.tool_search import (
+    LATE_TOOLS,
     RESOLVE,
     TOOL_SET,
     TOOL_SPECS,
     KeptTools,
+    LateTools,
     ResolvedTool,
     ToolLookup,
     ToolNames,
@@ -121,6 +124,7 @@ from runtime_api.tool_search import (
 )
 
 from openswe.agent_api.caller_trace import traced_under
+from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.agent_api.operations import Operation
 from openswe.agent_api.report_receipts import (
     Claim,
@@ -129,6 +133,7 @@ from openswe.agent_api.report_receipts import (
     Recording,
     ReportReceipts,
 )
+from openswe.agent_api.run_catalog import RunCatalog
 from openswe.agent_api.run_kinds import RunKind
 from openswe.agent_api.run_sandbox import RunSandbox
 from openswe.agent_api.run_state import (
@@ -149,6 +154,7 @@ from openswe.analytics.segment_activity import SegmentActivity
 from openswe.dashboard.langsmith_oauth import LangSmithModelAccess
 from openswe.dashboard.ttft import DashboardRunTimeline
 from openswe.execution import ExecutionProfile
+from openswe.mcp.runtime import MCPTools
 from openswe.middleware.notify_step_limit import notify_step_limit
 from openswe.middleware.plugin_chat import PluginChatTools
 from openswe.middleware.record_run_usage import RecordRunUsageMiddleware
@@ -161,7 +167,10 @@ from openswe.run_config import RunConfig
 from openswe.sandboxes.browsers import ThreadBrowser
 from openswe.sandboxes.errors import SandboxUnreachableError
 from openswe.sandboxes.lifecycle import take_stale_boot
+from openswe.sandboxes.tool_runtime import ToolSurface
 from openswe.schedules.delivery_outcomes import AutomationRunDelivery
+from openswe.server import AgentMcpCatalog, code_name
+from openswe.slack.blocks import block_payload, section
 from openswe.slack.channel_moves import prepare_channel_move, record_channel_move
 from openswe.slack.run_timing import REPLY_TOOL, SlackRunTimeline
 from openswe.slack.tools.reply import send_slack_reply
@@ -172,6 +181,8 @@ from openswe.threads.interjections import RunInterjections
 from openswe.threads.read_state import THREAD_READ_STATES
 from openswe.threads.store import THREADS
 from openswe.threads.subagents import ThreadSubagents
+from openswe.trace_metadata import RunOrigin
+from openswe.users.models import User
 from openswe.utils.model_usage_metrics import ModelUsageMetrics
 from openswe.utils.thread_reads import shared_thread_reads
 
@@ -371,9 +382,11 @@ class TokenRun:
         if request.mid_turn and request.run_id and self.kind.assistant_id == "agent":
             RunInterjections(self.run.thread_id, request.run_id).steered(humans)
         # Once recorded: a report that failed is delivered again.
-        ModelUsageMetrics.record(
+        billed = self.run.metadata.get("billed_robin_user_id")
+        await ModelUsageMetrics.record(
             response,
             thread_id=self.run.thread_id,
+            billed_robin_user_id=billed if isinstance(billed, str) else None,
             position="subagent"
             if request.namespace
             else "first"
@@ -427,6 +440,12 @@ class TokenRun:
         writes its proxy config. A run still opening its sandbox (``Prepare.bind_later``)
         reports it afterwards (``bind_sandbox``).
         """
+        from openswe.agent_api.client import StartedRun
+
+        invocation_id = RunConfig.from_config(self.config).invocation_id
+        inflight_route = (
+            StartedRun.take_inflight_route(invocation_id) if invocation_id is not None else None
+        )
         bind_later = request.in_sandbox and request.bind_later
         preparation = await self.kind.preparation(
             self.config,
@@ -459,6 +478,24 @@ class TokenRun:
             {**self.config, "run_name": "before_agent"}, prepared, events=emitted
         )
         result = result.model_copy(update={"events": [jsonable(e) for e in emitted]})
+        if inflight_route is not None and not inflight_route.cancelled():
+            try:
+                decision = await inflight_route
+            except asyncio.CancelledError:
+                if not inflight_route.cancelled():
+                    raise
+                decision = None
+            except Exception:
+                logger.debug("In-flight route pre-classification failed", exc_info=True)
+                decision = None
+            if decision is not None and decision.route is not None:
+                result = result.model_copy(
+                    update={
+                        "preclassified_route": decision.route,
+                        "preclassified_persist": decision.persist,
+                        "preclassified_answers": dict(decision.answers),
+                    }
+                )
         return await self._asked_ahead(request, result)
 
     async def _asked_ahead(self, request: Prepare, prepared: Prepared) -> Prepared:
@@ -469,7 +506,8 @@ class TokenRun:
         return prepared.model_copy(update={"inbox": await self.inbox(request.inbox)})
 
     async def bind_sandbox(self, request: BindSandbox) -> SandboxBound:
-        """Bind the thread to the sandbox the run opened behind its preparation.
+        """Bind the thread to the sandbox the run opened behind its preparation, and write the
+        files Slack messages queued for it there.
 
         A thread left with no sandbox to work in is answered, not told: the run goes on
         without one, and tells the person through ``sandbox_unreachable`` once a call needs it.
@@ -483,6 +521,7 @@ class TokenRun:
                 exc_info=True,
             )
             return SandboxBound(unreachable=exc.reason or str(exc))
+        await self._sandbox.write_slack_files()
         await self._report_stale_execution()
         return SandboxBound()
 
@@ -593,9 +632,32 @@ class TokenRun:
         offered = (
             next((t for t in client.tools if t.name == request.name), None) if client else None
         )
-        result = await Operation(
-            offered or await self.kind.tool(self.config, request.name), request
-        ).run(
+        turn = self.run.settings.agent
+        if offered is None and turn and turn.mcp_pending and request.name.startswith("mcp_"):
+            kept = await self._tool_set()
+            if kept.resolve(request.name) is None:
+                tools = await self._late_mcp(kept)
+                offered = next((tool for tool in tools if tool.name == request.name), None)
+                if offered is None:
+                    return OperationResult(
+                        content=f"{request.name} did not run: integration tools are still loading. Retry shortly."
+                        if tools.pending
+                        else f"{request.name} is no longer available in this run",
+                        status="error",
+                    )
+        tool = offered or await self.kind.tool(self.config, request.name)
+        # A warm replica may have listed a replacement server under the same name.
+        # A cold replica may never have seen the one this run was offered.
+        target = self.run.mcp_target(request.grant)
+        # Keep the prior dispatch contract for outstanding name-only grants until
+        # those tokens expire. New runs must never accept one for a routed tool.
+        if (target is not None or self.run.settings.mcp_targets) and MCPTools.target(
+            tool
+        ) != target:
+            return OperationResult(
+                content="MCP connection changed; start a new run", status="error"
+            )
+        result = await Operation(tool, request).run(
             config=self.config,
             state=await asyncio.to_thread(self._operation_state, request),
             guards=ShellGuards(self.kind.shell_guards),
@@ -654,7 +716,10 @@ class TokenRun:
         """The specs of the tools the run's catalog names, with the run's grant of each."""
         specs = (await self._tool_set()).specs(request.names)
         return ToolSpecs(
-            tools=[tool.model_copy(update={"grant": self.run.grant(tool.name)}) for tool in specs]
+            tools=[
+                tool.model_copy(update={"grant": self.run.grant(tool.name, tool.mcp_target)})
+                for tool in specs
+            ]
         )
 
     async def tool_set(self, _request: RunRequest) -> KeptTools:
@@ -665,12 +730,68 @@ class TokenRun:
         digest = cast(str, self.run.settings.tools)
         return KeptTools(digest=digest, tools=kept.tools, excluded=kept.excluded)
 
+    async def _late_mcp(self, kept: ToolSet) -> MCPTools:
+        turn = self.run.settings.agent
+        if turn is None or not turn.mcp_pending:
+            return MCPTools()
+        tools = await AgentMcpCatalog.late(self.config, turn, wait=8)
+        reserved = {tool.name for tool in kept.tools} | set(kept.excluded)
+        reserved.update(tool.code_name for tool in kept.tools if tool.code_name is not None)
+        allowed = set()
+        for tool in sorted(tools, key=lambda tool: tool.name):
+            names = {tool.name}
+            if turn.mcp_from_code and (alias := code_name(tool.name)) is not None:
+                names.add(alias)
+            if reserved.isdisjoint(names):
+                allowed.add(tool.name)
+                reserved.update(names)
+        return tools.where(lambda tool: tool.name in allowed)
+
+    def _late_set(self, tools: MCPTools) -> ToolSet:
+        turn = self.run.settings.agent
+        by_name = {tool.name: tool for tool in tools}
+        return ToolSet(
+            RunCatalog.specs_for(
+                by_name,
+                ToolSurface.describe(by_name),
+                self.config,
+                from_code=bool(turn and turn.mcp_from_code),
+            )
+        )
+
+    async def late_tools(self, _request: RunRequest) -> LateTools:
+        """Supplement the immutable catalog if MCP discovery outlasted startup."""
+        turn = self.run.settings.agent
+        if turn is None or not turn.mcp_pending:
+            return LateTools()
+        tools = await self._late_mcp(await self._tool_set())
+        logger.info(
+            "Read deferred MCP catalog",
+            extra={
+                "run_id": self.run_id,
+                "mcp_catalog_late_tools": len(tools),
+                "mcp_catalog_pending": tools.pending,
+            },
+        )
+        return LateTools(tools=self._late_set(tools).tools, pending=tools.pending)
+
     async def resolve_tool(self, request: ToolLookup) -> ResolvedTool:
         """The tool the run calls as ``request.name``, with the run's grant of it."""
-        tool = (await self._tool_set()).resolve(request.name)
+        kept = await self._tool_set()
+        tool = kept.resolve(request.name)
+        turn = self.run.settings.agent
+        name = request.name
+        mcp_name = name.startswith("mcp_") or (name.startswith("mcp") and name[3:4].isupper())
+        if tool is None and turn and turn.mcp_pending and mcp_name:
+            tools = await self._late_mcp(kept)
+            tool = self._late_set(tools).resolve(name)
+            if tool is None:
+                return ResolvedTool(pending=tools.pending)
         if tool is None:
             return ResolvedTool()
-        return ResolvedTool(tool=tool.model_copy(update={"grant": self.run.grant(tool.name)}))
+        return ResolvedTool(
+            tool=tool.model_copy(update={"grant": self.run.grant(tool.name, tool.mcp_target)})
+        )
 
     async def check_shell(self, request: ShellCheck) -> ShellVerdict:
         """Whether the push and pull request guards let ``request``'s command run as it is."""
@@ -691,12 +812,50 @@ class TokenRun:
         )
         return credential
 
+    async def _slack_sign_in_notice(self, text: str, last: object) -> str | None:
+        if text != LangSmithModelAccess.SIGN_IN_AGAIN or model_failure_kind(last) != "model_access":
+            return None
+        cfg = RunConfig.from_config(self.config)
+        if cfg.origin != RunOrigin.SLACK or cfg.slack_thread is None:
+            return None
+        slack_id = cfg.slack_thread.triggering_user_id
+        sender = (self.config.get("metadata") or {}).get(SENDER_USER_KEY)
+        if not re.fullmatch(r"[UW][A-Z0-9]+", slack_id) or not isinstance(sender, str):
+            return None
+        if (user_id := User.key_id(f"user:{sender}")) is None:
+            return None
+        try:
+            person = await User.get(user_id)
+        except Exception:
+            logger.warning(
+                "Could not verify the Slack sender for the sign-in notice", exc_info=True
+            )
+            return None
+        if person is None or not any(
+            identity.provider == "slack" and identity.external_id == slack_id
+            for identity in person.identities
+        ):
+            return None
+        return (
+            f"<@{slack_id}>, I couldn't answer because your LangSmith login expired or was revoked. "
+            "Please sign in to Robin again, then retry."
+        )
+
     async def reply_on_behalf(self, request: ReplyOnBehalf) -> Done:
         """Post the model's final answer for it, after it ignored the reply tool."""
         state = await asyncio.to_thread(call_state, request, self.kind.restore)
 
         async def post() -> None:
-            result = await send_slack_reply(request.text, "final", state=state)
+            messages = as_list(state.get("messages"))
+            notice = await self._slack_sign_in_notice(
+                request.text, messages[-1] if messages else None
+            )
+            result = await send_slack_reply(
+                notice or request.text,
+                "final",
+                blocks=block_payload([section(notice)]) if notice else None,
+                state=state,
+            )
             logger.warning(
                 "Posted the model's final message on its behalf after it ignored the reply tool",
                 extra={"reply_fallback_result": result},
@@ -856,6 +1015,7 @@ CALLS.serve(SKILLS, TokenRun.skills)
 CALLS.serve(TOOL_SPECS, TokenRun.tool_specs)
 CALLS.serve(RESOLVE, TokenRun.resolve_tool)
 CALLS.serve(TOOL_SET, TokenRun.tool_set)
+CALLS.serve(LATE_TOOLS, TokenRun.late_tools)
 CALLS.serve(INBOX, TokenRun.inbox)
 CALLS.serve(INBOX_RECEIVED, TokenRun.inbox_received)
 CALLS.serve(MODEL_RESULT, TokenRun.model_result)

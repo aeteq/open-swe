@@ -1,7 +1,7 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from operator import attrgetter
 from pathlib import Path
@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     create_async_engine,
 )
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool import ConnectionPoolEntry, QueuePool
 
 from openswe.config import ENV
 
@@ -190,6 +190,34 @@ async def transaction() -> AsyncIterator[AsyncConnection]:
         yield conn
 
 
+@asynccontextmanager
+async def reads() -> AsyncGenerator[AsyncConnection]:
+    """A connection whose statements each run on their own, with no BEGIN or COMMIT.
+
+    For plain reads: at READ COMMITTED every statement already takes its own snapshot,
+    and a SELECT without FOR UPDATE holds no lock, so a transaction around reads only
+    adds two round trips. Not for writes, or for reads that must lock or share a
+    snapshot.
+    """
+    async with engine().connect() as conn:
+        # Client-side for asyncpg: no statement is sent. The pool restores the
+        # default isolation level when the connection is returned.
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        yield conn
+
+
+@asynccontextmanager
+async def read_session(
+    existing: AsyncSession | None = None,
+) -> AsyncGenerator[AsyncSession]:
+    """Borrow a caller-owned session, or read through ``reads()`` with no transaction."""
+    if existing is not None:
+        yield existing
+        return
+    async with reads() as conn, AsyncSession(bind=conn, expire_on_commit=False) as orm:
+        yield orm
+
+
 def read_only_transaction() -> AbstractAsyncContextManager[AsyncConnection]:
     return _read_only_transaction(discard_connection=False)
 
@@ -301,6 +329,29 @@ async def migrate() -> None:
         "Database initialized",
         extra={"database_setting": "POSTGRES_URI", "database_schema": SCHEMA},
     )
+
+
+async def warm() -> None:
+    """Open every connection the pool keeps, so the first requests after startup find them open.
+
+    A new connection is a TCP and TLS handshake, authentication and the search path: round
+    trips that, on a loop still busy with startup, cost each early request a tenth of a
+    second or more.
+    """
+    pool = engine().pool
+    size = pool.size() if isinstance(pool, QueuePool) else 1
+    async with AsyncExitStack() as stack:
+        opened = await asyncio.gather(
+            *(stack.enter_async_context(engine().connect()) for _ in range(size)),
+            return_exceptions=True,
+        )
+    failures = [result for result in opened if isinstance(result, BaseException)]
+    if failures:
+        logger.warning(
+            "Opening pooled PostgreSQL connections failed",
+            extra={"failed_connections": len(failures), "pool_size": size},
+            exc_info=failures[0],
+        )
 
 
 def load_migrations() -> ScriptDirectory:

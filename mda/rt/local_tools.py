@@ -70,8 +70,16 @@ type _Answer = _Content | tuple[_Content, dict[str, JsonValue]]
 
 
 @dataclass(frozen=True)
-class _LocalTool:
+class LocalTool:
+    """A tool this runtime runs itself, and whether it may write to the thread's sandbox."""
+
     run: Callable[[_Call, Mapping[str, JsonValue]], Awaitable[_Answer]]
+    uses_sandbox: bool = False
+
+    @staticmethod
+    def sandbox_free(spec: ToolSpec) -> bool:
+        """Whether this runtime runs ``spec``'s tool itself, never reaching the sandbox."""
+        return runs_locally(spec) and not _LOCAL_TOOLS[spec.name].uses_sandbox
 
 
 @validate_call(config=_arbitrary)
@@ -190,26 +198,28 @@ async def _record_human_input(_call: _Call, arguments: Mapping[str, JsonValue]) 
     return text, {"human_input_summary": summary}
 
 
-def _plain(answer: Callable[..., Mapping[str, object]]) -> _LocalTool:
+def _plain(answer: Callable[..., Mapping[str, object]]) -> LocalTool:
     async def run(_call: _Call, arguments: Mapping[str, JsonValue]) -> _Answer:
         return dict(_checked(answer, arguments))
 
-    return _LocalTool(run)
+    return LocalTool(run)
 
 
-def _with_call(answer: Callable[..., Awaitable[_Answer]]) -> _LocalTool:
+def _with_call(
+    answer: Callable[..., Awaitable[_Answer]], *, uses_sandbox: bool = False
+) -> LocalTool:
     async def run(call: _Call, arguments: Mapping[str, JsonValue]) -> _Answer:
         return await answer(call, **arguments)
 
-    return _LocalTool(run)
+    return LocalTool(run, uses_sandbox=uses_sandbox)
 
 
-_LOCAL_TOOLS: Final[Mapping[str, _LocalTool]] = {
+_LOCAL_TOOLS: Final[Mapping[str, LocalTool]] = {
     "fetch_url": _with_call(fetch_url),
-    "http_request": _with_call(http_request),
-    "slack_no_reply_needed": _LocalTool(_no_reply_needed),
-    "record_human_input": _LocalTool(_record_human_input),
-    "note_on_diff": _plain(results.note_on_diff),
+    # A response too large to return is written to the sandbox.
+    "http_request": _with_call(http_request, uses_sandbox=True),
+    "slack_no_reply_needed": LocalTool(_no_reply_needed),
+    "record_human_input": LocalTool(_record_human_input),
     "propose_review_comment": _plain(results.propose_review_comment),
     "propose_pr_review": _plain(results.propose_pr_review),
 }
@@ -240,14 +250,15 @@ def _rejection(spec: ToolSpec, arguments: Mapping[str, JsonValue]) -> str | None
     )
 
 
-def _text(content: _Content) -> str:
-    """``content`` as a tool's result carries it, as LangChain writes a tool's own."""
+def _text(content: _Content) -> tuple[str, bool]:
+    """``content`` as a tool's result carries it, as LangChain writes a tool's own, and
+    whether that is the JSON text of a dict."""
     if isinstance(content, str):
-        return content
+        return content, False
     try:
-        return json.dumps(content, ensure_ascii=False)
+        return json.dumps(content, ensure_ascii=False), True
     except TypeError, ValueError:
-        return str(content)
+        return str(content), False
 
 
 async def run_locally(
@@ -273,6 +284,9 @@ async def run_locally(
         }
         return OperationResult(content=json.dumps(failure), status="error")
     content, state = answer if isinstance(answer, tuple) else (answer, {})
+    text, json_content = _text(content)
     return OperationResult(
-        content=_text(content), state=cast(dict[str, JsonValue], _json.validate_python(state))
+        content=text,
+        json_content=json_content,
+        state=cast(dict[str, JsonValue], _json.validate_python(state)),
     )

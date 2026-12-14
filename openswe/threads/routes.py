@@ -9,14 +9,15 @@ from uuid import UUID
 
 import httpx
 import httpx2
-import orjson
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from pydantic_core import to_json
 
 from openswe.audit_logs.middleware import audit_endpoint
 from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, DashboardRead, session_is_admin
 from openswe.dashboard.oauth import bind_audit_session, decode_upload_ticket
+from openswe.dashboard.principal import DashboardPrincipal
 from openswe.dashboard.ttft import SUBMITTED_AT_HEADER, DashboardClient
 from openswe.github.pull_request_checks import PullRequestState
 from openswe.github.pull_request_context import PullRequestFixScope
@@ -26,6 +27,7 @@ from openswe.threads import attachments, browser, terminal
 from openswe.threads.background_work import (
     BackgroundOutput,
     BackgroundWork,
+    ThreadBackgroundWork,
     get_dashboard_thread_background_output,
     get_dashboard_thread_background_work,
 )
@@ -92,7 +94,7 @@ from openswe.threads.runs import (
     ThreadResolveBody,
     create_dashboard_session,
 )
-from openswe.threads.runs_api import SdkRun, ThreadOnRuntime
+from openswe.threads.runs_api import ReplyFeedbackTarget, ReplyRating, SdkRun, ThreadOnRuntime
 from openswe.threads.runtimes import RUNTIMES
 from openswe.threads.session_upload import UPLOAD_REQUEST_BODY, UploadStream, upload_session
 from openswe.threads.store import MAC_THREAD, THREADS
@@ -131,7 +133,9 @@ async def api_create_session(
     prompt) creates nothing: it gets back a thread the caller can read, and 404 otherwise."""
     if isinstance(body, ThreadCreateBody):
         return JSONResponse(await body.existing(session["sub"], email=session.get("email")))
-    thread_id = await create_dashboard_session(body, session["sub"], email=session.get("email"))
+    thread_id = await create_dashboard_session(
+        body, session["sub"], email=session.get("email"), tenant_id=session.get("tenant_id")
+    )
     if body.start:
         status, content, _ = await proxy_dashboard_thread_commands(
             thread_id,
@@ -586,6 +590,17 @@ async def api_get_thread_background_output(
     )
 
 
+@router.delete("/threads/{thread_id}/background-work/{task_id}", status_code=204)
+@audit_endpoint
+async def api_stop_thread_background_work(
+    thread_id: str, task_id: str, session: dict[str, Any] = SESSION_DEP
+) -> None:
+    work = await ThreadBackgroundWork.for_writer(
+        thread_id, session["sub"], email=session.get("email")
+    )
+    await work.stop(task_id)
+
+
 @router.get("/threads/{thread_id}/file-index")
 async def api_get_thread_file_index(
     thread_id: str,
@@ -744,6 +759,56 @@ async def api_get_thread_run(thread_id: str, run_id: UUID, principal: PrincipalD
     return await thread.runs(f"/threads/{thread_id}/runs/{run_id}")
 
 
+class ReplyFeedback(BaseModel):
+    kind: Literal["run_id", "invocation_id"]
+    id: UUID
+    rating: ReplyRating | None = None
+    comment: str | None = Field(default=None, max_length=4000)
+    report_slowness: bool = False
+
+
+async def reply_feedback_access(
+    thread_id: str, session: dict[str, Any] = SESSION_DEP
+) -> tuple[ThreadOnRuntime, str]:
+    thread = await ThreadOnRuntime.readable(thread_id, Principal.of_person(session))
+    user = await DashboardPrincipal.from_session(session).user()
+    if user is None:
+        raise HTTPException(401, "Sign in to give reply feedback")
+    return thread, str(user.id)
+
+
+ReplyFeedbackAccess = Annotated[tuple[ThreadOnRuntime, str], Depends(reply_feedback_access)]
+
+
+@router.get("/threads/{thread_id}/reply-feedback")
+async def api_get_reply_feedback(
+    access: ReplyFeedbackAccess,
+    run_ids: Annotated[list[UUID] | None, Query(max_length=40)] = None,
+    invocation_ids: Annotated[list[UUID] | None, Query(max_length=40)] = None,
+) -> list[ReplyFeedbackTarget]:
+    thread, reporter_id = access
+    return await thread.eligible_reply_feedback_targets(
+        [str(id_) for id_ in run_ids or []], [str(id_) for id_ in invocation_ids or []], reporter_id
+    )
+
+
+@router.put("/threads/{thread_id}/reply-feedback", status_code=204)
+@audit_endpoint
+async def api_save_reply_feedback(body: ReplyFeedback, access: ReplyFeedbackAccess) -> Response:
+    thread, reporter_id = access
+    if body.rating is None and (not body.report_slowness or body.comment is not None):
+        raise HTTPException(422, "Provide a rating or report slowness without a comment")
+    await thread.save_reply_feedback(
+        str(body.id),
+        reporter_id,
+        body.rating,
+        by_invocation=body.kind == "invocation_id",
+        comment=body.comment,
+        report_slowness=body.report_slowness,
+    )
+    return Response(status_code=204)
+
+
 @router.get("/threads/{thread_id}/stream")
 async def api_watch_thread(thread_id: str, request: Request, principal: PrincipalDep) -> Response:
     """The thread's runs as they start and end, for as long as a tab watches it."""
@@ -877,7 +942,7 @@ async def api_get_thread_state(
         )
     timings["total"] = (perf_counter() - started) * 1000
     with phase(timings, "encode"):
-        body = orjson.dumps(payload)
+        body = to_json(payload, inf_nan_mode="null")
     header = server_timing_header(timings)
     logger.info("thread state timings thread_id=%s %s", thread_id, header)
     return Response(body, media_type="application/json", headers={"Server-Timing": header})

@@ -156,9 +156,19 @@ def test_public_pr_cannot_use_requester_authority_outside_installation(
 ) -> None:
     _set_config(
         monkeypatch,
-        {"source": "slack", "github_login": "bob"},
-        metadata={"visibility": "public", "owner_type": "user", "owner_login": "Alice"},
+        {
+            "source": "slack",
+            "github_login": "bob",
+            "user_id": "22de45b4-a7bf-4da1-a5ff-14d5263b713c",
+        },
+        metadata={
+            "visibility": "public",
+            "owner_type": "user",
+            "owner_login": "Alice",
+            **_SLACK_CHANNEL,
+        },
     )
+    _listens(monkeypatch, False)
     monkeypatch.setattr(
         "openswe.dashboard.profiles.get_valid_access_token",
         AsyncMock(side_effect={"Alice": "alice-token", "bob": "bob-token"}.get),
@@ -188,11 +198,11 @@ def test_public_pr_cannot_use_requester_authority_outside_installation(
             )
             return httpx2.Response(200, json={"repositories": [{"full_name": full_name}]})
         # OAuth has broader access, including branches already pushed by someone else.
-        assert request.headers["Authorization"] == "Bearer alice-token"
+        assert request.headers["Authorization"] == "Bearer bob-token"
         if not requester_access:
             return httpx2.Response(403, json={"message": "Resource not accessible"})
         if request.method == "POST":
-            return httpx2.Response(201, json={"number": 1, "user": {"login": "Alice"}})
+            return httpx2.Response(201, json={"number": 1, "user": {"login": "bob"}})
         return httpx2.Response(200, json={"name": "existing-branch", "private": False})
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(github))
@@ -201,18 +211,31 @@ def test_public_pr_cannot_use_requester_authority_outside_installation(
 
     if installation_access == "allowed" and requester_access:
         assert result["success"] is True
-        assert result["author"] == "Alice"
+        assert result["author"] == "bob"
         assert result["token_kind"] == "user"
         assert any(request.method == "POST" for request in requests)
     else:
         assert result["success"] is False
         assert ("403" if installation_access == "allowed" else "installation") in result["error"]
         assert not any(request.method == "POST" for request in requests)
-        assert all(request.headers["Authorization"] != "Bearer bob-token" for request in requests)
+        assert all(request.headers["Authorization"] != "Bearer alice-token" for request in requests)
 
 
-def test_profile_draft_preference_overrides_tool_argument(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_config(monkeypatch, {"source": "slack", "github_login": "johannes117", "draft_prs": False})
+_HANDOFF = {"owner": "langchain-ai", "repo": "open-swe", "head": "open-swe/feature", "base": "main"}
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_profile_draft_preference_overrides_tool_argument(
+    monkeypatch: pytest.MonkeyPatch, handoff: bool
+) -> None:
+    configurable: dict[str, Any] = {
+        "source": "slack",
+        "github_login": "johannes117",
+        "draft_prs": False,
+    }
+    if handoff:
+        configurable["slack_pr_handoff"] = _HANDOFF
+    _set_config(monkeypatch, configurable)
     _stub_token(monkeypatch)
     client = _FakeClient(
         post=_FakeResponse(
@@ -225,7 +248,119 @@ def test_profile_draft_preference_overrides_tool_argument(monkeypatch: pytest.Mo
     result = _open()
 
     assert result["success"] is True
-    assert client.post_calls[0]["json"]["draft"] is False
+    # An Open draft PR click always opens a draft, whatever the clicker's preference.
+    assert client.post_calls[0]["json"]["draft"] is handoff
+
+
+async def test_listening_channel_defaults_to_draft_without_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_config(
+        monkeypatch,
+        {"source": "slack", "github_login": "bob", "draft_prs": None},
+        metadata={
+            "visibility": "public",
+            "owner_type": "user",
+            "owner_login": "alice",
+            **_SLACK_CHANNEL,
+        },
+    )
+    _stub_token(monkeypatch)
+    _listens(monkeypatch, True)
+    monkeypatch.setattr("openswe.dashboard.profiles.PROFILES.get", AsyncMock(return_value=None))
+    monkeypatch.setattr(opr.PullRequestApproval, "record_requesters", AsyncMock(return_value=True))
+    client = _FakeClient(
+        post=_FakeResponse(201, {"html_url": "u", "number": 1, "user": {"login": "bob"}})
+    )
+    _install_client(monkeypatch, client)
+
+    result = await opr.open_pull_request(
+        owner="langchain-ai",
+        repo="open-swe",
+        head="feature",
+        base="main",
+        title="fix: x",
+        body="body",
+        draft=False,
+    )
+
+    assert result["success"] is True
+    assert client.post_calls[0]["json"]["draft"] is True
+
+
+def test_a_handoff_run_opens_only_the_approved_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_config(
+        monkeypatch,
+        {"source": "slack", "github_login": "johannes117", "slack_pr_handoff": _HANDOFF},
+    )
+    _stub_token(monkeypatch)
+    client = _FakeClient(post=_FakeResponse(201, {"html_url": "https://x/pull/1", "number": 1}))
+    _install_client(monkeypatch, client)
+
+    result = _open(base="release")
+
+    assert result["success"] is False
+    assert "Open draft PR click approved" in result["error"]
+    assert not client.post_calls
+
+
+@pytest.mark.parametrize(
+    ("head_visible_to_clicker", "head_exists", "create_status", "reoffered"),
+    [
+        (False, False, 404, False),
+        (False, True, 404, True),
+        (True, False, 404, False),
+        (True, True, 404, True),
+        (True, True, 422, False),
+    ],
+)
+async def test_failed_handoff_reoffers_only_for_access_failures_on_existing_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    head_visible_to_clicker: bool,
+    head_exists: bool,
+    create_status: int,
+    reoffered: bool,
+) -> None:
+    _set_config(
+        monkeypatch,
+        {"source": "slack", "github_login": "johannes117", "slack_pr_handoff": _HANDOFF},
+    )
+    _stub_token(monkeypatch)
+    _install_client(
+        monkeypatch,
+        _RoutingClient(
+            post=_FakeResponse(create_status, {"message": "PR rejected"}),
+            get_routes={}
+            if head_visible_to_clicker
+            else {"/branches/open-swe%2Ffeature": _FakeResponse(404, {"message": "Not Found"})},
+        ),
+    )
+    app = MagicMock()
+    github = app.__aenter__.return_value = MagicMock(spec=opr.GitHubClient)
+    repo = github.repo.return_value
+    if head_exists:
+        repo.branch_sha = AsyncMock(return_value="abc123")
+    else:
+        request = httpx2.Request(
+            "GET", "https://api.github.com/repos/langchain-ai/open-swe/branches/open-swe%2Ffeature"
+        )
+        repo.branch_sha = AsyncMock(
+            side_effect=httpx2.HTTPStatusError(
+                "Branch not found", request=request, response=httpx2.Response(404, request=request)
+            )
+        )
+    monkeypatch.setattr(opr.GitHubClient, "as_app", MagicMock(return_value=app))
+    offer = AsyncMock(return_value=True)
+    monkeypatch.setattr(opr.PrHandoff, "offer", offer)
+
+    result = await opr.open_pull_request(title="fix: x", body="body", **_HANDOFF)
+
+    assert result["success"] is False
+    assert result.get("handoff_offered", False) is reoffered
+    if reoffered:
+        offer.assert_awaited_once_with(**_HANDOFF)
+    else:
+        offer.assert_not_awaited()
 
 
 @pytest.mark.parametrize(("argument", "draft"), [({"draft": False}, False), ({}, True)])
@@ -307,7 +442,11 @@ def test_draft_preference_refresh_never_waits(
 def test_person_authored_pr_requires_user_token(monkeypatch: pytest.MonkeyPatch, ask: bool) -> None:
     _set_config(
         monkeypatch,
-        {"source": "slack", "github_login": "johannes117"},
+        {
+            "source": "slack",
+            "github_login": "johannes117",
+            "user_id": "22de45b4-a7bf-4da1-a5ff-14d5263b713c",
+        },
         metadata={
             "visibility": "public",
             "owner_type": "user",
@@ -475,13 +614,13 @@ async def _passthrough_body(body: str, _state: dict[str, Any] | None = None) -> 
     return body
 
 
-def _stub_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stub_token(monkeypatch: pytest.MonkeyPatch, *, stamp_footer: bool = False) -> None:
     _listens(monkeypatch, False)
     monkeypatch.setattr(opr, "private_credential_login", AsyncMock(return_value="test-owner"))
     monkeypatch.setattr(opr, "pr_author_login", AsyncMock(return_value="alice"))
     monkeypatch.setattr(opr, "_resolve_pr_author_token", lambda *_a, **_k: _coro(("tok", "user")))
-    # Footer stamping has its own test; here the body under assertion stays the caller's.
-    monkeypatch.setattr(opr, "_stamp_attribution_footer", _passthrough_body)
+    if not stamp_footer:
+        monkeypatch.setattr(opr, "_stamp_attribution_footer", _passthrough_body)
 
 
 def _stub_plan(monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any] | None) -> None:
@@ -544,7 +683,6 @@ def test_public_repo_appends_plan_and_slack_reference(
         monkeypatch.delenv("OPENSWE_ENV", raising=False)
     else:
         monkeypatch.setenv("OPENSWE_ENV", environment)
-    stamp_footer = opr._stamp_attribution_footer
     monkeypatch.setenv("DASHBOARD_BASE_URL", "https://dashboard.example")
     _set_config(
         monkeypatch,
@@ -554,7 +692,7 @@ def test_public_repo_appends_plan_and_slack_reference(
             "slack_thread": {"channel_id": "C123", "thread_ts": "1700000000.000100"},
         },
     )
-    _stub_token(monkeypatch)
+    _stub_token(monkeypatch, stamp_footer=True)
     _stub_plan(
         monkeypatch,
         {
@@ -572,7 +710,6 @@ def test_public_repo_appends_plan_and_slack_reference(
     )
     _install_client(monkeypatch, client)
 
-    monkeypatch.setattr(opr, "_stamp_attribution_footer", stamp_footer)
     _open_with_body(
         f"body\n\nMade by [{footer_name}](https://example.com/old)",
         state={"selected_model_id": "test-model"},
@@ -588,6 +725,49 @@ def test_public_repo_appends_plan_and_slack_reference(
         " · test-model"
     )
     assert "https://example.com/old" not in sent_body
+
+
+@pytest.mark.parametrize(
+    ("invocation_id", "schedule_id", "attribution"),
+    [
+        (
+            "automation-run",
+            "automation-1",
+            " · opened by [an automation](https://dashboard.example/agents/automations/automation-1)",
+        ),
+        ("automation-run", None, " · opened by an automation"),
+        ("human-follow-up", "automation-1", ""),
+    ],
+)
+def test_pr_footer_attributes_only_the_automation_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+    invocation_id: str,
+    schedule_id: str | None,
+    attribution: str,
+) -> None:
+    monkeypatch.setenv("DASHBOARD_BASE_URL", "https://dashboard.example")
+    _set_config(
+        monkeypatch,
+        {
+            "source": "schedule",
+            "thread_id": "thread-1",
+            "schedule_id": schedule_id,
+            "invocation_id": invocation_id,
+            "automation_invocation_id": "automation-run",
+        },
+    )
+    _stub_token(monkeypatch, stamp_footer=True)
+    _stub_plan(monkeypatch, None)
+    client = _FakeClient(post=_FakeResponse(201, {"html_url": "u", "number": 1, "user": {}}))
+    _install_client(monkeypatch, client)
+
+    _open_with_body("body", state={"selected_model_id": "test-model"})
+
+    footer = client.post_calls[0]["json"]["body"].splitlines()[-1]
+    assert footer.endswith(
+        f"{attribution} · [view thread](https://dashboard.example/agents/thread-1) · test-model"
+    )
+    assert ("opened by" in footer) == bool(attribution)
 
 
 @pytest.mark.parametrize("source", ["linear", "github_issue"])
@@ -821,7 +1001,9 @@ def test_ask_pr_uses_requesters_authorization(
         monkeypatch,
         {
             "thread_id": "thread-1",
+            "source": "slack",
             "github_login": login,
+            "user_id": None if background else "22de45b4-a7bf-4da1-a5ff-14d5263b713c",
             "draft_prs": False,
             "background_task_completion": background,
             "background_requester_id": "22de45b4-a7bf-4da1-a5ff-14d5263b713c"
@@ -863,7 +1045,7 @@ def test_ask_pr_uses_requesters_authorization(
             base="main",
             title="fix: x",
             body="body",
-            draft=False,
+            draft=True,
         )
     )
     preflight_headers = [
@@ -879,7 +1061,7 @@ def test_ask_pr_uses_requesters_authorization(
         assert result["author"] == login
         assert result["token_kind"] == "user"
         assert client.post_calls[0]["headers"]["Authorization"] == f"Bearer {login}-token"
-        assert client.post_calls[0]["json"]["draft"] is True
+        assert client.post_calls[0]["json"]["draft"] is False
         record_requester.assert_awaited_once_with("langchain-ai", "open-swe", 1, {login})
     else:
         assert result["success"] is False
@@ -922,3 +1104,43 @@ async def test_link_pr_reads_as_the_thread_owner(monkeypatch: pytest.MonkeyPatch
     result = await opr.link_pull_request("https://github.com/langchain-ai/open-swe/pull/3")
     assert result["success"] is True
     assert fetch.await_args.args[1] == "owner-token"
+
+
+def test_an_unattributed_slack_pr_offers_a_teammate_handoff(monkeypatch: pytest.MonkeyPatch):
+    _set_config(
+        monkeypatch,
+        {
+            "thread_id": "bot-thread",
+            "source": "slack",
+            "slack_thread": {"channel_id": "CASK", "thread_ts": "1.0"},
+        },
+        metadata={"visibility": "public", "owner_type": "system", **_SLACK_CHANNEL},
+    )
+    _listens(monkeypatch, True)
+    app = AsyncMock(return_value="app-token")
+    monkeypatch.setattr(opr, "get_github_app_installation_token", app)
+    offer = AsyncMock(return_value=True)
+    monkeypatch.setattr(opr.PrHandoff, "offer", offer)
+
+    result = _open()
+
+    assert result["success"] is False
+    assert result["handoff_offered"] is True
+    assert "Open draft PR" in result["error"]
+    offer.assert_awaited_once_with(
+        owner="langchain-ai", repo="open-swe", head="open-swe/feature", base="main"
+    )
+    app.assert_not_awaited()
+
+
+def test_an_unattributed_pr_without_a_slack_thread_still_refuses(monkeypatch: pytest.MonkeyPatch):
+    _set_config(
+        monkeypatch,
+        {"thread_id": "bot-thread", "source": "slack"},
+        metadata={"visibility": "public", "owner_type": "system", **_SLACK_CHANNEL},
+    )
+    _listens(monkeypatch, True)
+    monkeypatch.setattr(opr.PrHandoff, "offer", AsyncMock(return_value=False))
+
+    with pytest.raises(RuntimeError, match="authenticated requester"):
+        _open()

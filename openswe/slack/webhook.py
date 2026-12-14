@@ -863,6 +863,7 @@ async def _mark_slack_thread_errored(
                 visibility=visibility,
                 owner_login=owner_login or "",
                 identity=ThreadIdentity(owner_login) if owner_login else None,
+                unlisted=request.unlisted,
             )
     except Exception:  # noqa: BLE001
         common.logger.warning(
@@ -1425,6 +1426,8 @@ async def _process_slack_mention_impl(
         configurable["reviewer_pick_wake_id"] = request.reviewer_pick_wake_id
     if request.option_selection and not request.web_only:
         configurable["slack_option_selection"] = True
+        if request.pr_handoff is not None:
+            configurable["slack_pr_handoff"] = request.pr_handoff.model_dump()
     if authorization is not None:
         authorization.configure(configurable)
     if mapped_login:
@@ -1504,7 +1507,14 @@ async def _process_slack_mention_impl(
         owner_type="system"
         if allowed_bot or (signed_out_ask and not thread_record.started)
         else "user",
+        unlisted=request.unlisted,
         public_only=signed_out_ask,
+        # The thread's pin, as the dashboard and ``switch_to_performance_model`` record it, so
+        # later turns run on it as picked (``ThreadRecord.model_choice``), or Auto on a
+        # thread nothing pinned.
+        extra_metadata=thread_record.model_selection_metadata(
+            thread_model_choice, pinning=bool(performance_command)
+        ),
     )
     if (visibility == "private" or allowed_bot is not None or signed_out_ask) and not persisted:
         # Dispatch would create the thread itself, with no metadata and so public.

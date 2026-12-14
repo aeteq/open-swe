@@ -28,6 +28,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterator,
     Mapping,
     Sequence,
@@ -36,6 +37,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from functools import partial
 from typing import Annotated, Final, NotRequired, cast
+from uuid import UUID
 
 import httpx
 from deepagents.backends.protocol import BackendProtocol
@@ -49,6 +51,8 @@ from langchain.agents.middleware.types import (
     OmitFromOutput,
     hook_config,
 )
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -58,6 +62,7 @@ from langchain_core.messages import (
     messages_from_dict,
     messages_to_dict,
 )
+from langchain_core.outputs import LLMResult
 from langchain_core.tools import BaseTool
 from langgraph.config import get_config, get_stream_writer
 from langgraph.errors import GraphBubbleUp
@@ -73,13 +78,19 @@ from runtime_api.endpoint import call
 from runtime_api.loop import (
     INBOX,
     MODEL_FAILED,
+    MODEL_FALLBACK_KEY,
+    MODEL_SELECTION_KEY,
     PREPARE,
+    REPLY_MODEL_ID_KEY,
+    RUN_ATTEMPT_KEY,
     RUN_STARTED,
+    RUN_STARTED_AT_KEY,
     Inbox,
     InboxRead,
     InboxReceipt,
     ModelCall,
     ModelFailed,
+    ModelFallback,
     ModelResult,
     PhaseResult,
     Prepare,
@@ -87,7 +98,7 @@ from runtime_api.loop import (
     RunStarted,
 )
 from runtime_api.model_errors import classify_exception, is_model_failure_reply
-from runtime_api.models import FABLE_MODEL_IDS, chosen_model
+from runtime_api.models import FABLE_MODEL_IDS, FallbackModels, chosen_model
 from runtime_api.workers import LAUNCH_WORKER, WORKER_LAUNCHED, Launch, Launched, LaunchReply
 
 from rt.backend import (
@@ -97,20 +108,23 @@ from rt.backend import (
     RunLocal,
     human_messages,
     namespace,
+    prepare_call,
     reporting,
-    run_call,
     since_last_reply,
     subagent_of,
 )
+from rt.context_window import RoutedContextOverflowError, routing_from
 from rt.first_output import FirstOutput
 from rt.gateway import RUN_GATEWAY
 from rt.git_evidence import turn_git
-from rt.loop import RunLoop
+from rt.input_messages import dynamic_context_hash, dynamic_context_hashes_from_messages
+from rt.loop import RunLoop, visible_messages
 from rt.managed_sandbox import OpenedSandbox
 from rt.model_calls import OutputLimitContinuationMiddleware, call_with_fallback
 from rt.models import build_model
 from rt.offload import RequestedOffload
 from rt.outbox import OUTBOX_KEY, carry
+from rt.routing import Route
 from rt.sandbox_binding import SandboxBinding
 from rt.sandbox_setup import sandbox_setup
 from rt.tools import STATE_KEY, run_id, tool_report
@@ -153,6 +167,9 @@ _WORKER_MODEL_PROPERTIES: Final[Mapping[str, JsonValue]] = {
 }
 # Waits before launching again a worker MDA failed to start for a reason that may pass.
 _LAUNCH_RETRY_SECONDS: Final = (4.0, 12.0)
+# How long an inbox read started as a step's tools finished stands for the inbox at the
+# next model call; anything queued after it reaches the call after that one.
+_INBOX_AHEAD_SECONDS: Final = 0.5
 
 
 def _merge(
@@ -176,10 +193,27 @@ class RunState(AgentState):
     open_swe_prepared_for: NotRequired[Annotated[str, OmitFromOutput]]
     # The thread the state was prepared on: a Slack branch starts with its source's.
     open_swe_thread: NotRequired[Annotated[str, OmitFromOutput]]
+    # What the latest turn with git work named (``rt.git_evidence.GIT_KEY``).
+    open_swe_git: NotRequired[Annotated[dict[str, JsonValue], OmitFromOutput]]
 
 
 class _RunConfigurable(BaseModel):
     thread_id: str
+
+
+def _run_attempt() -> int | None:
+    """The attempt of the run this call is in, when not its first: Agent Server counts it
+    in the run's config metadata and starts a drained run again as its next attempt."""
+    try:
+        attempt = get_config().get("metadata", {}).get("run_attempt")
+    except RuntimeError:
+        # Outside a run's graph there is no attempt to tell.
+        return None
+    return (
+        attempt
+        if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 1
+        else None
+    )
 
 
 def _held(update: Mapping[str, object] | None) -> Mapping[str, object]:
@@ -318,6 +352,10 @@ class _Answered:
 
 
 _ANSWERED: Final = RunLocal(_Answered)
+# Set while the fallback model is attempting a planned call, so the inner reply report
+# can stamp the reply it answers with.
+_ON_FALLBACK: Final[ContextVar[ModelFallback | None]] = ContextVar("on_fallback", default=None)
+_REPLY_MODEL_ID: Final[ContextVar[str | None]] = ContextVar("reply_model_id", default=None)
 
 
 class _PreparedInbox:
@@ -334,6 +372,138 @@ class _PreparedInbox:
         return read
 
 
+class _InboxAhead:
+    """The inbox read started as a step's last tool call finished, so the next model call
+    need not wait for it."""
+
+    def __init__(self) -> None:
+        # The step's tool calls still running; the read starts when none is.
+        self.calling = 0
+        self._read: asyncio.Task[Inbox] | None = None
+        self._started = 0.0
+
+    def start(self, read: Coroutine[object, object, Inbox]) -> None:
+        self.drop()
+        self._read = asyncio.create_task(read)
+        # A read no model call takes is not waited for; its failure is not an error.
+        self._read.add_done_callback(_ignore_failure)
+        self._started = asyncio.get_running_loop().time()
+
+    def drop(self) -> None:
+        if self._read is not None:
+            self._read.cancel()
+            self._read = None
+
+    def take(self) -> asyncio.Task[Inbox] | None:
+        """The read, unless it started too long ago to stand for the inbox now."""
+        read, self._read = self._read, None
+        if read is not None and (
+            asyncio.get_running_loop().time() - self._started > _INBOX_AHEAD_SECONDS
+        ):
+            read.cancel()
+            return None
+        return read
+
+
+def _ignore_failure(task: asyncio.Task[Inbox]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+PreModelStep = Callable[[AgentState, Runtime], Awaitable[dict[str, object] | None]]
+
+
+async def report_model_failure(backend: OpenSweBackend, exc: BaseException, code: str) -> None:
+    """Tell the backend why a model call failed the run, before the run fails.
+
+    The run never reaches its end-of-run report, and the completion webhook sees only
+    the exception's class name; the failure reply reads the code recorded here.
+    """
+    try:
+        failed = ModelFailed(run_id=run_id(), code=code, error_type=type(exc).__name__)
+        backend.outbox.notify(MODEL_FAILED, failed)
+        await backend.outbox.drain()
+    except Exception:
+        # The run fails with the model's error either way, not with this one.
+        logger.exception("Could not report why the model call failed the run")
+
+
+def _current_run_id() -> str | None:
+    # A callback's own ``run_id`` argument shadows the helper's name.
+    try:
+        return run_id()
+    except RuntimeError:
+        return None
+
+
+class SummaryFailures(AsyncCallbackHandler):
+    """Reports a conversation summary's failed model call, which fails the run.
+
+    deepagents summarizes with the graph's own model, outside the run's model calls, so
+    a provider blocking the summary would otherwise reach the person as an unexplained
+    error: the completion webhook carries the exception's class name, never its message.
+    """
+
+    def __init__(self, backend: OpenSweBackend | None = None) -> None:
+        self._backend = backend
+        self._summaries: set[UUID] = set()
+        # The run, code and error last reported: a summary's retries fail alike, and
+        # their attempts share callback run ids, so those cannot tell them apart.
+        self._reported: tuple[str, str, str] | None = None
+
+    async def on_chat_model_start(
+        self,
+        serialized: dict[str, object],  # noqa: ARG002
+        messages: list[list[BaseMessage]],  # noqa: ARG002
+        *,
+        run_id: UUID,
+        metadata: dict[str, object] | None = None,
+        **kwargs: object,  # noqa: ARG002
+    ) -> None:
+        if (metadata or {}).get("lc_source") == "summarization":
+            self._summaries.add(run_id)
+
+    async def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: object) -> None:  # noqa: ARG002
+        self._summaries.discard(run_id)
+
+    async def on_llm_error(
+        self,
+        error: BaseException,
+        *,
+        run_id: UUID,
+        **kwargs: object,  # noqa: ARG002
+    ) -> None:
+        if run_id not in self._summaries:
+            return
+        self._summaries.discard(run_id)
+        # The summarizer retries an over-long summary with less of the conversation.
+        if isinstance(error, ContextOverflowError):
+            return
+        code = classify_exception(error)
+        if code is None:
+            return
+        try:
+            backend = self._backend if self._backend is not None else OpenSweBackend()
+            reported = (_current_run_id() or "", code, type(error).__name__)
+        except BackendCallError:
+            logger.warning("Could not report why a conversation summary failed", exc_info=True)
+            return
+        if reported == self._reported:
+            return
+        self._reported = reported
+        logger.warning("A conversation summary's model call failed", exc_info=error)
+        await report_model_failure(backend, error, code)
+
+
+def with_summary_failures(model: BaseChatModel) -> BaseChatModel:
+    """``model``, reporting why a conversation summary it writes fails the run."""
+    callbacks = model.callbacks
+    if callbacks is not None and not isinstance(callbacks, list):
+        # A callback manager, which this model never has: leave it as built.
+        return model
+    return model.model_copy(update={"callbacks": [*(callbacks or []), SummaryFailures()]})
+
+
 class BackendRunMiddleware(AgentMiddleware[RunState]):
     """Prepare the run on the backend, read its inbox, and run its loop around each model call."""
 
@@ -347,6 +517,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         open_sandbox: Callable[[Runtime], Awaitable[OpenedSandbox]] | None = None,
         boot_sandbox: Callable[[Runtime], Awaitable[OpenedSandbox]] | None = None,
         read_ahead: Sequence[Callable[[], None]] = (),
+        pre_model: Sequence[PreModelStep] = (),
     ) -> None:
         self._backend = backend
         self._run_loop = RunLoop(backend)
@@ -362,7 +533,10 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         self._boot_sandbox = boot_sandbox
         # What later hooks read from the backend, started while the run prepares.
         self._read_ahead = read_ahead
+        # Lightweight pre-model steps folded into this node to avoid extra graph supersteps.
+        self._pre_model = pre_model
         self._prepared_inbox = RunLocal(_PreparedInbox)
+        self._inbox_ahead = RunLocal(_InboxAhead)
 
     @property
     def _inbox(self) -> InboxSpec | None:
@@ -415,6 +589,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
 
     @hook_config(can_jump_to=["end"])
     async def abefore_agent(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:
+        turn_git(self._backend.run).carry(state)
         update, opened = await self._before_agent(state, runtime)
         held = {**state.get(STATE_KEY, {}), **_held(update)}
         run = self._backend.run
@@ -428,6 +603,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             run.git_identity,
             None if boot is None else partial(boot, runtime),
             skip_setup=external,
+            refresh=run.sandbox.refresh_checkouts,
+            record=run.trace.update,
         )
         if not external:
             turn_git(run).start(files, held.get("work_dir"), sandbox_setup(run).done)
@@ -496,31 +673,59 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             binding.start(self._backend, run_id(), opening)
         try:
             opened = OpenedSandbox() if binds_later else await self._proxied(runtime, await opening)
-            # Not behind the outbox: what an earlier run left unsent changes nothing here.
-            prepared = await call(
-                self._backend,
-                PREPARE,
-                run_call(
-                    Prepare,
-                    run_id(),
+            pre = self._backend.run.catalog.prepared
+            receipts = self._backend.outbox.receiving()
+            pre_prepared = (
+                self._from_pre_prepared(
+                    Prepared.model_validate(pre),
                     state,
-                    in_sandbox=True,
-                    sandbox_id=opened.sandbox_id,
-                    sandbox_error=opened.error,
-                    # What the first model call would ask next comes back with the preparation.
-                    inbox=self._inbox_read().model_dump(mode="json")
-                    if self._inbox is not None
-                    else None,
-                    bind_later=binds_later,
-                ),
+                    has_unsent_receipts=bool(receipts.queued or receipts.events),
+                )
+                if binds_later and pre is not None
+                else None
             )
+            if pre_prepared is not None:
+                prepared = pre_prepared
+            else:
+                # Not behind the outbox: what an earlier run left unsent changes nothing here.
+                prepared = await call(
+                    self._backend,
+                    PREPARE,
+                    prepare_call(
+                        Prepare,
+                        run_id(),
+                        state,
+                        graph=self._backend.run.graph,
+                        in_sandbox=True,
+                        sandbox_id=opened.sandbox_id,
+                        sandbox_error=opened.error,
+                        # What the first model call would ask next comes back with the preparation.
+                        inbox=self._inbox_read().model_dump(mode="json")
+                        if self._inbox is not None
+                        else None,
+                        bind_later=binds_later,
+                    ),
+                )
             await loading
             self._prepared_inbox.get(self._backend.run).keep(prepared.inbox)
             # What the backend's preparation writes wins over where a turn starts from.
             starting = self._loop.starting()
             held = {**state.get(STATE_KEY, {}), **prepared.update}
+            route_task: asyncio.Future[Route] | None = classifying
+            if prepared.preclassified_route is not None:
+                if classifying is not None:
+                    classifying.cancel()
+                done_route: asyncio.Future[Route] = asyncio.get_running_loop().create_future()
+                done_route.set_result(
+                    Route(
+                        prepared.preclassified_route,
+                        persist=prepared.preclassified_persist,
+                        answers=dict(prepared.preclassified_answers),
+                    )
+                )
+                route_task = done_route
             with self._labeled():
-                routed = await self._loop.routed(held, state["messages"], classifying)
+                routed = await self._loop.routed(held, state["messages"], route_task)
             prepared.update.update(routed)
             # The route the classifier chose, next to the model a person picked on the trace.
             if (route := self._backend.run.route) not in (None, "default"):
@@ -544,6 +749,45 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         if (thread_id := self._thread_id()) is not None:
             update["open_swe_thread"] = thread_id
         return update, opened.error is None
+
+    @staticmethod
+    def _from_pre_prepared(
+        prepared: Prepared,
+        state: RunState,
+        *,
+        has_unsent_receipts: bool = False,
+    ) -> Prepared | None:
+        """Validate and filter pre-prepared context against checkpointed ``state``.
+
+        Returns ``None`` to fall back to ``/agent-api/prepare`` when the checkpoint has no
+        baseline system prompt or when execution instructions changed since it was rendered.
+        """
+        held_before = state.get(STATE_KEY, {})
+        if not isinstance(held_before.get("rendered_system_prompt"), str):
+            return None
+        if (
+            prepared.execution_prompt is not None
+            and held_before.get("rendered_execution_prompt") != prepared.execution_prompt
+        ):
+            return None
+        updates: dict[str, object] = {}
+        if has_unsent_receipts and prepared.inbox is not None:
+            updates["inbox"] = None
+        visible = dynamic_context_hashes_from_messages(
+            [{"content": message.content} for message in visible_messages(state)]
+        )
+        if visible and prepared.messages:
+            kept: list[dict[str, JsonValue]] = []
+            for raw in prepared.messages:
+                data = raw.get("data")
+                content = data.get("content") if isinstance(data, Mapping) else None
+                context_hash = dynamic_context_hash(content) if isinstance(content, str) else None
+                if context_hash is not None and context_hash in visible:
+                    continue
+                kept.append(raw)
+            if len(kept) != len(prepared.messages):
+                updates["messages"] = kept
+        return prepared.model_copy(update=updates) if updates else prepared
 
     def _started(self, state: RunState, prepared: Prepared) -> RunStarted:
         """The run's start, for the transcript to open its turn and the thread to record it."""
@@ -603,7 +847,54 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         self._backend.outbox.adopt(state)
         if self._loop.rules.offload_conversation:
             return self._carrying(state, await self._offload(state, runtime))
-        return self._carrying(state, await self._before_model(state))
+        update = await self._before_model(state)
+        if update is not None and update.get("jump_to") == "end":
+            return self._carrying(state, update)
+        if self._pre_model:
+            merged: dict[str, object] = dict(update) if update is not None else {}
+            current = cast(
+                AgentState,
+                {
+                    **state,
+                    **merged,
+                    **(
+                        {
+                            "messages": add_messages(
+                                [*cast("list[BaseMessage]", state.get("messages", []))],
+                                [*cast("list[BaseMessage]", merged["messages"])],
+                            )
+                        }
+                        if "messages" in merged
+                        else {}
+                    ),
+                },
+            )
+            for step in self._pre_model:
+                step_update = await step(current, runtime)
+                if not step_update:
+                    continue
+                if "messages" in step_update:
+                    added = cast("list[BaseMessage]", step_update["messages"])
+                    existing = cast("list[BaseMessage]", merged.get("messages", []))
+                    merged["messages"] = [*existing, *added]
+                    current = cast(
+                        AgentState,
+                        {
+                            **current,
+                            "messages": add_messages(
+                                [*cast("list[BaseMessage]", current.get("messages", []))],
+                                [*added],
+                            ),
+                        },
+                    )
+                for key, value in step_update.items():
+                    if key != "messages":
+                        merged[key] = value
+                        current = cast(AgentState, {**current, key: value})
+                if merged.get("jump_to") == "end":
+                    break
+            update = merged or None
+        return self._carrying(state, update)
 
     async def _offload(self, state: RunState, runtime: Runtime) -> dict[str, object]:
         """Summarize the conversation now, as the run was asked to, and end the run."""
@@ -648,6 +939,12 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             return prepared
         if self._inbox is None:
             return Inbox()
+        if (ahead := self._inbox_ahead.get(self._backend.run).take()) is not None:
+            try:
+                return await ahead
+            except Exception:
+                # Read again, which fails the run as any read would if the backend still does.
+                logger.info("The inbox read ahead of the model call failed", exc_info=True)
         return await call(self._backend, INBOX, self._inbox_read())
 
     def _inbox_read(self) -> InboxRead:
@@ -682,8 +979,20 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
         await self._ensure_adopted(request.state)
-        with self._labeled():
-            result = await handler(request)
+        # A run resumed at its tools reads the inbox ahead from here, so the receipts its
+        # checkpoint carries must be held first, or the read gets their items again.
+        self._backend.outbox.adopt(request.state)
+        ahead = self._inbox_ahead.get(self._backend.run)
+        ahead.calling += 1
+        try:
+            with self._labeled():
+                result = await handler(request)
+        finally:
+            ahead.calling -= 1
+        if not ahead.calling and self._inbox is not None:
+            # The step's last tool call: its next model call reads the inbox from here, so
+            # the read overlaps the step starting rather than delaying the model call.
+            ahead.start(call(self._backend, INBOX, self._inbox_read()))
         # The call's reports, and its subagent's, ride with its result into the checkpoint.
         messages = (
             [result]
@@ -714,10 +1023,15 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         try:
-            response = await self._call_planned(request, handler)
+            # Before this call's model is swapped in, the model deepagents' summarization
+            # compacts for: the call is checked against it as it goes out.
+            with routing_from(request.model):
+                response = await self._call_planned(request, handler)
         except GraphBubbleUp:
             # Paused before the call for an MCP server's connection the person has not
             # granted; another model would be paused alike.
+            raise
+        except RoutedContextOverflowError:
             raise
         except Exception as exc:
             await self._report_failure(exc)
@@ -733,15 +1047,18 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
     ) -> ModelResponse:
         trace = self._backend.run.trace
         own = self._own_model()
+        own_model_id: str | None = None
         if own is not None:
             # The run's own model, unless the loop names another for this call.
             request = request.override(model=own)
             models = self._backend.run.catalog.models
             if models is not None:
-                trace.record_model(models.model.model_id)
+                own_model_id = models.model.model_id
+                trace.record_model(own_model_id)
         raw = request.state.get("open_swe_call")
         if not isinstance(raw, Mapping):
-            return await handler(request)
+            with _REPLY_MODEL_ID.set(own_model_id):
+                return await handler(request)
         planned = ModelCall.model_validate(raw)
         model = (
             planned.vision if planned.vision is not None and _has_image(request) else planned.model
@@ -750,44 +1067,49 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             request = request.override(model=build_model(model))
             trace.record_model(model.model_id)
         fallback = planned.fallback
+        trace.record_configured_fallback(fallback.model_id if fallback is not None else None)
+        planned_model_id = model.model_id if model is not None else own_model_id
+        fell_back: ModelFallback | None = (
+            {"planned": planned_model_id, "answered": fallback.model_id}
+            if fallback is not None and planned_model_id is not None
+            else None
+        )
+        on_fallback_now = False
 
         def attempting(on_fallback: bool) -> None:
+            nonlocal on_fallback_now
+            on_fallback_now = on_fallback
             attempted = fallback if on_fallback else model
             if attempted is not None:
                 trace.record_model(attempted.model_id)
 
+        async def attempt(attempt_request: ModelRequest) -> ModelResponse:
+            answering = fell_back if on_fallback_now else None
+            model_id = fallback.model_id if on_fallback_now and fallback else planned_model_id
+            with _ON_FALLBACK.set(answering), _REPLY_MODEL_ID.set(model_id):
+                response = await handler(attempt_request)
+            if answering is not None:
+                trace.record_fallback(answering["planned"], answering["answered"])
+            return response
+
         # As the in-process graph did: another provider, and this one again, before
         # failing the run. Without a fallback the call is made once, but still through
         # here, which first checks the run may call models as whoever it acts for.
-        return await call_with_fallback(
-            request,
-            partial(
-                RUN_GATEWAY.call,
-                handler=handler,
-                run=self._backend.run,
-                routed_model=request.model if model is planned.model else None,
-            ),
-            None if fallback is None else lambda: build_model(fallback),
-            attempting=attempting,
-        )
+        async def call_planned(planned_request: ModelRequest) -> ModelResponse:
+            return await call_with_fallback(
+                planned_request,
+                attempt,
+                None if fallback is None else lambda: build_model(fallback),
+                attempting=attempting,
+            )
+
+        return await RUN_GATEWAY.call(request, call_planned, run=self._backend.run)
 
     async def _report_failure(self, exc: Exception) -> None:
-        """Tell the backend why the model call failed the run, before the run fails.
-
-        The run never reaches its end-of-run report, and the completion webhook sees only
-        the exception's class name; the failure reply reads the code recorded here.
-        """
         code = classify_exception(exc)
         logger.exception("Model call failed the run", extra={"model_call_failure": {"code": code}})
-        if code is None:
-            return
-        try:
-            failed = ModelFailed(run_id=run_id(), code=code, error_type=type(exc).__name__)
-            self._backend.outbox.notify(MODEL_FAILED, failed)
-            await self._backend.outbox.drain()
-        except Exception:
-            # The run fails with the model's error either way, not with this one.
-            logger.exception("Could not report why the model call failed the run")
+        if code is not None:
+            await report_model_failure(self._backend, exc, code)
 
     @hook_config(can_jump_to=["model", "end"])
     async def aafter_model(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:  # noqa: ARG002
@@ -805,8 +1127,13 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
     async def aafter_agent(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:  # noqa: ARG002
         await self._ensure_adopted(state)
         self._backend.outbox.adopt(state)
+        git = turn_git(self._backend.run)
+        git.finish()
+        update = await self._after_agent(state)
+        if carried := await git.carried_update():
+            update = {**(update or {}), **carried}
         # What the backend has not taken by now waits in the thread's state for its next run.
-        return self._carrying(state, await self._after_agent(state))
+        return self._carrying(state, update)
 
     async def _after_agent(self, state: RunState) -> dict[str, object] | None:
         run = self._backend.run
@@ -823,7 +1150,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             try:
                 await self._bound_at_end()
             finally:
-                run.trace.end(self._trace_metadata(), turn_git(run).metadata)
+                run.trace.end(self._trace_metadata(), turn_git(run).finished)
 
     async def _bound_at_end(self) -> None:
         """Let a sandbox the run opened behind its preparation be bound to the thread before
@@ -874,10 +1201,20 @@ class ReportRepliesMiddleware(AgentMiddleware):
         route = route if isinstance(route, str) and route else None
         # Read per call: a worker learns its invocation only once it adopts its run.
         invocation_id = self._backend.invocation_id
+        fell_back = _ON_FALLBACK.get()
+        inside = namespace()
+        model_id = _REPLY_MODEL_ID.get() if not inside else None
+        selection = held.get(MODEL_SELECTION_KEY) if not inside else None
+        attempt = _run_attempt() if not inside else None
         for message in response.result:
             if isinstance(message, AIMessage):
                 message.response_metadata = {
                     **message.response_metadata,
+                    **({MODEL_FALLBACK_KEY: dict(fell_back)} if fell_back else {}),
+                    **({REPLY_MODEL_ID_KEY: model_id} if model_id else {}),
+                    **({MODEL_SELECTION_KEY: selection} if selection is not None else {}),
+                    **({RUN_ATTEMPT_KEY: attempt} if attempt is not None else {}),
+                    **({} if inside else {RUN_STARTED_AT_KEY: self._backend.run.started_at_ms}),
                     **({"open_swe_model_route": route} if route else {}),
                     **(
                         {
@@ -888,7 +1225,6 @@ class ReportRepliesMiddleware(AgentMiddleware):
                         else {}
                     ),
                 }
-        inside = namespace()
         answered = _ANSWERED.get(self._backend.run)
         self._backend.outbox.replied(
             ModelResult(
@@ -1184,9 +1520,7 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
             or reply.model_id in FABLE_MODEL_IDS
         ):
             return catalog
-        model = chosen_model(
-            reply.model_id, reply.effort, fallback_model_id=models.fallback_model_id
-        )
+        model = chosen_model(reply.model_id, reply.effort, fallbacks=FallbackModels.of(models))
         return catalog.model_copy(update={"models": models.model_copy(update={"model": model})})
 
     async def _register(
@@ -1223,11 +1557,6 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
 def _launch_runtime(runtime: ToolRuntime, grant: str, catalog: dict[str, JsonValue]) -> ToolRuntime:
     """The tool runtime the launch sees: a worker grant for context, in place of the run's."""
     context = RunContext.model_validate(runtime.context or {})
-    group_stamps = {
-        key: value
-        for key, value in context.owner_group_stamps.items()
-        if key.startswith("owner_ls_group_") and value is True
-    }
     return dataclasses.replace(
         runtime,
         context={
@@ -1237,7 +1566,8 @@ def _launch_runtime(runtime: ToolRuntime, grant: str, catalog: dict[str, JsonVal
             "origin": context.origin or "automation",
             "owner_ls_user_id": context.owner_ls_user_id,
             "visibility": context.visibility,
-            **({"__owner_group_stamps": group_stamps} if group_stamps else {}),
+            # A worker's conversation traces where its coordinator's does.
+            **({"__trace_project": context.trace_project} if context.trace_project else {}),
         },
     )
 

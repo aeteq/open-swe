@@ -13,13 +13,17 @@ import asyncio
 import base64
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
-from contextlib import nullcontext
-from typing import Final, NamedTuple
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Final, Literal, NamedTuple
 
 import httpx
 import httpx2
 from pydantic import JsonValue, TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from openswe.agent_api.client import (
     MDA_GRAPH_ID,
@@ -33,23 +37,33 @@ from openswe.sandboxes.this_mac import MacSandbox
 from openswe.tasks.store import sidebar_memberships
 from openswe.threads import index
 from openswe.threads.attachments import InlineImage, ThreadAttachments
-from openswe.threads.index import IndexedThread, ThreadStatus
+from openswe.threads.index import MDA_TENANT_KEY, IndexedThread, ThreadStatus
 from openswe.threads.runtimes import (
     MDA_BLOB_CONNECTIONS,
     RUNTIMES,
     ChannelThreadError,
     ChannelWrite,
+    MdaRun,
+    MdaRuntime,
     now_ms,
 )
 from openswe.threads.start_request import RunRefused, StartRequest
+from openswe.trace_metadata import TRACE_PROJECT_KEY
 from openswe.utils.startup_trace import apm_span
 from openswe.utils.thread_pr_state import agent_thread_pr_state_lock
 from openswe.utils.timing import phase
 
 logger = logging.getLogger(__name__)
 
+# How long a trace link reuses a thread's trace project, as its latest run recorded it.
+# Links may trail a routing change by this long; in exchange the dashboard thread list stops
+# asking the runtime for every thread's latest run on every load.
+_TRACE_PROJECT_TTL_SECONDS: Final = 300.0
+_TRACE_PROJECT_CACHE_SIZE: Final = 10_000
+
 BLOB_REF_KEY: Final = "deepagents_blob"
-"""Where an image block MDA moved out of thread state keeps its digest."""
+"""Where an image block MDA moved out of thread state keeps its digest: under the block's
+``extras``, or on the block itself for stubs deepagents wrote before 0.7.45."""
 
 _object = TypeAdapter(dict[str, JsonValue])
 # Commands that add to a thread rather than read or stop it.
@@ -83,9 +97,57 @@ _REPLAY_ONLY: Final[Mapping[str, tuple[str, ...]]] = {
 }
 
 
+# Index-only bookkeeping fields MDA never reads from its copy of thread metadata.
+_BACKEND_ONLY_MDA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        MDA_TENANT_KEY,
+        "relayed_thread",
+        "user_mount_scope",
+        "user_files_owner",
+        "agent_settings",
+        "dashboard_started_runs",
+        "final_message",
+        "final_message_at",
+        "injected_dynamic_context_hashes",
+        "latest_run_id",
+        "latest_run_status",
+        "recent_message_ids",
+        "sandbox_federated_rules",
+        "updated_at_ms",
+    }
+)
+
+
+@dataclass
+class PostRunMetadata:
+    """Metadata merged into ``index.set_status(..., 'busy')``, tracking whether the write landed."""
+
+    build: Callable[[str], Mapping[str, JsonValue]]
+    applied: bool = False
+
+
+_POST_RUN_METADATA: ContextVar[PostRunMetadata | None] = ContextVar(
+    "post_run_metadata", default=None
+)
+
+
+@contextmanager
+def with_post_run_metadata(
+    builder: Callable[[str], Mapping[str, JsonValue]] | None,
+) -> Iterator[PostRunMetadata | None]:
+    """Attach metadata merged into ``index.set_status(..., 'busy')`` when a run starts."""
+    state = PostRunMetadata(builder) if builder is not None else None
+    token = _POST_RUN_METADATA.set(state)
+    try:
+        yield state
+    finally:
+        _POST_RUN_METADATA.reset(token)
+
+
 def for_mda(metadata: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    """Metadata as MDA keeps it: there every Open SWE graph is ``open-swe``."""
-    copied = dict(metadata)
+    """Metadata as MDA keeps it: there every Open SWE graph is ``open-swe``, and the
+    thread's tenant is MDA's own ``ls_mda_tenant_id``."""
+    copied = {key: value for key, value in metadata.items() if key not in _BACKEND_ONLY_MDA_KEYS}
     if "graph_id" in copied:
         copied["graph_id"] = MDA_GRAPH_ID
     return copied
@@ -164,9 +226,13 @@ class ThreadStore:
 
     def __init__(self) -> None:
         self.copies = _MetadataCopies()
+        # Thread id to (expiry on the monotonic clock, trace project), oldest first.
+        self._trace_projects: dict[str, tuple[float, str]] = {}
 
-    async def search(self, query: index.ThreadSearch) -> list[IndexedThread]:
-        return await query.run()
+    async def search(
+        self, query: index.ThreadSearch, *, conn: AsyncConnection | None = None
+    ) -> list[IndexedThread]:
+        return await query.run(conn=conn)
 
     async def get_many(self, thread_ids: Sequence[str]) -> dict[str, IndexedThread]:
         """Indexed threads by id, importing any unindexed legacy threads on first read."""
@@ -193,10 +259,16 @@ class ThreadStore:
                     found[thread_id] = item
         return found
 
-    async def get(self, thread_id: str) -> IndexedThread | None:
-        """The indexed thread; one only the Agent Server knows is indexed on first use."""
-        indexed = await index.get(thread_id)
+    async def get(self, thread_id: str, *, fresh: bool = False) -> IndexedThread | None:
+        """The indexed thread; one only the Agent Server knows is indexed on first use.
+        ``fresh`` reads past any read this request shares, to see another's writes."""
+        from openswe.utils.thread_reads import cached_indexed_thread, seed_thread_read
+
+        if not fresh and (cached := cached_indexed_thread(thread_id)) is not None:
+            return cached
+        indexed = await index.get(thread_id, fresh=fresh)
         if indexed is not None:
+            seed_thread_read(indexed)
             return indexed
         local = await RUNTIMES.local.indexed(thread_id)
         if local is None:
@@ -212,7 +284,7 @@ class ThreadStore:
                 "graph_id": local.metadata.get("graph_id"),
             },
         )
-        return await index.create(
+        created = await index.create(
             thread_id,
             runtime=local.runtime,
             metadata=local.metadata,
@@ -221,32 +293,60 @@ class ThreadStore:
             created_at=local.created_at,
             updated_at=local.updated_at,
         )
+        seed_thread_read(created)
+        return created
 
     async def create(
-        self, thread_id: str, *, title: str, metadata: Mapping[str, JsonValue]
+        self,
+        thread_id: str,
+        *,
+        title: str,
+        metadata: Mapping[str, JsonValue],
+        if_exists: Literal["raise", "do_nothing"] = "do_nothing",
     ) -> IndexedThread:
         """A titled thread of the backend's own on MDA, unless ``thread_id`` is one already,
-        which keeps its metadata."""
+        which keeps its metadata when ``if_exists`` is ``do_nothing``."""
         from openswe.tasks.schemas import ThreadMetadata
 
-        if (known := await self.get(thread_id)) is not None:
+        if if_exists == "do_nothing" and (known := await self.get(thread_id)) is not None:
             return known
-        metadata = await ThreadMetadata.for_new_thread(metadata)
+        metadata = await MdaRuntime.new_thread_metadata(
+            await ThreadMetadata.for_new_thread(metadata)
+        )
         thread = await index.create(
             thread_id,
             runtime="mda",
             metadata={**metadata, "title": title, RUNTIME_METADATA_KEY: MDA_RUNTIME},
-            if_exists="do_nothing",
+            if_exists=if_exists,
         )
         await RUNTIMES.mda.create(thread_id, for_mda(thread.metadata))
         return thread
 
     async def update(
-        self, thread_id: str, metadata: Mapping[str, JsonValue]
+        self,
+        thread_id: str,
+        metadata: Mapping[str, JsonValue],
+        *,
+        previous: Mapping[str, object] | None = None,
     ) -> IndexedThread | None:
+        from openswe.utils.thread_reads import seed_thread_read
+
         updated = await index.update(thread_id, metadata)
-        if updated is not None and metadata:
-            self.copies.start(updated, metadata)
+        if updated is not None:
+            seed_thread_read(updated)
+            if metadata:
+                if updated.runtime != "mda":
+                    self.copies.start(updated, metadata)
+                else:
+                    mda_patch = for_mda(metadata)
+                    if previous is not None:
+                        mda_patch = {
+                            key: value
+                            for key, value in mda_patch.items()
+                            if previous.get(key) != value
+                        }
+                    if mda_patch:
+                        self.copies.start(updated, mda_patch)
         return updated
 
     async def run_payload(
@@ -256,15 +356,19 @@ class ThreadStore:
         *,
         thread_metadata: Mapping[str, JsonValue],
         graph_id: str,
+        thread: IndexedThread | None = None,
     ) -> dict[str, JsonValue]:
         """``payload`` rewritten for the thread's MDA graph, once its metadata copies landed.
 
         Working out the run can write the thread's metadata, such as its settings, and
         MDA's run create waits only about a second for the thread's row a copy holds.
         """
-        rewritten = await RUNTIMES.mda_runtime.run_payload(
-            thread_id, payload, thread_metadata=thread_metadata, graph_id=graph_id
-        )
+        from openswe.utils.thread_reads import shared_thread_reads
+
+        async with shared_thread_reads(seed=thread):
+            rewritten = await RUNTIMES.mda_runtime.run_payload(
+                thread_id, payload, thread_metadata=thread_metadata, graph_id=graph_id
+            )
         with apm_span("start_run.copies_settled", {"thread_id": thread_id}):
             await self.copies.settled(thread_id)
         return rewritten
@@ -435,7 +539,7 @@ class ThreadStore:
                 continue
             blocks: list[object] = content
             for position, block in enumerate(blocks):
-                if isinstance(block, dict) and isinstance(digest := block.get(BLOB_REF_KEY), str):
+                if isinstance(block, dict) and (digest := self._blob_digest(block)) is not None:
                     offloaded.append((blocks, position, block, digest))
         digests = list(dict.fromkeys(digest for *_, digest in offloaded))
         slots = asyncio.Semaphore(MDA_BLOB_CONNECTIONS)
@@ -453,8 +557,32 @@ class ThreadStore:
         for blocks, position, block, digest in offloaded:
             if (blob := blobs[digest]) is None:
                 continue
-            inlined = {key: value for key, value in block.items() if key != BLOB_REF_KEY}
-            blocks[position] = {**inlined, "base64": base64.b64encode(blob[0]).decode("ascii")}
+            blocks[position] = {
+                **self._without_blob_ref(block),
+                "base64": base64.b64encode(blob[0]).decode("ascii"),
+            }
+
+    @staticmethod
+    def _blob_digest(block: Mapping[str, object]) -> str | None:
+        """The digest an image block MDA offloaded is named by, if it is one."""
+        extras = block.get("extras")
+        digest = (
+            extras.get(BLOB_REF_KEY)
+            if isinstance(extras, dict) and BLOB_REF_KEY in extras
+            else block.get(BLOB_REF_KEY)
+        )
+        return digest if isinstance(digest, str) else None
+
+    @staticmethod
+    def _without_blob_ref(block: Mapping[str, object]) -> dict[str, object]:
+        """``block`` without its digest, dropping ``extras`` once nothing else is in it."""
+        inlined = {key: value for key, value in block.items() if key != BLOB_REF_KEY}
+        if isinstance(extras := inlined.pop("extras", None), dict):
+            if rest := {key: value for key, value in extras.items() if key != BLOB_REF_KEY}:
+                inlined["extras"] = rest
+        elif extras is not None:
+            inlined["extras"] = extras
+        return inlined
 
     async def _blob_to_copy(
         self, thread: IndexedThread, digest: str, unanswered: asyncio.Event
@@ -483,12 +611,61 @@ class ThreadStore:
             return await self.with_latest_run(thread)
         return thread
 
-    async def with_latest_run(self, thread: IndexedThread) -> IndexedThread:
-        """The thread with its latest run's id and status in its metadata, as its runtime reports them.
+    async def trace_project(
+        self,
+        thread_id: str,
+        *,
+        reuse: bool = False,
+        runtime: index.Runtime | None = None,
+    ) -> str:
+        """The project the thread's latest run traced into, as its start recorded it, so
+        links follow a routed thread even after its owner's groups or the routing change.
 
-        A changed run is recorded in the index too. When the runtime can't be read, the
-        thread comes back as the index has it.
+        With ``reuse``, for a best-effort link, an answer read from a run is reused for
+        ``_TRACE_PROJECT_TTL_SECONDS``. Without it, as for writes such as feedback, it is
+        read afresh. A failed read, or a thread with no run yet, is never reused.
         """
+        cached = self._trace_projects.get(thread_id) if reuse else None
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        try:
+            resolved_runtime = runtime
+            if resolved_runtime is None:
+                thread = await self.get(thread_id)
+                resolved_runtime = thread.runtime if thread is not None else None
+            run = (
+                await RUNTIMES.runs_on(resolved_runtime).latest_run(thread_id)
+                if resolved_runtime is not None
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not read the latest trace project", exc_info=True)
+            return self.trace_project_of(None)
+        project = self.trace_project_of(run)
+        if run is None:
+            return project
+        self._remember_trace_project(thread_id, project)
+        return project
+
+    def _remember_trace_project(self, thread_id: str, project: str) -> None:
+        self._trace_projects.pop(thread_id, None)
+        if len(self._trace_projects) >= _TRACE_PROJECT_CACHE_SIZE:
+            del self._trace_projects[next(iter(self._trace_projects))]
+        self._trace_projects[thread_id] = (time.monotonic() + _TRACE_PROJECT_TTL_SECONDS, project)
+
+    @staticmethod
+    def trace_project_of(run: MdaRun | None) -> str:
+        from openswe.utils.tracing import default_trace_project
+
+        project = run.metadata.get(TRACE_PROJECT_KEY) if run is not None else None
+        return project if isinstance(project, str) and project else default_trace_project()
+
+    async def with_latest_run(self, thread: IndexedThread) -> IndexedThread:
+        refreshed, _ = await self.read_latest_run(thread)
+        return refreshed
+
+    async def read_latest_run(self, thread: IndexedThread) -> tuple[IndexedThread, MdaRun | None]:
+        """Read the latest run and record its id and status in the thread index."""
         try:
             run = await RUNTIMES.runs_on(thread.runtime).latest_run(thread.thread_id)
         except Exception:
@@ -497,15 +674,16 @@ class ThreadStore:
                 extra={"thread_id": thread.thread_id},
                 exc_info=True,
             )
-            return thread
+            return thread, None
         if run is None:
-            return thread
+            return thread, None
+        self._remember_trace_project(thread.thread_id, self.trace_project_of(run))
         latest: dict[str, JsonValue] = {
             "latest_run_id": run.run_id,
             "latest_run_status": run.status,
         }
         if all(thread.metadata.get(key) == value for key, value in latest.items()):
-            return thread
+            return thread, run
         try:
             await self.update(thread.thread_id, latest)
         except Exception:
@@ -515,7 +693,7 @@ class ThreadStore:
                 extra={"thread_id": thread.thread_id},
                 exc_info=True,
             )
-        return thread.model_copy(update={"metadata": {**thread.metadata, **latest}})
+        return thread.model_copy(update={"metadata": {**thread.metadata, **latest}}), run
 
     async def command(self, thread_id: str, body: bytes) -> CommandReply:
         """Answer one of protocol v2's other commands as the thread's runtime does: neither
@@ -541,10 +719,18 @@ class ThreadStore:
         refusal = channel_write_refusal(thread) if thread is not None else None
         if refusal is not None and method not in READ_COMMANDS:
             return CommandReply.json(409, {"detail": refusal})
+        write = ChannelWrite()
         if thread is not None and thread.runtime == "mda":
             mda = RUNTIMES.mda_runtime
             if refusal is None:
-                await mda.ensure_remote_thread(thread_id)
+                try:
+                    await mda.ensure_remote_thread(thread_id)
+                    write = await mda.backend_write(thread_id, metadata=thread.metadata)
+                except ChannelThreadError:
+                    logger.warning(
+                        "Can't write a thread on MDA", extra={"thread_id": thread_id}, exc_info=True
+                    )
+                    return CommandReply.json(503, {"detail": "The thread can't be written on MDA"})
             # A channel's thread: read as Studio reads it.
             http = mda.read_http if refusal is not None else mda.http
         else:
@@ -553,7 +739,7 @@ class ThreadStore:
             response = await http.post(
                 f"/threads/{thread_id}/commands",
                 content=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **write.headers},
             )
         return CommandReply(
             response.status_code, response.content, response.headers.get("content-type")
@@ -580,8 +766,8 @@ class ThreadStore:
     ) -> str:
         """Start ``start`` on the thread's runtime, and return its run's id.
 
-        ``user_id`` is the Open SWE user who sent it, which a run on a channel's thread
-        acts as; without one it is the channel's own, for no person. ``trace_headers`` name
+        ``user_id`` is the Open SWE user who sent it, which a run on a channel's thread or
+        a tenant-scoped one acts as; without one it is for no person. ``trace_headers`` name
         a LangSmith trace the run nests in. A run that can't start raises
         :class:`RunRefused`.
         """
@@ -598,27 +784,26 @@ class ThreadStore:
             raise RunRefused(410, READ_ONLY)
         if thread.on_a_mac:
             thread = await self.move_off_mac(thread)
-        write = ChannelWrite()
-        if (refusal := channel_write_refusal(thread)) is not None:
-            # A run on a channel's thread: as its sender, in its conversation.
-            try:
-                write = await RUNTIMES.mda_runtime.channel_write(thread_id, user_id=user_id)
-            except ChannelThreadError, httpx2.HTTPError:
-                logger.warning(
-                    "Can't act on an MDA channel's thread",
-                    extra={"thread_id": thread_id},
-                    exc_info=True,
-                )
-                # Protocol v2 refused a start with its error, and an answer with a status.
-                code = None if start.command is not None else "invalid_argument"
-                raise RunRefused(409, refusal, code=code) from None
         mda = RUNTIMES.mda_runtime
+        # As its sender: in a channel's conversation, or in the thread's tenant.
+        try:
+            write = await mda.write_for(thread_id, thread.metadata, user_id=user_id)
+        except ChannelThreadError, httpx2.HTTPError:
+            logger.warning(
+                "Can't write a thread on MDA", extra={"thread_id": thread_id}, exc_info=True
+            )
+            # Protocol v2 refused a start with its error, and an answer with a status.
+            code = None if start.command is not None else "invalid_argument"
+            if (refusal := channel_write_refusal(thread)) is not None:
+                raise RunRefused(409, refusal, code=code) from None
+            raise RunRefused(503, "the thread can't be written on MDA", code=code) from None
         starting_ms = now_ms()
         run = await self.run_payload(
             thread_id,
             mda.run_body(thread_id, start, write=write),
             thread_metadata=thread.metadata,
             graph_id=mda_graph_for(thread.metadata),
+            thread=thread,
         )
         run_id = await mda.create_run(
             thread_id,
@@ -627,8 +812,15 @@ class ThreadStore:
             write=write,
             trace_headers=trace_headers,
         )
+        post_metadata = _POST_RUN_METADATA.get()
         try:
-            await index.set_status(thread_id, "busy")
+            await index.set_status(
+                thread_id,
+                "busy",
+                metadata=post_metadata.build(run_id) if post_metadata is not None else None,
+            )
+            if post_metadata is not None:
+                post_metadata.applied = True
         except Exception:
             # The run exists; its completion webhook and the reconcile job settle the status.
             logger.warning(

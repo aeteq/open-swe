@@ -10,6 +10,7 @@ or why it starts nothing. Sign-in prompts are ephemeral replies visible only to 
 ``plan_slack_click`` does the same for a click on the agent's buttons.
 """
 
+import asyncio
 import json
 import logging
 from datetime import timedelta
@@ -61,7 +62,7 @@ from openswe.slack.payloads import SlackChannelContext, SlackEventEnvelope, Slac
 from openswe.slack.records import lookup_slack_thread_id
 from openswe.slack.request import SlackRequest
 from openswe.slack.retry import SlackRetry
-from openswe.slack.run_timing import TRIGGER_KEY, SlackRunTimeline
+from openswe.slack.run_timing import QUEUED_KEY, TRIGGER_KEY, SlackRunTimeline
 from openswe.slack.solo_threads import allow_solo_thread_followup, track_explicit_mention
 from openswe.slack.tools.search import SlackSearchGrant
 from openswe.slack.webhook import SlackTurnRead
@@ -69,9 +70,12 @@ from openswe.slack.workflow_approval import PushApprovalRefused, PushApprover
 from openswe.threads import index
 from openswe.threads.router import channel_run_metadata, channel_run_starting
 from openswe.threads.runtimes import RUNTIMES
+from openswe.threads.store import THREADS
 from openswe.threads.workflow_approval import WORKFLOW_PUSH_RETRY_KEY
 from openswe.users import User
 from openswe.users.shared_reads import SharedUserReads
+from openswe.utils.startup_trace import apm_span
+from openswe.utils.thread_reads import shared_thread_reads
 from openswe.webhooks import common
 
 logger = logging.getLogger(__name__)
@@ -128,7 +132,14 @@ async def slack_message_facts(
         if message.bot_id
         else None
     )
-    listening = not dm and await is_listening_channel(message.channel_id)
+    listening = not dm and (
+        await is_listening_channel(message.channel_id)
+        or (
+            not message.bot_id
+            and message.subtype != "bot_message"
+            and await User.personally_listens_in(message.user_id, message.channel_id)
+        )
+    )
     concierge = dm and await User.concierge_mode_for_slack(message.user_id)
     parsed = ParsedSlackMessage.parse(
         message.text, common.SLACK_BOT_USER_ID, common.SLACK_BOT_USERNAME
@@ -165,7 +176,10 @@ async def slack_message_facts(
         )
     ):
         listening = solo_followup = False
+    from openswe.slack.run_timing import SlackSendTrace
+
     return SlackMessageFacts(
+        send_trace_project=await SlackSendTrace.project_for(message),
         bot_trigger_mode=bot_trigger_mode,
         dm=dm,
         automation_channel=not dm
@@ -201,7 +215,8 @@ async def _conversation(message: SlackMessage, root_ts: str) -> Literal["mda", "
     """Who holds the conversation of the Slack thread at ``root_ts``."""
     if await mda_forwarding.owned_thread(message.channel_id, root_ts) is not None:
         return "mda"
-    if await lookup_slack_thread_id(message.channel_id, root_ts) is not None:
+    bound = await lookup_slack_thread_id(message.channel_id, root_ts)
+    if bound is not None and (root_ts != CONCIERGE_TS or await THREADS.get(bound) is not None):
         return "backend"
     # A conversation that moved to another Slack thread took its thread along, and MDA
     # handed it to that Slack thread, so this one starts on the backend again.
@@ -221,7 +236,11 @@ async def start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTurn
     again under the same ``webhook-id`` gets the run built again, but no decline it
     answered already.
     """
-    async with service.SlackAuthorization.shared(), SharedUserReads.scope():
+    async with (
+        service.SlackAuthorization.shared(),
+        SharedUserReads.scope(),
+        index.SHARED_READS.scope(),
+    ):
         return await _start_slack_turn(call, turn)
 
 
@@ -267,64 +286,78 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
             explicit_mention=turn.explicit_mention,
         ):
             return SlackTurnStarted()
-    if turn.action_token:
-        # Kept before the claim: the event that starts the turn may be the one without it.
-        await SlackSearchGrant.keep(turn.channel_id, turn.message_ts, turn.action_token)
-    # An edit keeps its message's timestamp, and a message may be edited more than once.
-    if turn.kind != "edit" and not await _claim_once(
-        (_TURN_SCOPE, _TURN_TTL),
-        _TURN_CALL_SCOPE,
-        f"{turn.channel_id}:{turn.message_ts}",
-        webhook_id,
-    ):
+    tags = {"slack.turn_kind": turn.kind}
+    with apm_span("slack_turn.claim", tags):
+        if turn.action_token:
+            # Kept before the claim: the event that starts the turn may be the one without it.
+            await SlackSearchGrant.keep(turn.channel_id, turn.message_ts, turn.action_token)
+        # An edit keeps its message's timestamp, and a message may be edited more than once.
+        claimed = turn.kind == "edit" or await _claim_once(
+            (_TURN_SCOPE, _TURN_TTL),
+            _TURN_CALL_SCOPE,
+            f"{turn.channel_id}:{turn.message_ts}",
+            webhook_id,
+        )
+    if not claimed:
         _no_run("another event of this message started its turn", **fields)
         return SlackTurnStarted()
     key_ts = CONCIERGE_TS if turn.concierge else turn.thread_ts
-    owned = await mda_forwarding.owned_thread(turn.channel_id, key_ts)
-    channel_context = await common.resolve_slack_channel_context(
-        turn.channel_id,
-        use_cache=(
-            owned is not None
-            or turn.kind != "turn"
-            or turn.concierge
-            or turn.channel_id.startswith("D")
-        ),
-    )
-    declined = await _account_gate(turn, webhook_id, fields, channel_context)
+    with apm_span("slack_turn.lookup", tags):
+        # A person's sign-in check (their record, LangSmith credential and GitHub record)
+        # is the slowest read here, so it runs alongside finding who holds the thread.
+        if turn.bot_id:
+            owned, needed = await mda_forwarding.owned_thread(turn.channel_id, key_ts), None
+        else:
+            owned, needed = await asyncio.gather(
+                mda_forwarding.owned_thread(turn.channel_id, key_ts),
+                service.account_link_needed(turn.user_id),
+            )
+        channel_context = await common.resolve_slack_channel_context(
+            turn.channel_id,
+            use_cache=(
+                owned is not None
+                or turn.kind != "turn"
+                or turn.concierge
+                or turn.channel_id.startswith("D")
+            ),
+        )
+    with apm_span("slack_turn.account_gate", tags):
+        declined = await _account_gate(turn, needed, webhook_id, fields, channel_context)
     if declined is not None:
         return declined
-    owner_login = None if turn.bot_id else await service.slack_login(turn.user_id)
     parsed = ParsedSlackMessage.parse(
         turn.text, common.SLACK_BOT_USER_ID, common.SLACK_BOT_USERNAME
     )
-    branch_of = ""
-    if turn.kind in {"by_the_way", "web"}:
-        # On a thread of its own, whoever holds the Slack thread it was asked in. It starts
-        # with what the conversation's thread holds when this channel may read it, or is
-        # seeded from the Slack thread.
-        if await _branches(owned, turn, owner_login):
-            branch_of = str(owned)
-        conversation = mda_forwarding.side_thread_id(turn.channel_id, turn.message_ts)
-        await mda_forwarding.claim_side(conversation, owner_login=owner_login)
-    elif owned is not None:
-        conversation = owned
-    elif turn.kind == "breakout":
-        # Opens its own Slack thread, seeded from this one, whoever holds it.
-        try:
-            conversation = await common.resolve_slack_thread_id(turn.channel_id, key_ts)
-        except SlackThreadMappingError as exc:
-            raise HTTPException(
-                status_code=409, detail="The Slack thread belongs to another thread"
-            ) from exc
-    elif turn.kind in {"move", "edit"}:
-        # Only a conversation this channel holds moves, or takes an edit, through MDA.
-        _no_run(f"{turn.kind} outside an MDA conversation", **fields)
-        return SlackTurnStarted()
-    else:
-        conversation = await _claim(turn, owner_login, channel_context)
-    if turn.concierge:
-        # Each Slack thread of a concierge DM joins the DM's one conversation.
-        await mda_forwarding.join_concierge(turn.channel_id, turn.thread_ts, conversation)
+    with apm_span("slack_turn.conversation", tags):
+        owner_login = None if turn.bot_id else await service.slack_login(turn.user_id)
+        branch_of = ""
+        if turn.kind in {"by_the_way", "web"}:
+            # On a thread of its own, whoever holds the Slack thread it was asked in. It
+            # starts with what the conversation's thread holds when this channel may read
+            # it, or is seeded from the Slack thread.
+            if await _branches(owned, turn, owner_login):
+                branch_of = str(owned)
+            conversation = mda_forwarding.side_thread_id(turn.channel_id, turn.message_ts)
+            await mda_forwarding.claim_side(conversation, owner_login=owner_login)
+        elif owned is not None:
+            conversation = owned
+        elif turn.kind == "breakout":
+            # Opens its own Slack thread, seeded from this one, whoever holds it.
+            try:
+                conversation = await common.resolve_slack_thread_id(turn.channel_id, key_ts)
+            except SlackThreadMappingError as exc:
+                raise HTTPException(
+                    status_code=409, detail="The Slack thread belongs to another thread"
+                ) from exc
+        elif turn.kind in {"move", "edit"}:
+            # Only a conversation this channel holds moves, or takes an edit, through MDA.
+            _no_run(f"{turn.kind} outside an MDA conversation", **fields)
+            return SlackTurnStarted()
+        else:
+            conversation = await _claim(turn, owner_login, channel_context)
+        if turn.concierge:
+            # Each Slack thread of a concierge DM joins the DM's one conversation.
+            await mda_forwarding.join_concierge(turn.channel_id, turn.thread_ts, conversation)
     request = SlackRequest(
         channel_id=turn.channel_id,
         channel_context=channel_context,
@@ -353,17 +386,18 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
         triggering_bot_id=turn.bot_id,
         triggering_bot_app_id=turn.bot_app_id if turn.bot_id else "",
     )
-    repo = (
-        None
-        if turn.kind == "by_the_way"
-        else await common.get_slack_repo_config(
-            turn.channel_id,
-            key_ts,
-            slack_user_id=turn.user_id,
-            channel_context=channel_context,
-            thread_id=conversation,
+    with apm_span("slack_turn.repo", tags):
+        repo = (
+            None
+            if turn.kind == "by_the_way"
+            else await common.get_slack_repo_config(
+                turn.channel_id,
+                key_ts,
+                slack_user_id=turn.user_id,
+                channel_context=channel_context,
+                thread_id=conversation,
+            )
         )
-    )
     read: SlackTurnRead | None = None
     slack_thread: SlackRunThread | None = None
     match turn.kind:
@@ -417,7 +451,8 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
             )
     run_thread = request.thread_id or conversation
     try:
-        start = await _prepare_run(run_thread, request, repo, read=read)
+        with apm_span("slack_turn.prepare_run", tags):
+            start = await _prepare_run(run_thread, request, repo, read=read)
     except Exception as exc:  # noqa: BLE001 - the person hears about it instead
         await service.notify_slack_processing_error(request, repo.repo if repo else None, exc)
         _no_run("building the run failed", **fields)
@@ -441,14 +476,15 @@ async def _start_slack_turn(call: ChannelCall, turn: StartSlackTurn) -> SlackTur
 
 async def _account_gate(
     turn: StartSlackTurn,
+    needed: service.AccountLinkNeeded | None,
     webhook_id: str,
     fields: dict[str, str],
     channel_context: SlackChannelContext,
 ) -> SlackTurnStarted | None:
-    """Gate account-required turns before claiming; public Ask questions need no signed-in person."""
-    if turn.bot_id:
-        return None
-    needed = await service.account_link_needed(turn.user_id)
+    """Gate account-required turns before claiming; public Ask questions need no signed-in person.
+
+    ``needed`` is why the sender can't run, if they can't: ``None`` for a bot.
+    """
     if needed is None:
         return None
     if (
@@ -815,39 +851,49 @@ async def _prepare_run(
     if request.by_the_way is not None:
         prepared = await _prepare_by_the_way(request)
     else:
-        prepared, prompt = await service.prepare_slack_channel_run(request, repo, read=read)
+        with apm_span("slack_turn.prepare_run.channel_run", {}):
+            prepared, prompt = await service.prepare_slack_channel_run(request, repo, read=read)
     if prepared is None:
         return SlackTurnStarted()
     SlackRunTimeline.count_message()
     if request.move_thread:
         _mark_move(prepared.input, request.move_channel_id)
 
-    run_config = await prepare_durable_run(
-        "agent",
-        {"configurable": prepared.configurable},
-        {
-            **common.AGENT_VERSION_METADATA,
-            CHANNEL_METADATA_KEY: mda_forwarding.CHANNEL,
-            "slack_trigger_ts": prepared.trigger_ts,
-            TRIGGER_KEY: SlackRunTimeline.trigger_of(prepared.input),
-            "slack_concierge_message_ts": prepared.concierge_message_ts,
-            **(metadata or {}),
-        },
-        source="slack",
-        origin=request.origin,
-    )
-    indexed = await index.get(thread_id)
-    rewritten = await RUNTIMES.mda_runtime.run_payload(
-        thread_id,
-        {
-            "assistant_id": "agent",
-            "input": cast(JsonValue, prepared.input),
-            "config": cast(JsonValue, run_config),
-            # So the attribution the run's hooks read rides in its run token.
-            "metadata": cast(JsonValue, run_config["metadata"]),
-        },
-        thread_metadata=indexed.metadata if indexed else {},
-    )
+    # The run's attribution reads only its person, so the thread, whose metadata the
+    # channel run just wrote, is read alongside it; building the run reuses that read.
+    with apm_span("slack_turn.prepare_run.config", {}):
+        run_config, indexed = await asyncio.gather(
+            prepare_durable_run(
+                "agent",
+                {"configurable": prepared.configurable},
+                {
+                    **common.AGENT_VERSION_METADATA,
+                    CHANNEL_METADATA_KEY: mda_forwarding.CHANNEL,
+                    "slack_trigger_ts": prepared.trigger_ts,
+                    TRIGGER_KEY: SlackRunTimeline.trigger_of(prepared.input),
+                    "slack_concierge_message_ts": prepared.concierge_message_ts,
+                    **(metadata or {}),
+                },
+                source="slack",
+                origin=request.origin,
+            ),
+            index.get(thread_id),
+        )
+    if SlackRunTimeline.queues_behind(interrupts=prepared.interrupts, thread=indexed):
+        run_config["metadata"][QUEUED_KEY] = True
+    with apm_span("slack_turn.prepare_run.payload", {}):
+        async with shared_thread_reads(seed=indexed):
+            rewritten = await RUNTIMES.mda_runtime.run_payload(
+                thread_id,
+                {
+                    "assistant_id": "agent",
+                    "input": cast(JsonValue, prepared.input),
+                    "config": cast(JsonValue, run_config),
+                    # So the attribution the run's hooks read rides in its run token.
+                    "metadata": cast(JsonValue, run_config["metadata"]),
+                },
+                thread_metadata=indexed.metadata if indexed else {},
+            )
     run = SlackTurnRun(
         input=cast(dict[str, JsonValue], prepared.input),
         context=cast(dict[str, JsonValue], rewritten["context"]),

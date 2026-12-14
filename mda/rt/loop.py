@@ -67,6 +67,8 @@ from rt.backend import (
     harness_message,
     run_call,
 )
+from rt.background_notices import RECORD_TOOLS, SENDER, BackgroundNotice
+from rt.input_messages import input_message_text
 from rt.routing import Route, RouteClassifier
 from rt.tools import STATE_KEY, run_id
 
@@ -80,8 +82,16 @@ _SHADOWED: Final = "jev_shadowed"
 _json_dicts = TypeAdapter(list[dict[str, JsonValue]])
 # Starts the id of each message that tells the model its role in the thread's task.
 _ROLE: Final = "task-role:"
+# What only a task message carries: the fence around another task thread's words, and
+# the display metadata repeating them.
+_TASK_CONTENT_MARKERS: Final = ("untrusted-worker-output", "untrusted-task-message", "task_event=")
+# What only a role told in full names: the fence for a worker's words.
+_TOLD_IN_FULL: Final = "<untrusted-worker-output>"
 # Starts the id of the message holding what the backend worked out for this run.
 _RUN_CONTEXT: Final = "run-context:"
+# The trace key for why Robin ended a run. Not ``end_reason``: the SDK's turn tracer
+# writes that one as the root run ends, over anything set before.
+_END_REASON: Final = "robin_end_reason"
 # How a run that ended on the runtime's own answer ended, by that answer's kind.
 _END_REASONS: Final = {
     "model_access": "model_access",
@@ -224,12 +234,26 @@ class _Turn:
             for tool_call in message.tool_calls
         ]
 
+    def call_batches(self) -> list[list[Mapping[str, object]]]:
+        return [
+            list(message.tool_calls)
+            for message in self.messages
+            if isinstance(message, AIMessage) and message.tool_calls
+        ]
+
     def succeeded(self, call_ids: set[str]) -> bool:
         return any(
             isinstance(message, ToolMessage)
             and message.tool_call_id in call_ids
             and not _reported_failure(message)
             for message in self.messages
+        )
+
+    def waiting_for_followup(self, tools: Collection[str]) -> bool:
+        if not tools:
+            return False
+        return self.succeeded(
+            {str(call.get("id")) for call in self.calls() if call.get("name") in tools}
         )
 
     def results(self) -> list[ToolMessage]:
@@ -280,10 +304,25 @@ class RunLoop:
         held = _held(state)
         if self._stops(held) or self._awaits_client(state):
             return BeforeModel(jump_to="end")
-        update: dict[str, JsonValue] = {}
-        context = self._task_context(held)
         messages = _messages(state)
+        reply = self.rules.reply
+        if reply is not None and _Turn(messages, self._guards).waiting_for_followup(
+            reply.wait_for_followup
+        ):
+            return BeforeModel(jump_to="end")
+        if seen := self._seen_notices(messages):
+            task_ids: list[JsonValue] = [notice.task_id for notice in seen]
+            self._backend.run.trace.update(
+                {_END_REASON: "background_notices_seen", "seen_background_tasks": task_ids}
+            )
+            logger.info(
+                "Ended a run whose background notices the agent already read",
+                extra={"task_ids": task_ids},
+            )
+            return BeforeModel(jump_to="end")
+        update: dict[str, JsonValue] = {}
         visible = visible_messages(state)
+        context = self._task_context(held, messages, latest_with_id(visible, _ROLE))
         guidance = self._guidance.get(self._backend.run)
         visible_guidance = guidance.latest(visible)
         added: list[BaseMessage] = [
@@ -332,6 +371,8 @@ class RunLoop:
         ):
             self._backend.run.route = kept
         current = {**held, **update}
+        requested = current.get("requested_model")
+        self._backend.run.requested = isinstance(requested, str) and bool(requested)
         model = (
             None
             if self._models is None
@@ -368,18 +409,98 @@ class RunLoop:
                 return True
         return False
 
-    def _task_context(self, held: Mapping[str, object]) -> TaskContext:
-        """The thread's role and task: the catalog's, or the task it joined since."""
+    @staticmethod
+    def _seen_notices(messages: Sequence[AnyMessage]) -> list[BackgroundNotice]:
+        """The background-command completion notices the model has yet to answer, when
+        they are all it has to answer and it already read each command's status record in
+        the same final state, then answered; empty otherwise.
+
+        Everything since the model's last real answer counts as unanswered: an AI message
+        the runtime wrote itself, such as a failure reply, the step-limit marker or a
+        Slack move's notice, answers nothing, so a notice before it was never shown to a
+        model. A real answer is one a model call produced, which carries its usage; with
+        none, nothing is skipped. The record must be in a tool result before that answer:
+        one a run never got to answer, as when it was stopped or its model failed, was
+        never read.
+        """
+        answered = max(
+            (
+                index
+                for index, message in enumerate(messages)
+                if isinstance(message, AIMessage)
+                and message.usage_metadata
+                and not is_model_failure_reply(message)
+                and _LIMIT_MARKER not in content_text(message.content)
+            ),
+            default=-1,
+        )
+        if answered < 0:
+            return []
+        notices: list[BackgroundNotice] = []
+        for message in messages[answered + 1 :]:
+            provenance = Provenance.of(message)
+            if provenance is not None and provenance.kind == "context":
+                continue
+            # A reply, a tool result or the runtime's own AI message is no notice.
+            if provenance is None or provenance.kind != "system" or provenance.sender != SENDER:
+                return []
+            body = input_message_text(message.content)
+            notice = None if body is None else BackgroundNotice.parse(body)
+            if notice is None:
+                return []
+            notices.append(notice)
+        if not notices:
+            return []
+        read = [
+            content_text(message.content)
+            for message in messages[:answered]
+            if isinstance(message, ToolMessage)
+            and message.name in RECORD_TOOLS
+            and message.status != "error"
+        ]
+        if all(any(notice.shown_in(text) for text in read) for notice in notices):
+            return notices
+        return []
+
+    def _task_context(
+        self, held: Mapping[str, object], messages: Sequence[AnyMessage], told: str | None
+    ) -> TaskContext:
+        """The thread's role and task: the catalog's, or the task it joined since.
+
+        A thread planned outside any task is told its role in full, with the rules for
+        content from other task threads, once it joins one or a task's message reaches it.
+        One the model already sees told in full (``told``) keeps that role rather than have
+        the shorter one added beside it.
+        """
         context = self.rules.task_context or TaskContext()
+        update: dict[str, str] = {}
         joined = held.get(JOINED_TASK_CONTEXT)
         if isinstance(joined, str) and joined:
-            return context.model_copy(update={"message": joined})
-        return context
+            update["message"] = joined
+        if context.joined_instructions:
+            if update or any(self._from_task(message) for message in messages):
+                update["instructions"] = context.joined_instructions
+            elif told is not None and _TOLD_IN_FULL in told:
+                update["instructions"] = told
+        return context.model_copy(update=update) if update else context
+
+    @staticmethod
+    def _from_task(message: AnyMessage) -> bool:
+        """Whether ``message`` is a system input delivering what another task thread wrote.
+        The role this loop adds names the same fences, but as context, never system input."""
+        provenance = Provenance.of(message)
+        if provenance is None or provenance.kind != "system":
+            return False
+        text = content_text(message.content)
+        return any(marker in text for marker in _TASK_CONTENT_MARKERS)
 
     def classify_ahead(self, state: Mapping[str, object]) -> asyncio.Task[Route] | None:
         """Start classifying the turn's route while the run prepares, where the thread's
         held state leaves its route to the classifier or its trace awaits a shadow answer."""
         held = _held(state)
+        rules = self.rules.routing
+        if rules is not None and rules.preclassified_route is not None:
+            return None
         if not (self._classifies(held) or self._shadows(held)):
             return None
         return asyncio.ensure_future(self._classifier.classify(_messages(state)))
@@ -406,7 +527,7 @@ class RunLoop:
         self,
         held: Mapping[str, object],
         messages: Sequence[BaseMessage],
-        classifying: asyncio.Task[Route] | None,
+        classifying: asyncio.Future[Route] | None,
     ) -> dict[str, JsonValue]:
         """The held state the turn's route sets as the run starts, the routed model's id and
         effort with it: the turn's start reports them, and its replies are signed with them.
@@ -416,7 +537,8 @@ class RunLoop:
         """
         shadowed: dict[str, JsonValue] = {}
         if self._shadows(held):
-            # The classification is for the trace alone; the arm routes as it always does.
+            # The classification is for the trace alone; finish in the background if still
+            # in flight so it never blocks the first model call.
             shadowed = await self._shadowed(messages, classifying)
             classifying = None
         try:
@@ -437,11 +559,20 @@ class RunLoop:
         return update
 
     async def _shadowed(
-        self, messages: Sequence[BaseMessage], classifying: asyncio.Task[Route] | None
+        self, messages: Sequence[BaseMessage], classifying: asyncio.Future[Route] | None
     ) -> dict[str, JsonValue]:
         """What the classifier says about the thread's first request, for the trace; the
         run's model is untouched. A failure, no task type from Jev, or a message that asks
         for nothing leaves it for a later turn."""
+        rules = self.rules.routing
+        if rules is not None and rules.preclassified_route is not None:
+            pre = Route(
+                rules.preclassified_route,
+                persist=rules.preclassified_persist,
+                answers=dict(rules.preclassified_answers),
+            )
+            self._backend.run.classified = pre.trace_metadata
+            return {_SHADOWED: True} if pre.task_type not in (None, TaskRoute.NO_TASK) else {}
         try:
             classified = await (classifying or self._classifier.classify(messages))
         except Exception:
@@ -481,6 +612,14 @@ class RunLoop:
             route = "fast"
         elif held.get("model_route_attempted_for") == run_id():
             return None
+        elif rules.preclassified_route is not None:
+            pre = Route(
+                rules.preclassified_route,
+                persist=rules.preclassified_persist,
+                answers=dict(rules.preclassified_answers),
+            )
+            route, persist = pre.route, pre.persist
+            self._backend.run.classified = pre.trace_metadata
         else:
             classified = await (classifying or self._classifier.classify(messages))
             route, persist = classified.route, classified.persist
@@ -577,7 +716,7 @@ class RunLoop:
         if (moved := self.moved_to_web(state)) is not None:
             return PhaseResult(update={**update, **moved})
         turn = _Turn(_messages(state), self._guards)
-        if self._replied(rules, turn):
+        if self._replied(rules, turn, self._backend.run.wakeup_calls):
             return PhaseResult(update={**update, "reply_nudges": 0})
         nudges = held.get("reply_nudges")
         asked = nudges if isinstance(nudges, int) else 0
@@ -599,8 +738,8 @@ class RunLoop:
         await call(self._backend, REPLY_ON_BEHALF, reply)
 
     @staticmethod
-    def _replied(rules: ReplyRules, turn: _Turn) -> bool:
-        """Whether a call this turn answered the person, or said there is nothing to answer."""
+    def _replied(rules: ReplyRules, turn: _Turn, wakeup_calls: Collection[str] = ()) -> bool:
+        """Whether this turn answered the person, said no reply is needed, or yielded to a wakeup."""
         # A result that says a completion reply is owed still needs one: no "no reply".
         owed = any(
             isinstance(payload := _json_payload(result), dict)
@@ -622,7 +761,34 @@ class RunLoop:
                 and args.get("response_type") == "final"
             )
         }
-        return turn.succeeded(call_ids)
+        if turn.succeeded(call_ids):
+            return True
+        return not owed and RunLoop._has_trailing_wakeup(rules, turn, wakeup_calls)
+
+    @staticmethod
+    def _has_trailing_wakeup(rules: ReplyRules, turn: _Turn, wakeup_calls: Collection[str]) -> bool:
+        """Whether the turn's last non-progress tool step scheduled a wakeup."""
+        for batch in reversed(turn.call_batches()):
+            non_progress = [
+                tool_call
+                for tool_call in batch
+                if not (
+                    tool_call.get("name") == rules.tool
+                    and isinstance(args := tool_call.get("args"), Mapping)
+                    and args.get("response_type") == "progress"
+                )
+            ]
+            if not non_progress:
+                continue
+            return any(
+                str(tool_call.get("id")) in wakeup_calls
+                or (
+                    rules.is_wakeup(tool_call.get("name"), tool_call.get("args"))
+                    and turn.succeeded({str(tool_call.get("id"))})
+                )
+                for tool_call in non_progress
+            )
+        return False
 
     def after_agent(self, state: Mapping[str, object]) -> None:
         """Ask for the graph's own end-of-run work, then report the run's end.
@@ -662,7 +828,7 @@ class RunLoop:
         ]
         if failure is not None:
             self._backend.run.trace.update(
-                {"end_reason": _END_REASONS.get(failure, failure), "model_failure": failure}
+                {_END_REASON: _END_REASONS.get(failure, failure), "model_failure": failure}
             )
         ended = RunEnded(
             run_id=current,

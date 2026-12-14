@@ -145,6 +145,7 @@ async def test_github_webhook_plans_issue_automation_for_external_author(
     triage = {
         "id": "00000000-0000-4000-8000-0000000000a1",
         "prompt": "Triage it",
+        "updated_at": "2026-01-01T00:00:00+00:00",
         "triggers": [
             {
                 "kind": "github",
@@ -182,7 +183,12 @@ async def test_github_webhook_plans_issue_automation_for_external_author(
     assert called["event_type"] == "issues"
     assert called["delivery_id"] == "delivery-1"
     assert called["fired"] == [
-        FiredGitHubAutomation(automation_id=triage["id"], event="issues.opened", prompt="Triage it")
+        FiredGitHubAutomation(
+            automation_id=triage["id"],
+            event="issues.opened",
+            prompt="Triage it",
+            revision=triage["updated_at"],
+        )
     ]
     assert called.get("gate_calls", 0) == 0
 
@@ -452,7 +458,7 @@ def test_process_github_review_finding_reply_dispatches_sanitized_reply_body(mon
     monkeypatch.setattr(webhook_common, "list_reviewer_findings", fake_list_findings)
     monkeypatch.setattr(webhook_common, "append_finding_interaction", fake_append_interaction)
     monkeypatch.setattr(webhook_common, "store_current_reviewer_run_id", fake_store_current_run_id)
-    monkeypatch.setattr(webhook_common, "get_client", lambda url: _FakeLangGraphClient())
+    monkeypatch.setattr(webhook_common, "get_client", lambda: _FakeLangGraphClient())
 
     asyncio.run(
         github_webhooks.process_github_review_finding_reply(
@@ -588,7 +594,7 @@ def test_trigger_pr_review_from_ref_creates_reviewer_run(monkeypatch, review_sou
     monkeypatch.setattr(
         webhook_common, "post_review_started_comment", fake_post_review_started_comment
     )
-    monkeypatch.setattr(webhook_common, "get_client", lambda url: _FakeLangGraphClient())
+    monkeypatch.setattr(webhook_common, "get_client", lambda: _FakeLangGraphClient())
 
     result = asyncio.run(
         trigger_re_review("langchain-ai", "open-swe", 1244, "octocat")
@@ -695,6 +701,8 @@ async def test_process_github_pr_review_skips_only_empty_untagged_approvals(
             "body": body or f"_Submitted a review: {state}_",
             "author": "octocat",
             "created_at": "2026-09-28T15:05:34Z",
+            "review_state": state,
+            "url": "https://github.com/langchain-ai/open-swe/pull/3127#pullrequestreview-9",
         }
     ]
     if inline_feedback:
@@ -708,6 +716,7 @@ async def test_process_github_pr_review_skips_only_empty_untagged_approvals(
                 "created_at": "2026-09-28T15:05:30Z",
                 "path": "agent/server.py",
                 "line": 42,
+                "url": "https://github.com/langchain-ai/open-swe/pull/3127#discussion_r10",
             }
         )
     fetch_comments = AsyncMock(return_value=comments)
@@ -774,6 +783,17 @@ async def test_process_github_pr_review_skips_only_empty_untagged_approvals(
             succeed.assert_awaited_once_with(thread_id)
         if channel_owned:
             channel.adopt.assert_awaited_once()
+        contents = [str(m["content"]) for m in dispatch.call_args.kwargs["input"]["messages"]]
+        review = next(c for c in contents if 'comment_type="review"' in c)
+        assert f'review_state="{state}"' in review
+        assert (
+            'url="https://github.com/langchain-ai/open-swe/pull/3127#pullrequestreview-9"' in review
+        )
+        if inline_feedback:
+            inline = next(c for c in contents if 'comment_type="review_comment"' in c)
+            assert 'review_id="9"' in inline
+            assert 'comment_id="10"' in inline
+            assert "review_state" not in inline
     else:
         react.assert_not_awaited()
         dispatch.assert_not_awaited()

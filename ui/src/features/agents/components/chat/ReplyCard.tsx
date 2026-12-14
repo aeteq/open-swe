@@ -81,6 +81,7 @@ const HEADER_LABELS: Record<ReplyKind, Record<Delivery, string>> = {
   notion: {
     pending: "Commenting on Notion…",
     failed: "Failed to comment on Notion",
+    stopped: "Run stopped, Notion comment not confirmed",
     delivered: "Commented on Notion",
   },
   slack: {

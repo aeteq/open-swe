@@ -42,12 +42,20 @@ _ENTRY_POINTS = {
     "scheduled": EntryPoint.SCHEDULED,
     "api": EntryPoint.API,
     "linear": EntryPoint.LINEAR,
+    # routing.channel_rules.KICKOFF_SOURCE: the run Robin starts when it joins an incident
+    # channel. It has no user, so it adds cost and runs here but never active people.
+    "incidents_agent": EntryPoint.SLACK,
     "notion": EntryPoint.NOTION,
 }
 
 
 def entry_point(source: str | None) -> EntryPoint:
-    return _ENTRY_POINTS.get(str(source or "").lower(), EntryPoint.UNKNOWN)
+    key = str(source or "").lower()
+    # A PR event's run (``github_push``, ``github_review_reply``, ...) started on GitHub,
+    # as RunOrigin.resolve already reads it.
+    if key.startswith("github_"):
+        return EntryPoint.GITHUB
+    return _ENTRY_POINTS.get(key, EntryPoint.UNKNOWN)
 
 
 async def enqueue_event(

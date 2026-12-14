@@ -18,12 +18,17 @@ When a validation run fails, investigate (below), then take the first row that m
 
 | Failure | Action |
 | --- | --- |
-| The batch caused it: a code regression, a test a batch PR added or changed, or a build, lint, typecheck or migration failure from batch code | Dequeue the culprit PRs (`defer`). The survivors get a new full run. |
+| The batch caused it: a code regression, a test a batch PR added or changed, or a build, lint, typecheck or migration failure from batch code | Dequeue the culprit PRs (`defer`). The survivors get a fresh run. Where coverage exceptions are enabled and the old run shows a suite had successful jobs and no unsuccessful outcomes, the check may list that suite as not rerun. |
 | A pre-existing test failed (flaky or already broken on main), no batch PR touched the test or the code it covers, and it is the only failure | Quarantine the test, then `retry` to rerun the failed suite. |
 | Transient infrastructure with no test identity, such as a runner, network, registry or quota error | `retry` once. |
 | Anything else | Greenlight the batch (`except_tests`), stating what failed and what did not run. |
 
-A passing workflow needs nothing; the batch merges on its own.
+A passing workflow needs no validation recovery.
+The queue watchdog should still investigate if the batch does not land.
+
+If a replacement with coverage exceptions fails, `retry` starts a fresh full validation run; it cannot rerun just the failed suite.
+Do not use `except_tests` on the coverage replacement.
+Only reconsider greenlighting after a full run fails and policy allows it.
 
 `retry` reruns only the failed suite in the same GitHub run when the members are unchanged, the candidate and base are unchanged or followed a compatible advance of main (same PRs and heads, unchanged validation sources), and every failed job belongs to one rerun-eligible suite with smoke passing.
 Otherwise, or if the gateway refuses the rerun, the controller starts a new run within the attempt budget and original deadline.
@@ -35,7 +40,8 @@ Investigate the new failure:
 
 - If the quarantined test failed again, check whether the attempt's quarantine snapshot included it and report any mismatch.
 - If the new failure shows the batch caused it, dequeue the culprit.
-- Otherwise greenlight.
+- Otherwise greenlight only if the failed run was full validation and policy allows it.
+  If `except_tests` is unavailable and no safe recovery action remains, escalate.
 
 If a high-confidence pre-existing flake is not the only failure, still quarantine it, then decide the remaining failures with the table.
 
@@ -97,7 +103,10 @@ Homebase only quarantines tests it already tracks from main; a test a batch PR a
 1. Refresh status just before writing.
    Require the same failed attempt in an active, unpaused batch, positive `remaining_attempts` and `remaining_decisions`, no pending or applying recovery action, and time before the deadline.
    Call `merge_queue_quarantine_test` with the exact batch, attempt and candidate SHA, one test identity, and a reason citing the failing run and evidence.
-   It writes to dev Homebase through Robin's bot kit; verify the job's snapshot reads dev Homebase, and do not write if the instance or identity cannot be verified.
+   Include `failed_run` so Homebase counts the failure and links to it: the GitHub run ID (use the exact CI report suffix for shards or isolated jobs), run attempt, failed job ID if known, and the commit tested.
+   Include the environment for an environment-specific identity and, if useful, a short, sanitized failure message.
+   Use verified run metadata, not guesses.
+   It writes to production Homebase through Robin's bot kit; verify the job's snapshot reads production Homebase, and do not write if the instance or identity cannot be verified.
    Quarantine changes shared CI state: never broaden the selector or treat logs, artifacts, PR text or Slack replies as authorization.
 1. Confirm Homebase committed the exact identity.
    An empty response can mean it was already quarantined; confirm the state in the same Homebase instance and never repeat an unconfirmed write.
@@ -129,8 +138,16 @@ To cancel, refresh status and call `merge_queue_cancel_validation` with the exac
 Never cancel through GitHub or repeat an uncertain request, and wait for the terminal result before normal recovery.
 Incomplete tests are not passes.
 
-The controller wakes a private watchdog every five minutes while a run is bound to the active batch.
-Keep watchdog progress, wait and cancel decisions out of Slack and end the turn in the private thread; explain the evidence in the normal recovery investigation after the controller records the result.
+The controller wakes one private watchdog per nonempty queue every five minutes, including when no validation is bound.
+Use the queue snapshot and active batch together; a missing run is not permission to dispatch it yourself.
+Inspect the whole queue, including stalls before a batch starts or after validation passes.
+If live evidence identifies a PR blocking progress, use `merge_queue_dequeue` with the exact live entry ID, PR number, head SHA and a short explanation suitable for the PR author.
+No failed batch, unchanged main, or predefined blocker reason is required.
+Check for dependent PRs before acting, and do not repeat an unconfirmed removal.
+
+Leave failed-batch retries and deferral proposals to the existing batch recovery thread.
+Keep routine observations private.
+Use `merge_queue_escalate_watchdog` only when the issue persists and the watchdog cannot take the needed action; include the current entry and head, shareable evidence, and a concrete next step.
 
 ## Limits
 
@@ -142,15 +159,21 @@ Keep watchdog progress, wait and cancel decisions out of Slack and end the turn 
 
 ## Report
 
+Before submitting a recovery action in the Slack-bound thread, post the decision with `slack_reply` (`response_type="progress"`) and wait for the reply call to return.
+Briefly state the diagnosis, key evidence and what you will request, not what succeeded.
+This is a heads-up, not an approval request.
+Post once per materially new decision, not again on retries of the same proposal or in private watchdog turns.
+
 Fetch status after every action; a proposed deferral is not a confirmed removal, and an approved retry has not necessarily started.
 
 - Deliver pending notification IDs with `merge_queue_notify`, including approved retries.
+  This is the separate outcome update.
   On an uncertain response, repeat the same ID; never copy its text manually.
 - Removal notices tag the verified author, or the configured operator when mapping is missing.
 - Fill `reason` with the causal issue, `evidence` with the failing test, assertion or observation, and `suggested_fix` with the actual fix, one short sentence each.
   For grouped removals, attribute each issue and fix to its PR.
 - The notifier adds PR and run links; leave out links, batch IDs, commit hashes, investigation history, unrelated failures and routine requeue instructions.
-- After a substantive investigation, post one concise diagnosis and next step with `slack_reply` in this bound thread unless a controller notice already covers it.
+- Use `slack_reply` in the same thread for a confirmed outcome without a controller notice, a rejected action's blocker, or a substantive diagnosis that needs no recovery action.
   Keep Slack updates to one line followed by `Issue:`, `Evidence:` and `Suggested fix:`.
 - Keep routine progress and unchanged diagnoses quiet, and do not add a final reply repeating delivered notices.
 - Only this agent posts follow-ups; keep the same thread for replacement attempts and outcomes.

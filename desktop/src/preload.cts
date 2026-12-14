@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webFrame } = require("electron");
 const desktopCommandIds = new Set([
   "new-thread",
   "show-command-palette",
@@ -8,12 +8,33 @@ const desktopCommandIds = new Set([
   "rename-thread",
 ]);
 
+const localAccessModes = new Set(["ask", "auto", "full"]);
+
 function isDesktopCommandId(value) {
   return typeof value === "string" && desktopCommandIds.has(value);
 }
 
+let pendingThreadFocus: string | undefined;
+let threadFocus: ((href: string) => void) | undefined;
+ipcRenderer.on("desktop:thread-focus", (_event, href: unknown) => {
+  if (typeof href !== "string") return;
+  if (threadFocus) threadFocus(href);
+  else pendingThreadFocus = href;
+});
+
+function isLocalAccessModeState(value) {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof value.enabled === "boolean" &&
+    typeof value.mode === "string" &&
+    localAccessModes.has(value.mode)
+  );
+}
+
 contextBridge.exposeInMainWorld("openSweDesktop", {
   isDesktop: true,
+  supportsWorkspaceRoutes: true,
   getLangSmithAccess: () => ipcRenderer.invoke("desktop:langsmith-access"),
   getBackendUrl: () => ipcRenderer.invoke("desktop:backend-url"),
   onCommand: (callback) => {
@@ -56,16 +77,31 @@ contextBridge.exposeInMainWorld("openSweDesktop", {
     ipcRenderer.invoke("desktop:get-tabs-preference"),
   setDesktopTabsPreference: (enabled: boolean): Promise<void> =>
     ipcRenderer.invoke("desktop:set-tabs-preference", enabled),
+  openThreadWindow: (href: string): Promise<void> =>
+    ipcRenderer.invoke("desktop:open-thread-window", href),
+  focusExistingThread: (href: string): Promise<boolean> =>
+    ipcRenderer.invoke("desktop:focus-existing-thread", href),
+  onThreadFocus: (callback: (href: string) => void) => {
+    threadFocus = callback;
+    if (pendingThreadFocus !== undefined) {
+      const href = pendingThreadFocus;
+      pendingThreadFocus = undefined;
+      callback(href);
+    }
+    return () => {
+      if (threadFocus === callback) threadFocus = undefined;
+    };
+  },
   ...(process.argv.includes("--robin-desktop-tabs") && {
     openThreadTab: (href: string): Promise<void> =>
       ipcRenderer.invoke("desktop:open-thread-tab", href),
-    onShowParentThread: (callback: (pathname: string) => void) => {
-      const listener = (_event, pathname: string) => callback(pathname);
-      ipcRenderer.on("desktop:show-parent-thread", listener);
-      return () =>
-        ipcRenderer.removeListener("desktop:show-parent-thread", listener);
-    },
   }),
+  onShowParentThread: (callback: (pathname: string) => void) => {
+    const listener = (_event, pathname: string) => callback(pathname);
+    ipcRenderer.on("desktop:show-parent-thread", listener);
+    return () =>
+      ipcRenderer.removeListener("desktop:show-parent-thread", listener);
+  },
   getVersion: () => ipcRenderer.invoke("desktop:version"),
   getUpdateState: () => ipcRenderer.invoke("desktop:update-state"),
   installUpdate: () => ipcRenderer.invoke("desktop:install-update"),
@@ -81,6 +117,19 @@ contextBridge.exposeInMainWorld("openSweDesktop", {
   openExternal: (url) => ipcRenderer.invoke("desktop:open-external", url),
   ensureLocalAccessBridge: () =>
     ipcRenderer.invoke("desktop:ensure-local-access-bridge"),
+  getLocalAccessMode: () => ipcRenderer.invoke("desktop:get-local-access-mode"),
+  setLocalAccessModesEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke("desktop:set-local-access-modes-enabled", enabled),
+  setLocalAccessMode: (mode) =>
+    ipcRenderer.invoke("desktop:set-local-access-mode", mode),
+  onLocalAccessModeChanged: (callback) => {
+    const listener = (_event, state) => {
+      if (isLocalAccessModeState(state)) callback(state);
+    };
+    ipcRenderer.on("desktop:local-access-mode-changed", listener);
+    return () =>
+      ipcRenderer.removeListener("desktop:local-access-mode-changed", listener);
+  },
   detectAgentSetups: () => ipcRenderer.invoke("desktop:detect-agent-setups"),
   localAccessGrants: (threadId) =>
     ipcRenderer.invoke("desktop:local-access-grants", threadId),
@@ -120,8 +169,22 @@ ipcRenderer.on("desktop:fullscreen-change", (_event, fullscreen) => {
   document.documentElement.classList.toggle("desktop-fullscreen", fullscreen);
 });
 
-ipcRenderer.on("desktop:tabbed", (_event, tabbed) => {
+let sidebarStripHeight = 0;
+function reserveSidebarStrip() {
+  document.documentElement.style.setProperty(
+    "--desktop-tab-strip-height",
+    `${sidebarStripHeight / webFrame.getZoomFactor()}px`,
+  );
+}
+
+ipcRenderer.on("desktop:tabbed", (_event, tabbed, stripHeight = 0) => {
   document.documentElement.classList.toggle("desktop-tabbed", tabbed === true);
+  document.documentElement.classList.toggle(
+    "desktop-beside-sidebar",
+    !tabbed && stripHeight > 0,
+  );
+  sidebarStripHeight = stripHeight;
+  reserveSidebarStrip();
 });
 
 ipcRenderer.on("desktop:tab-deactivated", () => {
@@ -130,11 +193,11 @@ ipcRenderer.on("desktop:tab-deactivated", () => {
 
 const THEME_TOKENS = [
   "--bg-surface-level-1",
-  "--bg-surface-level-2",
   "--bg-surface-level-2-hover",
+  "--bg-surface-level-4",
   "--text-primary",
-  "--text-secondary",
-  "--border-default",
+  "--text-tertiary",
+  "--border-muted",
   "--radius-md",
   "--font-sans",
 ];
@@ -157,7 +220,7 @@ function reportTheme() {
   tokens["--page-background"] = document.body
     ? hexColor(getComputedStyle(document.body).backgroundColor)
     : "";
-  tokens["--strip-background"] = hexColor(tokens["--bg-surface-level-2"]);
+  tokens["--strip-background"] = hexColor(tokens["--bg-surface-level-1"]);
   const serialized = JSON.stringify(tokens);
   if (serialized === reportedTheme) return;
   reportedTheme = serialized;
@@ -187,6 +250,51 @@ window.addEventListener("DOMContentLoaded", () => {
     reportTheme,
   );
   window.addEventListener("load", reportTheme);
+
+  let sidebar: Element | null = null;
+  let reportedInset: number | undefined;
+  const reportInset = () => {
+    const right = sidebar?.getBoundingClientRect().right ?? 0;
+    const inset = Math.max(0, Math.ceil(right * webFrame.getZoomFactor()));
+    if (inset === reportedInset) return;
+    reportedInset = inset;
+    ipcRenderer.send("desktop:sidebar-inset", inset);
+  };
+  const sidebarSize = new ResizeObserver(reportInset);
+  const observeSidebar = () => {
+    const next = document.querySelector(
+      "[data-sidebar-frame]:has(~ [data-desktop-tab-content])",
+    );
+    if (sidebar === next) return;
+    sidebarSize.disconnect();
+    sidebar = next;
+    if (sidebar) sidebarSize.observe(sidebar);
+    reportInset();
+  };
+  observeSidebar();
+  reportInset();
+  new MutationObserver(observeSidebar).observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["data-sidebar-frame"],
+  });
+  window.addEventListener("resize", () => {
+    reserveSidebarStrip();
+    reportInset();
+  });
+
+  const stripStyle = document.createElement("style");
+  stripStyle.textContent = `
+    :root.desktop-beside-sidebar {
+      --desktop-sidebar-strip-height: var(--desktop-tab-strip-height, 0px);
+    }
+    .desktop-beside-sidebar [data-sidebar-frame] ~ [data-desktop-tab-content] {
+      margin-block-start: var(--desktop-sidebar-strip-height, 0px);
+    }
+  `;
+  document.head.append(stripStyle);
+
   if (process.platform !== "darwin") return;
 
   const style = document.createElement("style");
@@ -206,9 +314,19 @@ window.addEventListener("DOMContentLoaded", () => {
       left: 0;
     }
 
+    .desktop-beside-sidebar [data-desktop-drag-strip] {
+      display: none;
+    }
+
     [data-sidebar-frame] > div:first-child,
     [data-desktop-drag-region] {
       -webkit-app-region: drag;
+    }
+
+    @media (width < 48rem) {
+      [data-sidebar-frame] ~ [data-desktop-tab-content] [data-desktop-drag-region] {
+        -webkit-app-region: no-drag;
+      }
     }
 
     a, button, input, textarea, select, summary, [contenteditable="true"],

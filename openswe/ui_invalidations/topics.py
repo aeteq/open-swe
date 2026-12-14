@@ -168,6 +168,8 @@ class Topic(BaseTopic):
     ANNOUNCEMENTS: ClassVar[Topic]
     """Admin announcements and their delivery progress; admins only."""
 
+    PROFILE: ClassVar[KeyedTopic[str]]
+
     NOTIFICATIONS: ClassVar[KeyedTopic[str]]
 
     GATEWAY_SPEND: ClassVar[KeyedTopic[str]]
@@ -277,7 +279,7 @@ class KeyedTopic[K: str](BaseTopic):
 
 
 class ThreadListsTopic(KeyedTopic[str]):
-    async def activity(self, conn: Connection, metadata: Mapping[str, JsonValue]) -> None:
+    async def activity(self, conn: Connection | None, metadata: Mapping[str, JsonValue]) -> None:
         from openswe.threads.summary import thread_is_private
 
         topics = [] if thread_is_private(metadata) else [self.keyed("public")]
@@ -410,6 +412,7 @@ class RecipientTopic(KeyedTopic[str]):
         return keys & {str(user_id)} if user_id is not None else set()
 
 
+Topic.PROFILE = RecipientTopic("profile")
 Topic.NOTIFICATIONS = RecipientTopic("notifications")
 Topic.GATEWAY_SPEND = RecipientTopic("gateway-spend")
 

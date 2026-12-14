@@ -10,11 +10,12 @@ run in, and what its middleware does around each model call.
 from collections.abc import Mapping
 from typing import ClassVar, Final, Literal, Self
 
-from pydantic import BaseModel, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, model_validator
 
 from runtime_api.connections import ConnectionRef
 from runtime_api.provenance import Provenance
 from runtime_api.sandbox_setup import GitIdentity
+from runtime_api.skills import RunSkills
 
 # The runtime's own tool that finds the run's operations by what they do.
 SEARCH_TOOLS = "search_tools"
@@ -41,9 +42,15 @@ class RunModels(BaseModel):
     routes: dict[str, ModelSpec] = {}
     # What a text-only model's call goes to once the conversation holds an image.
     vision: ModelSpec | None = None
-    # The deployment's fallback model (``LLM_FALLBACK_MODEL_ID``) for a model the runtime
-    # picks itself, such as one a person asked for; None falls back to the other provider.
+    # What a model the runtime picks itself, such as one a person asked for, falls back to
+    # (``runtime_api.models.FallbackModels``): an admin's choice per provider, None for no
+    # fallback, then the deployment's fallback model (``LLM_FALLBACK_MODEL_ID``), then the
+    # other provider's default.
+    fallback_models: dict[str, str | None] = {}
     fallback_model_id: str | None = None
+    # False when a person started the run: a model they ask for in it is their pin, so it
+    # goes without another provider's fallback.
+    requested_falls_back: bool = True
 
 
 class ToolSpec(BaseModel):
@@ -62,6 +69,8 @@ class ToolSpec(BaseModel):
     code_name: str | None = None
     # The backend's grant of this operation to this run, sent with each call of it.
     grant: str | None = None
+    # Opaque identity of the MCP route offered to this run. No URL or credentials.
+    mcp_target: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # How long a call of it may take, when shorter than a tool call's allowance.
     seconds: float | None = None
     # The connections its tool reads its credentials from, which the runtime reads as
@@ -190,6 +199,10 @@ class SandboxSpec(BaseModel):
     bind_after_prepare: bool = False
     # Who commits in the sandbox: the thread's owner, written before the run's first command.
     git_identity: GitIdentity = GitIdentity()
+    # Repositories (``owner/name``) whose image-preloaded checkout MDA fetches and fast-forwards
+    # as it readies a sandbox the run is about to create, before the run's first tool that
+    # may change a checkout. Empty on a sandbox the thread already worked in.
+    refresh_checkouts: list[str] = []
     # Externally created LangSmith sandbox (evals): adopt as-is without setup, proxy writes, or replacement.
     external: bool = False
 
@@ -269,9 +282,21 @@ class ReplyRules(Nudging):
     surface: Literal["slack", "web"] = "web"
     # Other tools whose successful call answers the person.
     replies: list[str] = []
+    # Tools whose successful call hands control to the person until a new turn.
+    wait_for_followup: list[str] = []
+    wakeups: dict[str, str | None] = {}
     # Whom ``nudges`` are sent as.
     nudge_sender: str = ""
     max_nudges: int = 2
+
+    def is_wakeup(self, name: object, args: object) -> bool:
+        """Whether calling ``name`` with ``args`` schedules work that wakes this thread."""
+        if not isinstance(name, str) or name not in self.wakeups:
+            return False
+        action = self.wakeups[name]
+        if action is None:
+            return True
+        return isinstance(args, Mapping) and args.get("action") == action
 
 
 # A route a run's model calls take: the classifier picks one of ``ROUTES``; ``default``
@@ -310,6 +335,10 @@ class RoutingRules(BaseModel):
     # The model each route stands for, which the dashboard shows, and the effort it runs at.
     route_model_ids: dict[str, str] = {}
     route_efforts: dict[str, str | None] = {}
+    # When the backend pre-classified the opening request in parallel with run startup.
+    preclassified_route: str | None = None
+    preclassified_persist: bool = True
+    preclassified_answers: dict[str, str] = {}
 
 
 # Held state: the context of a task the thread joined during the run, after its catalog
@@ -324,6 +353,9 @@ class TaskContext(BaseModel):
     # The thread's role in the task, added to the conversation when it differs from the
     # role the model last saw there.
     instructions: str | None = None
+    # The role in full, rules for task-originated content included, for a thread not yet
+    # in a task: in force once it joins one or a task message reaches it during the run.
+    joined_instructions: str | None = None
     # The task's context, added to the conversation where the model no longer sees it.
     message: str | None = None
 
@@ -403,6 +435,11 @@ class Catalog(BaseModel):
     # The same tools by name alone, as the run's context carries them (``names_only``):
     # the run reads their specs as it starts (``runtime_api.tool_search.TOOL_SPECS``).
     tool_names: list[str] = []
+    # Per-run operation grants, carried beside ``tool_names`` so a cached tool set needs no
+    # round trip to the backend to stamp grants.
+    tool_grants: dict[str, str] = {}
+    # Skill repositories resolved at run start, so MDA mounts them without an extra call.
+    skills: RunSkills | None = None
     # MCP servers the run connects to itself; ``search_tools`` finds only the backend's
     # tools, so theirs are offered to each model call.
     mcp_servers: list[McpServerSpec] = []
@@ -428,6 +465,10 @@ class Catalog(BaseModel):
     files: FilesSpec = FilesSpec()
     # A review's browser; None gives a review none. The coding agent always has its own.
     browser: BrowserSpec | None = None
+    # Whether a review offers the browser's tools and instructions without ``browser``, so
+    # every run of a thread whose apps browse offers the same; only a run with ``browser``
+    # may use them.
+    browser_offered: bool = False
     # Where the Agent Server reports a launched worker's run ending; None launches none.
     worker_webhook: str | None = None
     # The most model calls one run of the graph makes; None leaves it to the runtime.
@@ -443,12 +484,16 @@ class Catalog(BaseModel):
     # catalog leaves out from code, and how the model reads the search.
     search_tools: bool = False
     search_tools_description: str | None = None
+    mcp_pending: bool = False
     # Where the run was asked from, for its memory; None uses no memory.
     memory: MemoryScope | None = None
     # The digest the backend keeps every tool the run may call by, which the run reads
     # once per process to search and resolve them itself (``runtime_api.tool_search``).
     # Every backend names one; a run with none finds nothing.
     tool_set: str | None = None
+    # Pre-computed ``Prepared`` payload when the backend readied the turn during ``start_run``,
+    # eliminating the separate ``/agent-api/prepare`` round trip from MDA.
+    prepared: dict[str, JsonValue] | None = None
 
     def names_only(self) -> Catalog:
         """This catalog as a run's context carries it: its tools by name alone.
@@ -457,7 +502,13 @@ class Catalog(BaseModel):
         the run, so the specs stay with the backend, which the run reads them from.
         """
         return self.model_copy(
-            update={"operations": [], "tool_names": [tool.name for tool in self.operations]}
+            update={
+                "operations": [],
+                "tool_names": [tool.name for tool in self.operations],
+                "tool_grants": {
+                    tool.name: tool.grant for tool in self.operations if tool.grant is not None
+                },
+            }
         )
 
     @property

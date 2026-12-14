@@ -1,5 +1,6 @@
 """Immutable workflow inputs, bound to the suite selected by the controller policy."""
 
+from collections.abc import Mapping
 from typing import Literal, Self
 from uuid import UUID
 
@@ -31,6 +32,9 @@ class ValidationRequest(BaseModel):
     expected_jobs: tuple[str, ...] = ("candidate-smoke",)
     base_sha: SHA | None = Field(default=None, exclude_if=lambda value: value is None)
     dispatch_actor_id: int = Field(gt=0, strict=True)
+    coverage_source_attempt_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def require_suite(self) -> Self:
@@ -39,6 +43,10 @@ class ValidationRequest(BaseModel):
             self.base_sha != self.workflow_sha if self.version == 2 else self.base_sha is not None
         ):
             raise ValueError("Validation suite or batch base does not match the contract")
+        if self.coverage_source_attempt_id is not None and (
+            self.version != 2 or self.coverage_source_attempt_id == self.attempt_id
+        ):
+            raise ValueError("Coverage exceptions require a different service validation attempt")
         return self
 
     @property
@@ -52,3 +60,14 @@ class ValidationDispatch(BaseModel):
     policy_digest: str
     lease_owner: UUID
     fence: int
+
+    @staticmethod
+    def matches_completion(event: str, payload: Mapping[str, object]) -> bool:
+        run = payload.get("workflow_run")
+        return (
+            event == "workflow_run"
+            and payload.get("action") == "completed"
+            and isinstance(run, Mapping)
+            and run.get("event") == "workflow_dispatch"
+            and run.get("path") == f".github/workflows/{WORKFLOW}"
+        )

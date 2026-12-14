@@ -4,8 +4,10 @@ happens when the provider fails it.
 A thread's history is replayed to the provider on every call, and to whichever
 provider routing or the fallback picks, so a block one provider wrote can break
 every later call on another. A provider stall that never raises would park the
-run with nothing for the retry or the fallback to react to; langchain-openai and
-langchain-anthropic's ``stream_chunk_timeout`` ends a stream that sends nothing back.
+run with nothing for the retry or the fallback to react to. langchain-openai and
+langchain-anthropic's ``stream_chunk_timeout`` ends only a stream that sends no events at
+all: any provider event restarts it, even one the integration drops without output. A
+main-agent OpenAI attempt is also cut once its stream stops delivering output.
 Anthropic's prompt cache is marked here too, where the call's real model is known.
 
 A call the provider fails transiently goes again, alternating between the call's
@@ -18,18 +20,24 @@ progress is checkpointed, so the person can start it again.
 
 A provider can also refuse a reply or cut it off at its output limit, both as an
 answer rather than an error, or block the request by policy with an error (OpenAI's
-cybersecurity flag is a 400). A refusal or block goes once to the other provider, then
-ends the run with a reply saying so that keeps what the model wrote; a reply cut off at
+cybersecurity flag is a 400). A refusal or block is not sent to the other provider: the
+person picked this model, so they hear that its provider declined rather than getting
+another model's answer. The run ends with a reply saying so that keeps what the model
+wrote; a reply cut off at
 the output limit is logged, a subagent's says so to the agent that delegated, and a
-main-agent reply cut off without tool calls nudges the model to continue.
+main-agent reply cut off without tool calls nudges the model to continue. A reply the
+provider ended at a tool call it could not complete goes once more to the model, then
+fails the attempt, so the fallback takes the turn or the run ends saying why instead of
+silently.
 """
 
 import asyncio
 import logging
 import random
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from typing import Any, Final
 
@@ -45,23 +53,31 @@ from langchain.agents.middleware.types import (
 )
 from langchain_anthropic import ChatAnthropic
 from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.exceptions import ModelError, ModelRefusalError
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, ToolMessage
 from langchain_fireworks import ChatFireworks
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
 from langgraph.runtime import Runtime
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from runtime_api.gateway_auth import GatewayFailure
 from runtime_api.model_errors import MODEL_FAILURE_REPLY_KEY, classify_exception, exception_fields
-from runtime_api.models import MODEL_CALL_BUDGET
+from runtime_api.models import MODEL_CALL_BUDGET, GatewayModelRoute
 from runtime_api.provenance import Provenance
 
 from rt.backend import harness_message
-from rt.gateway import RUN_GATEWAY
+from rt.gateway import RUN_GATEWAY, GatewaySignInRequired
 from rt.input_messages import Fields
 from rt.message_times import MessageTimesMiddleware
-from rt.model_retries import ModelCallTimeoutError, ModelOutput, ModelRetriesMiddleware
+from rt.model_retries import (
+    ModelCallTimeoutError,
+    ModelOutput,
+    ModelProgress,
+    ModelRetriesMiddleware,
+    watching,
+)
 from rt.models import calls_openai
 from rt.prompts import prompt
 from rt.tracing import MIDDLEWARE_TRACE_POLICY, TurnTrace
@@ -71,10 +87,29 @@ logger = logging.getLogger(__name__)
 # One attempt on one model, its own retries and reasoning included.
 MODEL_CALL_TIMEOUT_SECONDS: Final = 900.0
 # Each main-agent attempt on OpenAI within that. Its replies finish well inside it; one
-# still streaming past it has run away (another model answers the same turn in seconds),
-# and the gateway would end it at ten minutes. Other providers' long replies are real,
-# so their attempts have no deadline of their own.
-OPENAI_ATTEMPT_TIMEOUT_SECONDS: Final = 300.0
+# still streaming past it has run away (the same request, retried, answers in seconds).
+# Its output keeps arriving, so ``stream_chunk_timeout`` never ends it; this does.
+# Other providers' long replies are real, so their attempts have no deadline of their own.
+OPENAI_ATTEMPT_TIMEOUT_SECONDS: Final = 150.0
+# How long such an attempt's stream may go without text, a reasoning summary or a tool
+# call before it is cut, within that deadline. A stream can keep sending events that
+# carry none (Responses ``in_progress``, raw reasoning deltas langchain-openai drops),
+# which keeps ``stream_chunk_timeout`` from firing while nothing reaches the run. A
+# healthy reply streams its reasoning summary, then text or tool calls; the window
+# leaves room for the silent stretches between summary parts at high effort.
+OPENAI_ATTEMPT_NO_OUTPUT_SECONDS: Final = 90.0
+# How long the stream may take from its first chunk to its first output. That chunk is
+# usually Responses ``created``, sent before prefill and hidden reasoning, which on a
+# long thread at high effort can outlast the window between outputs.
+OPENAI_ATTEMPT_FIRST_OUTPUT_SECONDS: Final = 180.0
+# A tool call whose streamed arguments end in this much unbroken whitespace has run away.
+# A JSON string carries a newline as the escape ``\n``, so indented code stays far below
+# it (under 60 in production calls); a model that ended its string early with a bare ``"``
+# streams spaces and tabs between JSON tokens, about 220 a second, until something stops it.
+RUNAWAY_WHITESPACE_CHARS: Final = 1_000
+# How much of a cut tool call's arguments its shape is measured over.
+_ARGS_TAIL_CHARS: Final = 1_000
+_ESCAPED_WHITESPACE: Final = re.compile(r"\\[ntr]")
 # As the in-process graphs': a tool call can outlast the 5m default between model calls.
 PROMPT_CACHE_TTL: Final = "1h"
 # Bindings nest a few deep at most; the bound stops a self-referencing chain.
@@ -91,6 +126,10 @@ _OUTPUT_LIMIT_STOPS: Final[dict[str, frozenset[str]]] = {
     "stop_reason": frozenset({"max_tokens"}),
     "finish_reason": frozenset({"length", "MAX_TOKENS"}),
 }
+_SUBAGENT_MALFORMED_CALL: Final = (
+    "This subagent's reply ended at a tool call the provider could not complete"
+    " ({finish_reason}), so the call never ran"
+)
 _OUTPUT_LIMIT_SOURCE: Final = "output_limit"
 _OUTPUT_LIMIT_SENDER: Final = Provenance.harness(_OUTPUT_LIMIT_SOURCE).sender
 _OUTPUT_LIMIT_CONTINUE: Final = "output-limit-continue:"
@@ -111,9 +150,25 @@ MODEL_OUTAGE_MESSAGE: Final = (
     "the run in a few minutes to continue."
 )
 MODEL_REFUSAL_MESSAGE: Final = (
-    "The model provider blocked {reply}. Asking the same thing again will likely be "
+    "{provider} blocked {reply}. Asking the same thing again will likely be "
     "blocked too: rephrase the request or pick a different model, then retry."
 )
+
+
+def _provider_name(model: object) -> str:
+    """Who to name as having declined a reply."""
+    model = _chat_model(model)
+    if calls_openai(model):
+        name = "OpenAI"
+    elif isinstance(model, ChatAnthropic):
+        name = "Anthropic"
+    elif isinstance(model, ChatFireworks):
+        name = "Fireworks"
+    else:
+        return "The model provider"
+    return f"The model provider ({name})"
+
+
 RETRYABLE_STATUS_CODES: Final = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 _TRANSIENT_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     anthropic.APIConnectionError,
@@ -138,6 +193,19 @@ class _BlockingPolicy(BaseModel):
     name: str
     policy_type: str = ""
 
+    def label(self) -> str:
+        """How the reply names the policy.
+
+        A policy the gateway creates for each person, such as a per-person Robin
+        budget, is named after that person's id, which tells nobody anything, so it
+        goes by its own ID alone.
+        """
+        try:
+            uuid.UUID(self.name)
+        except ValueError:
+            return f"`{self.name}` (ID {self.id})" if self.id else f"`{self.name}`"
+        return f"ID {self.id}" if self.id else "unnamed"
+
 
 class GatewayPolicyBlock(BaseModel):
     """Which gateway spend caps blocked a call, as the gateway's 402 names them."""
@@ -145,12 +213,33 @@ class GatewayPolicyBlock(BaseModel):
     blocking_policies: list[_BlockingPolicy] = []
     limit_windows: list[str] = []
     scopes: list[str] = []
+    # How many policies of any kind blocked the call; ``blocking_policies`` keeps only
+    # the spend caps.
+    blocked_by: int = Field(default=0, exclude=True)
 
     @classmethod
-    def of(
-        cls, exc: anthropic.APIStatusError | openai.APIStatusError, reason: str
-    ) -> GatewayPolicyBlock:
-        header = exc.response.headers.get("x-langsmith-gateway-metadata")
+    def of(cls, exc: BaseException) -> GatewayPolicyBlock | None:
+        """The block a gateway spend-cap 402 anywhere in the error's causes reports.
+
+        Gemini's SDK error wraps it; OpenAI's and Anthropic's are it.
+        """
+        seen: set[int] = set()
+        error: BaseException | None = exc
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            status = getattr(error, "status_code", None)
+            if not isinstance(status, int):
+                status = getattr(error, "code", None)
+            reason = _provider_message(error) if status == 402 else ""
+            if _GATEWAY_POLICY_BLOCK in reason.lower():
+                headers = getattr(getattr(error, "response", None), "headers", None)
+                header = headers.get("x-langsmith-gateway-metadata") if headers else None
+                return cls._read(header if isinstance(header, str) else None, reason)
+            error = error.__cause__ or error.__context__
+        return None
+
+    @classmethod
+    def _read(cls, header: str | None, reason: str) -> GatewayPolicyBlock:
         try:
             block = cls.model_validate_json(header) if header else cls()
         except ValidationError:
@@ -165,17 +254,59 @@ class GatewayPolicyBlock(BaseModel):
                 for name in names.split(",")
                 if name.strip()
             ]
-        return block.model_copy(update={"blocking_policies": spend_caps})
+        return block.model_copy(
+            update={
+                "blocking_policies": spend_caps,
+                "blocked_by": len(block.blocking_policies),
+            }
+        )
 
-    def message(self) -> str:
+    def robin_budget(self) -> bool:
+        """Whether the person's Robin budget alone blocked the call.
+
+        Its per-person policy matches Robin's agent, the person it acts for, and the
+        Auto route header (``X-Gateway-Model-Route: auto``), and may also match the
+        agent's environment. Any other policy blocking too, such as an organization's
+        cap or a model restriction, means picking a model may not get past it, so that
+        is not this case.
+
+        A gateway that names the route-header matcher reports it as ``model_route``;
+        otherwise it is ``custom_header``, as any custom-header matcher is. Then a
+        per-person cap on Robin's ``X-Gateway-Service`` header would look the same, a
+        policy nobody has set up.
+        """
+        scopes = set(self.scopes) - {"agent_environment"}
+        return self.blocked_by == len(self.blocking_policies) == 1 and scopes in (
+            {"agent", "user", "model_route"},
+            {"agent", "user", "custom_header"},
+        )
+
+    def own_limit(self) -> bool:
+        """Whether the gateway reports only user-scoped spend caps."""
+        return bool(self.blocking_policies) and set(self.scopes) == {"user"}
+
+    def message(self, route: GatewayModelRoute) -> str:
+        window = ", ".join(self.limit_windows)
+        if route == "auto" and self.robin_budget():
+            return (
+                "You've reached your Robin budget"
+                + (f" for the {window} window" if window else "")
+                + ", which covers threads on Auto. To keep going now, pick a specific "
+                "model for this thread: that bills your own LangSmith model limit "
+                "instead. Or ask a LangSmith organization admin to raise your Robin "
+                "budget. Sending the same request again will not resolve the limit."
+            )
+        if route == "default" and self.own_limit():
+            return (
+                "You've reached your own LangSmith model limit"
+                + (f" for the {window} window" if window else "")
+                + ", which covers threads where you pick a specific model. To keep "
+                "going now, switch this thread to Auto: that bills your separate Robin "
+                "budget instead. Or ask a LangSmith organization admin to raise your "
+                "limit. Sending the same request again will not resolve the limit."
+            )
         details = (
-            [
-                "policy "
-                + ", ".join(
-                    f"`{p.name}` (ID {p.id})" if p.id else f"`{p.name}`"
-                    for p in self.blocking_policies
-                )
-            ]
+            ["policy " + ", ".join(p.label() for p in self.blocking_policies)]
             if self.blocking_policies
             else []
         )
@@ -324,16 +455,30 @@ def _nested_str(data: dict[str, Any], *keys: str) -> str | None:
     return current if isinstance(current, str) and current else None
 
 
-def model_access_message(exc: BaseException) -> str | None:
-    """What to tell the person when the workspace may not use the call's model."""
+def _provider_message(exc: BaseException) -> str:
+    """The provider's own error message, whichever SDK raised it."""
     if isinstance(exc, (anthropic.APIStatusError, openai.APIStatusError)):
         body = _error_body(exc)
         # Anthropic keeps the {"error": {...}} wrapper in `body`; OpenAI unwraps it.
-        provider_message = (
-            _nested_str(body, "error", "message") or _nested_str(body, "message") or str(exc)
-        )
-        if exc.status_code == 402 and _GATEWAY_POLICY_BLOCK in provider_message.lower():
-            return GatewayPolicyBlock.of(exc, provider_message).message()
+        return _nested_str(body, "error", "message") or _nested_str(body, "message") or str(exc)
+    # Gemini's errors keep it in `message`.
+    message = getattr(exc, "message", None)
+    return message if isinstance(message, str) and message else str(exc)
+
+
+def model_access_message(exc: BaseException, *, route: GatewayModelRoute) -> str | None:
+    """What to tell the person when the workspace may not use the call's model."""
+    # The login lapsed between the call's check and a request's own auth, which raises
+    # inside the provider's client.
+    seen: BaseException | None = exc
+    visited: set[int] = set()
+    while seen is not None and id(seen) not in visited:
+        if isinstance(seen, GatewaySignInRequired):
+            return str(seen)
+        visited.add(id(seen))
+        seen = seen.__cause__ or seen.__context__
+    if (block := GatewayPolicyBlock.of(exc)) is not None:
+        return block.message(route)
     if (failure := GatewayFailure.of(exc)) is not None:
         return failure.access_message
     if isinstance(exc, anthropic.BadRequestError):
@@ -376,8 +521,9 @@ async def call_with_fallback(
     after the first whether it goes to the fallback; a fallback that cannot be built
     leaves the retries to the call's own model. A provider that refuses the workspace
     the model answers with why; any other error that is not transient raises at once.
-    A refused reply or a request the provider blocks by policy goes once to the other
-    model, then answers with what the model wrote and that the provider blocked the rest.
+    A refused reply or a request the provider blocks by policy is not sent to the other
+    model: it answers at once with what the model wrote and that its provider blocked the
+    rest.
     Once the attempts or ``budget`` run out, the outage message answers instead.
     """
     if (unavailable := await RUN_GATEWAY.unavailable()) is not None:
@@ -395,6 +541,7 @@ async def call_with_fallback(
     made = 0
     for attempt in range(len(schedule) + 1):
         output = ModelOutput()
+        attempt_request = request
         delay = 0.0
         if last is not None:
             delay = schedule[attempt - 1]
@@ -408,8 +555,6 @@ async def call_with_fallback(
                     fallback_request = request.override(model=fallback())
                 except Exception:
                     logger.exception("Could not build the fallback model")
-            if fallback_request is None and isinstance(last, ModelRefusalError):
-                break
             on_fallback = attempt % 2 == 1 and fallback_request is not None
             attempt_request = fallback_request if on_fallback and fallback_request else request
             if last is not None:
@@ -421,7 +566,7 @@ async def call_with_fallback(
                 async with asyncio.timeout_at(deadline):
                     return await handler(attempt_request)
         except Exception as exc:
-            if (message := model_access_message(exc)) is not None:
+            if (message := model_access_message(exc, route=await RUN_GATEWAY.route())) is not None:
                 logger.warning(
                     "Model access error surfaced to the person",
                     extra={"model_access_error": {"error_type": type(exc).__name__}},
@@ -437,13 +582,10 @@ async def call_with_fallback(
                     "Model refused the reply",
                     extra={"model_refusal": {"attempt": made, **exception_fields(exc)}},
                 )
-                refused = isinstance(last, ModelRefusalError)
-                last = refusal
-                # The reply that answers instead keeps what the model wrote.
+                # The reply that answers instead keeps what the model wrote. The other
+                # provider is not asked: the person hears that this one declined.
                 output.supersede()
-                if fallback is None or refused:
-                    break
-                continue
+                return _refusal_reply(refusal, attempt_request.model)
             if fallback is None or not is_transient(exc):
                 raise
             # The next attempt answers instead: what this one streamed is taken back.
@@ -452,22 +594,27 @@ async def call_with_fallback(
                 "Model call failed transiently",
                 extra={"model_call_retry": {"attempt": made, **exception_fields(exc)}},
             )
-            if isinstance(last, ModelRefusalError):
-                break
             last = exc
     assert last is not None  # every attempt failed, or the budget ran out after one
-    if isinstance(last, ModelRefusalError):
-        written = last.raw_message.text.strip() if last.raw_message is not None else ""
-        if not written:
-            return _failure_reply(MODEL_REFUSAL_MESSAGE.format(reply="this reply"), "refusal")
-        blocked = MODEL_REFUSAL_MESSAGE.format(reply="the rest of this reply")
-        return _failure_reply(f"{written}\n\n{blocked}", "refusal")
     logger.error(
         "Model call failed after retries across primary and fallback",
         exc_info=last,
         extra={"model_call_failure": {"attempts": made, **exception_fields(last)}},
     )
     return _failure_reply(MODEL_OUTAGE_MESSAGE, "outage")
+
+
+def _refusal_reply(refusal: ModelRefusalError, model: object) -> ModelResponse:
+    """The answer for a reply ``model``'s provider refused: what it wrote, then that it
+    declined the rest."""
+    provider = _provider_name(model)
+    written = refusal.raw_message.text.strip() if refusal.raw_message is not None else ""
+    if not written:
+        return _failure_reply(
+            MODEL_REFUSAL_MESSAGE.format(provider=provider, reply="this reply"), "refusal"
+        )
+    blocked = MODEL_REFUSAL_MESSAGE.format(provider=provider, reply="the rest of this reply")
+    return _failure_reply(f"{written}\n\n{blocked}", "refusal")
 
 
 def _failure_reply(text: str, kind: str) -> ModelResponse:
@@ -490,6 +637,62 @@ class _ModelCallGuard(AgentMiddleware):
 
 class ReplayableHistoryMiddleware(_ModelCallGuard):
     """Send each call a history the provider it goes to accepts, in a stable order."""
+
+    # Marks a Gemini reply Vertex AI wrote. Vertex rejects the request outright
+    # ("Invalid thought signature") when history replays a signature Google AI Studio
+    # issued, which every Gemini reply from before the move to Vertex carries.
+    VERTEX_KEY: Final = "google_backend"
+    _GEMINI_SIGNATURES: Final = "__gemini_function_call_thought_signatures__"
+
+    @staticmethod
+    def _calls_vertex(model: object) -> bool:
+        return isinstance(model, ChatGoogleGenerativeAI) and bool(model.vertexai)
+
+    @classmethod
+    def _without_foreign_signatures(cls, message: AnyMessage) -> AnyMessage:
+        """``message`` without thought signatures Vertex did not issue.
+
+        Gemini accepts a function call without one in history: langchain-google-genai
+        sends the documented skip-validation sentinel in its place.
+        """
+        if (
+            not isinstance(message, AIMessage)
+            or message.response_metadata.get("model_provider") != "google_genai"
+            or message.response_metadata.get(cls.VERTEX_KEY) == "vertex"
+        ):
+            return message
+        update: dict[str, object] = {}
+        if cls._GEMINI_SIGNATURES in message.additional_kwargs:
+            update["additional_kwargs"] = {
+                k: v for k, v in message.additional_kwargs.items() if k != cls._GEMINI_SIGNATURES
+            }
+        if isinstance(message.content, list) and any(
+            isinstance(block, dict)
+            and (
+                {"signature", "thought_signature"} & block.keys()
+                or "signature" in (block.get("extras") or {})
+            )
+            for block in message.content
+        ):
+            content: list[str | dict[str, object]] = []
+            for block in message.content:
+                if not isinstance(block, dict):
+                    content.append(block)
+                    continue
+                if block.get("type") == "function_call_signature":
+                    continue
+                block = {
+                    k: v for k, v in block.items() if k not in ("signature", "thought_signature")
+                }
+                if isinstance(extras := block.get("extras"), dict) and "signature" in extras:
+                    block["extras"] = {k: v for k, v in extras.items() if k != "signature"}
+                if block.get("type") in ("text", "thinking") and not (
+                    block.get("text") or block.get("thinking")
+                ):
+                    continue
+                content.append(block)
+            update["content"] = content
+        return message.model_copy(update=update) if update else message
 
     @staticmethod
     def _context_order(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
@@ -514,13 +717,24 @@ class ReplayableHistoryMiddleware(_ModelCallGuard):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         model = _chat_model(request.model)
+        vertex = self._calls_vertex(model)
         messages = [
             _for_provider(message, model)
             for message in _in_call_order(self._context_order(request.messages))
         ]
+        if vertex:
+            messages = [self._without_foreign_signatures(message) for message in messages]
         if any(a is not b for a, b in zip(messages, request.messages, strict=True)):
             request = request.override(messages=messages)
-        return await handler(request)
+        response = await handler(request)
+        if vertex:
+            for reply in response.result:
+                if (
+                    isinstance(reply, AIMessage)
+                    and reply.response_metadata.get("model_provider") == "google_genai"
+                ):
+                    reply.response_metadata[self.VERTEX_KEY] = "vertex"
+        return response
 
 
 class ModelCallTimeoutMiddleware(_ModelCallGuard):
@@ -640,6 +854,89 @@ class OutputLimitMiddleware(_ModelCallGuard):
             if isinstance(value, str) and value in stops:
                 return value
         return None
+
+
+class MalformedToolCallError(ModelError):
+    """The provider ended a reply mid tool call without one to run; another attempt can."""
+
+    is_retryable = True
+
+
+class MalformedToolCallMiddleware(_ModelCallGuard):
+    """Fail a reply the provider ended because it could not complete the model's tool call.
+
+    Gemini answers such a reply as a success (``MALFORMED_FUNCTION_CALL`` and its
+    siblings), with no tool calls and often only the status line written before the call.
+    The run would take it as finished and end silently. The call goes once more to the
+    same model, taking back what the first attempt streamed; if that fails too, an
+    agent's call fails, so ``call_with_fallback`` tries its fallback or the run ends
+    saying why, and a subagent's says so to the agent that delegated. It sits inside
+    the model call's deadline, which bounds both attempts together.
+    """
+
+    _ATTEMPTS: Final = 2
+    # Gemini's finish reasons for a reply cut short at a tool call.
+    _STOPS: Final = frozenset(
+        {
+            "MALFORMED_FUNCTION_CALL",
+            "MALFORMED_RESPONSE",
+            "UNEXPECTED_TOOL_CALL",
+            "TOO_MANY_TOOL_CALLS",
+        }
+    )
+
+    def __init__(self, *, subagent: bool = False) -> None:
+        super().__init__()
+        self._subagent = subagent
+
+    @classmethod
+    def _cut_short(cls, response: ModelResponse) -> AIMessage | None:
+        reply = response.result[-1] if response.result else None
+        if (
+            not isinstance(reply, AIMessage)
+            or reply.tool_calls
+            or reply.response_metadata.get("finish_reason") not in cls._STOPS
+        ):
+            return None
+        return reply
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        for attempt in range(1, self._ATTEMPTS + 1):
+            output = ModelOutput()
+            with output.tracking():
+                response = await handler(request)
+            if (reply := self._cut_short(response)) is None:
+                return response
+            finish_reason = str(reply.response_metadata.get("finish_reason"))
+            logger.warning(
+                "Provider ended the reply at a tool call it could not complete",
+                extra={
+                    "model_malformed_tool_call": {
+                        "finish_reason": finish_reason,
+                        "attempt": attempt,
+                        "subagent": self._subagent,
+                        "text_chars": len(reply.text),
+                    }
+                },
+            )
+            # A subagent's last attempt keeps what it wrote, in the notice below.
+            if attempt < self._ATTEMPTS or not self._subagent:
+                output.supersede()
+        if not self._subagent:
+            raise MalformedToolCallError(
+                f"The provider could not complete the model's tool call ({finish_reason})"
+            )
+        notice = _SUBAGENT_MALFORMED_CALL.format(finish_reason=finish_reason)
+        written = reply.text.strip()
+        content = f"{written}\n\n[{notice}.]" if written else f"{notice}."
+        return ModelResponse(
+            result=[*response.result[:-1], reply.model_copy(update={"content": content})],
+            structured_response=response.structured_response,
+        )
 
 
 class OutputLimitContinuationMiddleware(_ModelCallGuard):
@@ -781,50 +1078,158 @@ class OutputLimitContinuationMiddleware(_ModelCallGuard):
         return count
 
 
-class LooseOpenAIToolsMiddleware(_ModelCallGuard):
-    """Send OpenAI the run's tools with ``strict`` off.
+class _WhitespaceRunaway(AsyncCallbackHandler):
+    """Fail a model call once one tool call's streamed arguments end in a long run of whitespace.
 
-    A tool sent to the Responses API without ``strict`` is converted to strict mode,
-    which makes every one of its parameters required. The model then fills in optional
-    parameters the call does not need, inventing a value (often ``""``) for one with no
-    default, such as an MCP tool's optional filter. Off, it leaves them out. Only calls
-    that go to OpenAI itself: xAI and Baseten share ``ChatOpenAI`` but not this behavior.
-
-    Remove this once ``langchain-openai`` sends ``strict: false`` by default when
-    ``strict`` is unset.
+    It also keeps the longest tool call's arguments, so a cut can log their shape.
     """
 
-    @staticmethod
-    def to_openai(model: object) -> bool:
-        """Whether ``model`` calls OpenAI itself, directly or through the gateway."""
-        return calls_openai(model)
+    run_inline = True
+    raise_error = True
 
-    async def awrap_model_call(
+    def __init__(self) -> None:
+        # Per model call and tool call: the whitespace its arguments currently end in.
+        self._trailing: dict[tuple[uuid.UUID, object], int] = {}
+        # Per model call and tool call: its arguments' length, and their last characters.
+        self._args: dict[tuple[uuid.UUID, object], tuple[int, str]] = {}
+        self.cut_at: int | None = None
+
+    def args_shape(self) -> dict[str, int]:
+        """The longest tool call's argument length, and what the end of them is made of.
+
+        Counts only, no content: the share of the last ``_ARGS_TAIL_CHARS`` characters that
+        is whitespace, that is ``\\n``, ``\\t`` or ``\\r`` escapes, and how many distinct
+        characters it uses. A model repeating itself shows up as a low distinct count.
+        """
+        if not self._args:
+            return {}
+        length, tail = max(self._args.values(), key=lambda entry: entry[0])
+        if not tail:
+            return {"chars": length}
+        escaped = sum(len(match) for match in _ESCAPED_WHITESPACE.findall(tail))
+        return {
+            "chars": length,
+            "tail_whitespace_pct": round(100 * sum(c.isspace() for c in tail) / len(tail)),
+            "tail_escaped_whitespace_pct": round(100 * escaped / len(tail)),
+            "tail_distinct": len(set(tail)),
+        }
+
+    async def on_llm_new_token(
         self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        if not request.tools or not self.to_openai(_chat_model(request.model)):
-            return await handler(request)
-        return await handler(
-            request.override(model_settings={**request.model_settings, "strict": False})
-        )
+        token: str | list[str | dict[str, object]],
+        *,
+        chunk: object = None,
+        run_id: uuid.UUID,
+        parent_run_id: uuid.UUID | None = None,
+        tags: list[str] | None = None,
+        **kwargs: object,
+    ) -> None:
+        message = getattr(chunk, "message", None)
+        if not isinstance(message, AIMessageChunk):
+            return
+        for part in message.tool_call_chunks:
+            args = part.get("args") or ""
+            if not args:
+                continue
+            key = (run_id, part.get("index"))
+            length, tail = self._args.get(key, (0, ""))
+            self._args[key] = (length + len(args), (tail + args)[-_ARGS_TAIL_CHARS:])
+            written = args.rstrip()
+            trailing = len(args) - len(written) + (0 if written else self._trailing.get(key, 0))
+            self._trailing[key] = trailing
+            if trailing >= RUNAWAY_WHITESPACE_CHARS:
+                self.cut_at = trailing
+                raise ModelCallTimeoutError(
+                    f"A tool call's arguments ran away into {trailing} characters of whitespace"
+                )
 
 
 class OpenAIAttemptTimeoutMiddleware(ModelCallTimeoutMiddleware):
-    """Fail an attempt on OpenAI past its deadline, so the retry around it tries OpenAI again."""
+    """Fail an attempt on OpenAI past its deadline, or if its stream stops delivering
+    output or its tool arguments run away into whitespace, so it retries on OpenAI.
 
-    def __init__(self, timeout_seconds: float = OPENAI_ATTEMPT_TIMEOUT_SECONDS) -> None:
+    From the stream's first chunk, its first text, reasoning or tool call may take
+    ``first_output_seconds``; after that, each next one ``no_output_seconds``. Either cut
+    logs what the attempt's callbacks delivered.
+    """
+
+    def __init__(
+        self,
+        timeout_seconds: float = OPENAI_ATTEMPT_TIMEOUT_SECONDS,
+        no_output_seconds: float = OPENAI_ATTEMPT_NO_OUTPUT_SECONDS,
+        first_output_seconds: float = OPENAI_ATTEMPT_FIRST_OUTPUT_SECONDS,
+    ) -> None:
         super().__init__(timeout_seconds)
+        self._no_output_seconds = no_output_seconds
+        self._first_output_seconds = first_output_seconds
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        if not LooseOpenAIToolsMiddleware.to_openai(_chat_model(request.model)):
+        if not calls_openai(_chat_model(request.model)):
             return await handler(request)
-        return await super().awrap_model_call(request, handler)
+        loop = asyncio.get_running_loop()
+        stall = asyncio.timeout(None)
+
+        def window() -> float:
+            return self._no_output_seconds if progress.delivered else self._first_output_seconds
+
+        def restart() -> None:
+            # A callback can land after the attempt's window closed.
+            with suppress(RuntimeError):
+                stall.reschedule(loop.time() + window())
+
+        progress = ModelProgress(restart)
+        whitespace = _WhitespaceRunaway()
+        cut = "deadline"
+        try:
+            async with self.deadline():
+                try:
+                    async with stall:
+                        with watching(progress), watching(whitespace):
+                            return await handler(request)
+                except TimeoutError as exc:
+                    if not stall.expired():
+                        raise
+                    cut = "no_output"
+                    raise ModelCallTimeoutError(
+                        f"Model call sent no new output for {window()}s"
+                    ) from exc
+        except ModelCallTimeoutError:
+            title, reason = "OpenAI model attempt cut", cut
+            if whitespace.cut_at is not None:
+                cut = "whitespace_runaway"
+                title = "Model tool call arguments ran away into whitespace"
+                reason = f"{cut} whitespace_chars={whitespace.cut_at}"
+            model = getattr(_chat_model(request.model), "model_name", None)
+            args = whitespace.args_shape()
+            # Deployment logs keep only the message, so it carries the fields too.
+            logger.warning(
+                "%s: reason=%s %s model=%s windows=deadline:%ss,first_output:%ss,no_output:%ss%s",
+                title,
+                reason,
+                progress.summary(),
+                model,
+                self._timeout_seconds,
+                self._first_output_seconds,
+                self._no_output_seconds,
+                " tool_args=" + ",".join(f"{k}:{v}" for k, v in args.items()) if args else "",
+                extra={
+                    "whitespace_chars": whitespace.cut_at,
+                    "model_attempt_cut": {
+                        "reason": cut,
+                        "model": model,
+                        "timeout_seconds": self._timeout_seconds,
+                        "no_output_seconds": self._no_output_seconds,
+                        "first_output_seconds": self._first_output_seconds,
+                        "tool_args": args,
+                        **progress.report(),
+                    },
+                },
+            )
+            raise
 
 
 class _RunPromptCaching(AnthropicPromptCachingMiddleware):
@@ -879,8 +1284,8 @@ def model_call_guards(
         *([SubagentTimeoutReplyMiddleware()] if subagent else []),
         OutputLimitMiddleware(subagent=subagent),
         ReplayableHistoryMiddleware(),
-        LooseOpenAIToolsMiddleware(),
         ModelCallTimeoutMiddleware(timeout_seconds),
+        MalformedToolCallMiddleware(subagent=subagent),
         ModelRetriesMiddleware(),
         *([] if subagent else [OpenAIAttemptTimeoutMiddleware()]),
         (AnthropicPromptCachingMiddleware if subagent else _RunPromptCaching)(

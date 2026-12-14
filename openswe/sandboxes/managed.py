@@ -18,6 +18,7 @@ while its thread lived on: that thread is unbound, and its runs let MDA create a
 (``ThreadSandbox.replace_expired``).
 """
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 
@@ -25,6 +26,7 @@ import httpx2
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from openswe.config import ENV
+from openswe.connections.sandbox_use import ThreadConnections
 from openswe.github.sandbox_budget import SandboxGitHubBudget
 from openswe.sandboxes.errors import SandboxDeletedError, SandboxUnreachableError
 from openswe.sandboxes.lifecycle import (
@@ -33,12 +35,12 @@ from openswe.sandboxes.lifecycle import (
     SandboxCredentialPolicy,
     TaskWorkerSandbox,
 )
+from openswe.sandboxes.personal_access import personal_thread
 from openswe.sandboxes.providers.langsmith import LangSmithCreateOptions, LiveSandboxProxy
 from openswe.sandboxes.proxy_callback import SandboxProxyCallback
 from openswe.sandboxes.state import get_sandbox_metadata
 from openswe.sandboxes.thread_sandbox import SANDBOX_REPLACED_KEY, ThreadSandbox
 from openswe.sandboxes.tool_access import SANDBOX_FEDERATED_RULES_KEY
-from openswe.slack.staged_files import slack_files_pending
 from openswe.tasks.schemas import ThreadMetadata
 from openswe.threads.store import THREADS
 
@@ -134,9 +136,7 @@ class ManagedSandbox(BaseModel):
         one MDA opens for the coordinator's run. ``github_repositories`` narrows the run's
         GitHub token beyond its thread's own scope, as a review's does, which a worker's
         coordinator must reach. ``prepare_reaches_sandbox`` says preparing a turn of the run's kind
-        works in the sandbox, as a review's does; the thread says so too where files a Slack
-        message brought wait to be written there, and a task worker's attaches to its
-        coordinator's.
+        works in the sandbox, as a review's does; a task worker's attaches to its coordinator's.
         """
         raw = await get_sandbox_metadata(thread_id)
         metadata = ThreadMetadata.model_validate(raw)
@@ -149,7 +149,7 @@ class ManagedSandbox(BaseModel):
         sandbox_thread = owner or thread_id
         host_metadata = raw if owner is None else await get_sandbox_metadata(owner)
         bind_after_prepare = not (
-            prepare_reaches_sandbox or owner is not None or slack_files_pending(raw)
+            prepare_reaches_sandbox or owner is not None
         ) and ENV.MDA_BIND_SANDBOX_AFTER_PREPARE.get_bool(default=True)
         if host_metadata.get("sandbox_owner") == "external":
             # A sandbox an eval harness attached: adopted as it is, never set up, written
@@ -175,9 +175,20 @@ class ManagedSandbox(BaseModel):
         ):
             sandbox_metadata = await get_sandbox_metadata(thread_id)
             sandbox_id = None
-        config = await SandboxCreateConfig.for_thread(sandbox_metadata, thread_id=sandbox_thread)
+        config, reaches_github, metered, connections = await asyncio.gather(
+            SandboxCreateConfig.for_thread(sandbox_metadata, thread_id=sandbox_thread),
+            SandboxCredentialPolicy.reaches_github(sandbox_thread, sandbox_metadata),
+            SandboxGitHubBudget.meters(),
+            ThreadConnections.for_sandbox(sandbox_metadata),
+        )
+        # Only calls made with Robin's app token are counted (``CallingSandbox.meter``). A
+        # private thread's go out as its owner, so the proxy need not ask about each of them.
+        metered = metered and not personal_thread(sandbox_metadata)
         env_vars = SandboxProxyCallback.env_vars(
-            github=await SandboxCredentialPolicy.reaches_github(sandbox_thread, sandbox_metadata)
+            github=reaches_github,
+            connections=connections,
+            # The base config's cloud identity: a live sandbox's own is read with this env.
+            cloud_rules=(config.proxy_config or {}).get("rules"),
         )
         if not isinstance(sandbox_id, str):
             # MDA creates it with this config, the workspace's cloud identity rules in it.
@@ -188,15 +199,20 @@ class ManagedSandbox(BaseModel):
                 recreate_if_missing=replaced,
                 bind_after_prepare=bind_after_prepare,
                 proxy_config=SandboxProxyCallback.proxy_config(
-                    config.proxy_config, metered=await SandboxGitHubBudget.meters()
+                    config.proxy_config,
+                    metered=metered,
+                    connections=connections,
                 ),
                 env_vars=env_vars,
             )
+        recreation = asyncio.create_task(config.recreation_options())
         try:
             federated = await FederatedRules.of(
                 sandbox_thread, sandbox_metadata, sandbox_id, env_vars=env_vars
             )
         except Exception as exc:
+            recreation.cancel()
+            await asyncio.gather(recreation, return_exceptions=True)
             if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code == 404:
                 raise SandboxDeletedError(
                     sandbox_thread,
@@ -215,10 +231,11 @@ class ManagedSandbox(BaseModel):
         proxy_config = SandboxProxyCallback.proxy_config(
             config.proxy_config,
             federated_rules=federated,
-            metered=await SandboxGitHubBudget.meters(),
+            metered=metered,
+            connections=connections,
         )
         return cls(
-            create=await config.recreation_options(),
+            create=await recreation,
             thread_id=owner,
             sandbox_id=sandbox_id,
             bind_after_prepare=bind_after_prepare,

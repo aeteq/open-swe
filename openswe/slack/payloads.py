@@ -7,6 +7,7 @@ Only the fields Open SWE reads are declared; everything else is kept
 import json
 import logging
 from collections.abc import Iterable, Mapping
+from html import escape
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
@@ -115,6 +116,22 @@ class SlackPost(SlackPayload):
         return "\n".join(texts)[:SLACK_FORWARDED_ATTACHMENT_TEXT_MAX_CHARS]
 
     @classmethod
+    def file_text_of(cls, message: Mapping[str, object]) -> str:
+        """Single-line labels for uploaded files, without contents or URLs."""
+        labels: list[str] = []
+        for file in cls._dicts(message.get("files")):
+            if file.get("mode") == "tombstone" or file.get("is_deleted") is True:
+                continue
+            name = cls._strings((file.get("name"), file.get("title")))
+            kind = cls._strings((file.get("mimetype"), file.get("filetype")))
+            name_text = " ".join(name[0].split()) if name else "file"
+            kind_text = " ".join(kind[0].split()) if kind else ""
+            suffix = f" ({kind_text})" if 0 < len(kind_text) <= 129 else ""
+            label = name_text[: 256 - len(suffix)].rstrip() + suffix
+            labels.append(f"[attached: {escape(label, quote=False)}]")
+        return " ".join(labels)
+
+    @classmethod
     def _block_texts(cls, blocks: object) -> list[str]:
         """Text of Block Kit blocks, skipping action buttons."""
         texts: list[str] = []
@@ -161,13 +178,6 @@ class SlackMessage(SlackPost):
     def is_noise(self) -> bool:
         """A join or topic-change notice, which carries nothing a reader wants."""
         return self.subtype in NOISE_SUBTYPES
-
-    @property
-    def has_attachment(self) -> bool:
-        """Whether a person attached files or shared a message, not just a link Slack previewed."""
-        return bool((self.model_extra or {}).get("files")) or any(
-            attachment.get("is_share") is True for attachment in self.attachments
-        )
 
     def dump(self) -> JsonObject:
         """The raw-shaped mapping the prompt formatter reads.
@@ -402,6 +412,7 @@ class SlackButtonValue(SlackPayload):
     thread_id: str = ""
     thread_ts: str = ""
     response: str = ""
+    label: str = ""
     user_id: str | None = None
     kind: str = ""
     subject: str = ""
