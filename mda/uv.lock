@@ -807,7 +807,7 @@ requests = [
 
 [[package]]
 name = "google-genai"
-version = "3.8.0"
+version = "3.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -821,9 +821,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/81/5b/e9e07fad52abe12ee9dd6c5e94bf4b949c64c720cba9dd8153c1a6f142c1/google_genai-3.8.0.tar.gz", hash = "sha256:4dcf2b04489dd6ca44f5fad56adc0596400e64dfe9ee3350cb659573ec1e1e90", size = 921134, upload-time = "2026-12-08T03:14:17.93Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/9c/812fd7b95ce5d8f9ce30cb1bb0e53d5fb3a9d0dca9f5a88123054a026f3c/google_genai-3.9.0.tar.gz", hash = "sha256:959cf5e51d1efd1546d689b764a59a01149ce64264bbfc08289de05035e48b44", size = 925263, upload-time = "2026-12-10T00:04:06.397Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7a/57/801f7c995ec4e10dbbdef160b37d9fb107d987a6fdc29ce9d2f6afeee98b/google_genai-3.8.0-py3-none-any.whl", hash = "sha256:64ec53a556dfb0640c426385a69dfbe9d4b2a23910e1e93a4c98eac57959de46", size = 1533289, upload-time = "2026-12-08T03:14:16.056Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/d2/93b4b34172ac771aa2dc3908f2f752fc9ca4a33828ad376964120ece275e/google_genai-3.9.0-py3-none-any.whl", hash = "sha256:d5366ff26f7849b3c3eaa65b3f2bc9ae8c0c81fee23ed4c1d1dc9e3e5cb9fae9", size = 1538904, upload-time = "2026-12-10T00:04:04.419Z" },
 ]
 
 [[package]]
@@ -1248,7 +1248,7 @@ wheels = [
 
 [[package]]
 name = "langchain-openai"
-version = "1.8.8"
+version = "1.8.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -1256,9 +1256,9 @@ dependencies = [
     { name = "openai" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/73/78eeb8f3d6e12e78002c6a61194b4533127eb75e728efa1b51b09a15730c/langchain_openai-1.8.8.tar.gz", hash = "sha256:718047382772547b45e240aa05300aabd4545f579559806f18fd2a8b1618c2e7", size = 2816481, upload-time = "2026-12-07T18:27:24.37Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/f7/b36382e759626d8918d19feca1dcc5d389235259a2b227a588e899cc38bb/langchain_openai-1.8.9.tar.gz", hash = "sha256:3a66b97512982f5829976f4aa7556cf777db8666db9e4be9ac5616a897ff6fb3", size = 2818325, upload-time = "2026-12-12T00:51:50.003Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/59/fdd1017e610c25b13169781245ceac0171ab6cbce98b8d03de2ce1fb77a8/langchain_openai-1.8.8-py3-none-any.whl", hash = "sha256:543a892f7a78d70221acfca7f515482ac7ba1200366fb6f7da75814d272bbf68", size = 159567, upload-time = "2026-12-07T18:27:23.037Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/60/711c2b7f54f5feca094347456be51f0dd29578d7072edbfc05e093e27704/langchain_openai-1.8.9-py3-none-any.whl", hash = "sha256:03830cd53989acba1fac7dc3a10401f63c996530ab0f2cf4a8e486b0a1570801", size = 159775, upload-time = "2026-12-12T00:51:48.329Z" },
 ]
 
 [[package]]
@@ -1311,7 +1311,7 @@ wheels = [
 
 [[package]]
 name = "langgraph"
-version = "1.3.2"
+version = "1.3.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "langchain-core" },
@@ -1321,9 +1321,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "xxhash" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3b/6b/d36ba0421b392afb338eae074f27864c0dd7c6fafa9099784724675863e7/langgraph-1.3.2.tar.gz", hash = "sha256:71967acd9efdb1bfad8128195da0632617518513e68bea51f4cc59ce3bf93cc2", size = 820751, upload-time = "2026-12-10T17:47:59.076Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/69/76/c4a71101803e5e8921f8ba3645a03541cf0b7bbccf2018774f02322342ff/langgraph-1.3.3.tar.gz", hash = "sha256:971ad22dcb0c3e613ca58f1a1d63a1baa7661cec108ef23eb10b573e0ca5a978", size = 830129, upload-time = "2026-12-12T00:30:13.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ee/98/e73c1f5906e71e770f7d8a39c5829372b271bf980545cb9f59b67459e327/langgraph-1.3.2-py3-none-any.whl", hash = "sha256:b138b2a4194982d4f4f22cd8650b4ec2f8d942cf3008979cea009d96fe60f1d0", size = 276434, upload-time = "2026-12-10T17:47:57.66Z" },
+    { url = "https://files.pythonhosted.org/packages/77/dd/fe72eec73d29c6fffb36c9b5d82540094362712cdb807c0d3a91dc7cda62/langgraph-1.3.3-py3-none-any.whl", hash = "sha256:33a43da1c942fa2bb8df911108fc879037663d181736f1ad2b417fb6c3f2cb94", size = 279323, upload-time = "2026-12-12T00:30:12.165Z" },
 ]
 
 [[package]]
@@ -1354,7 +1354,7 @@ wheels = [
 
 [[package]]
 name = "langgraph-sdk"
-version = "0.4.16"
+version = "0.4.17"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -1363,9 +1363,9 @@ dependencies = [
     { name = "meteorjson" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/c5/e54e2b8690c8700f003314c7964e0751644125ee13bf7fe7c87d22554b74/langgraph_sdk-0.4.16.tar.gz", hash = "sha256:badefdd0c5751c35ff75404ba212f458605078ebfc2b645b8a31ec238c634217", size = 372946, upload-time = "2026-12-10T17:22:03.247Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/de/c9/a42b8875312dc2a694aea5a774f79d0f06b4d5753b2392dc72e4070233d3/langgraph_sdk-0.4.17.tar.gz", hash = "sha256:aab5b3e41c06c98f3d5e226506f7acb8605e88386c1c5289e57c51e5d425d4fa", size = 368525, upload-time = "2026-12-12T00:27:29.469Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/1f/0234d96c84029320998279c06820960eef59f81491456fe76ecd58ba637f/langgraph_sdk-0.4.16-py3-none-any.whl", hash = "sha256:6b91b1b40d31391d1a2308e7654260f44debd8c749582c45498711f291f3e9a3", size = 172547, upload-time = "2026-12-10T17:22:02.033Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/68/bb3ff8ecfc4160a74f4c1da911881f015f9a91dce53d63b224c9c585da8e/langgraph_sdk-0.4.17-py3-none-any.whl", hash = "sha256:e73b9e9bc5724fd721a39cfe7e4cb8f2d9660595e2c6eb59bb878d271e725561", size = 172662, upload-time = "2026-12-12T00:27:28.428Z" },
 ]
 
 [[package]]
@@ -1395,8 +1395,8 @@ wheels = [
 
 [[package]]
 name = "managed-deepagents"
-version = "0.10.4"
-source = { editable = "../../sdks/managed-deepagents/packages/pypi" }
+version = "0.11.2"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "deepagents" },
     { name = "httpx" },
@@ -1408,41 +1408,13 @@ dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "cryptography", marker = "extra == 'test'", specifier = ">=50.0.1" },
-    { name = "deepagents", specifier = ">=0.7.45,<1" },
-    { name = "fastmcp", marker = "extra == 'test'", specifier = ">=4.0.10,<5" },
-    { name = "httpx", specifier = ">=0.28.1,<1" },
-    { name = "langchain", specifier = ">=1.4.6,<2" },
-    { name = "langchain", extras = ["mcp"], marker = "extra == 'test'", specifier = ">=1.4.6,<2" },
-    { name = "langchain-core", specifier = ">=1.9.0,<2" },
-    { name = "langgraph", specifier = ">=1.2.19,<2" },
-    { name = "langgraph-prebuilt", specifier = ">=1.1.1,<2" },
-    { name = "langgraph-sdk", specifier = ">=0.4.13,<0.5" },
-    { name = "mcp", marker = "extra == 'test'", specifier = ">=2.2.0,<3" },
-    { name = "pydantic", specifier = ">=2.7.4,<2.15" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'test'", specifier = ">=2.13.0" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=9.1.1" },
-    { name = "starlette", marker = "extra == 'test'", specifier = ">=1.6.0" },
-    { name = "typing-extensions", specifier = ">=4.12.2,<5" },
-    { name = "uvicorn", marker = "extra == 'test'", specifier = ">=0.54.0,<1" },
-]
-provides-extras = ["test"]
-
-[package.metadata.requires-dev]
-lint = [{ name = "ruff", specifier = ">=0.16.7,<0.18.0" }]
-typing = [
-    { name = "av", specifier = ">=15,<20" },
-    { name = "basedpyright", specifier = ">=1.40.1,<2.0.0" },
-    { name = "fastmcp", specifier = ">=4.0.10,<5" },
-    { name = "langchain", extras = ["mcp"], specifier = ">=1.4.6,<2" },
-    { name = "mcp", specifier = ">=2.2.0,<3" },
-    { name = "pillow", specifier = ">=11" },
-    { name = "stagehand", specifier = "==4.5.0" },
-    { name = "stagehand-middleware", specifier = "==0.1.2" },
-    { name = "ty", specifier = ">=0.0.80,<1.3.1" },
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8d/51/520bb2664cc0885902a766bfeeea9e6762ddc7ba5f43f231e4c1b20db019/managed_deepagents-0.11.2-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:c4ef96e532e6cc7a96f2587778d05757ecc4db6ce38dd5de53e7c39ead0a781e", size = 3875949, upload-time = "2026-12-13T23:39:47.171Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/e8/fc36cb4b07ae5b7d8703fa258ac9e871d488cb057f3aa1bf9264a6bdc438/managed_deepagents-0.11.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:2b84a4a332ab38a443e21e18a095b3d4a7c7cbca75fe55ae5c34a5e3cc62d6e1", size = 3606713, upload-time = "2026-12-13T23:39:49.226Z" },
+    { url = "https://files.pythonhosted.org/packages/64/2f/b098dfc15ae6f4fc55586087c6aafc5a473b198000f9d4c3846aea64ed07/managed_deepagents-0.11.2-py3-none-manylinux2014_aarch64.whl", hash = "sha256:f61d38fa654af962655c5077c90544a24af41a80c2b3917fb4305873a9ab7aed", size = 4004224, upload-time = "2026-12-13T23:39:51.271Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/4e/5674dde477891200f3a71a82997708f0c009b93ffcd08dbcc3ca35569488/managed_deepagents-0.11.2-py3-none-manylinux2014_x86_64.whl", hash = "sha256:f50aa49e43cafbecceb80658c624251be3e2098733ec2f200802e7821364b045", size = 4319770, upload-time = "2026-12-13T23:39:53.226Z" },
+    { url = "https://files.pythonhosted.org/packages/56/15/2e455fb0922c2a6ddea46ab8e97b3084f5c215f251f7cbdc517461c4a7c3/managed_deepagents-0.11.2-py3-none-win_amd64.whl", hash = "sha256:bd88c805ecb5b1d51408c6a0b0cce389ead0e1ae71f383f347e88bd431394f73", size = 3627088, upload-time = "2026-12-13T23:39:55.229Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/45/303cba7478ee6aa30f30601290dee35300cfd7db262f262cc37ecc99b392/managed_deepagents-0.11.2-py3-none-win_arm64.whl", hash = "sha256:3f6986c21665fda7deb8ef96c593297cd35fb1e52cc4a3bb7a95bfda6771dd5a", size = 3464868, upload-time = "2026-12-13T23:39:57.316Z" },
 ]
 
 [[package]]
@@ -1771,7 +1743,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1.8.8,<2.0.0" },
     { name = "langchain-quickjs", editable = "../vendor/langchain-quickjs" },
     { name = "langsmith", specifier = ">=0.16.12" },
-    { name = "managed-deepagents", editable = "../../sdks/managed-deepagents/packages/pypi" },
+    { name = "managed-deepagents", specifier = "==0.11.2" },
     { name = "markdownify", specifier = "==1.2.3" },
     { name = "mcp", specifier = ">=2.2.0" },
     { name = "open-swe-runtime-api", editable = "../packages/runtime-api" },

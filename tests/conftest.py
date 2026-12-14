@@ -21,6 +21,7 @@ from pydantic import JsonValue, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openswe.dashboard import authentication, langsmith_api_keys, langsmith_login
+from openswe.dashboard.github_link import GitHubLink
 from openswe.dashboard.langsmith_login import LangSmithAccessToken, LangSmithLogin
 from openswe.dashboard.principal import DashboardPrincipal
 from openswe.github.changed_files import CHANGED_FILES
@@ -542,11 +543,9 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_cached_trace_projects(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each test reads its threads' trace projects afresh."""
-    from openswe.threads.store import THREADS
-
-    monkeypatch.setattr(THREADS, "_trace_projects", {})
+def _langsmith_is_the_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run upstream's tests as upstream signs in; the fork's GitHub sign-in tests opt back in."""
+    monkeypatch.setattr(GitHubLink, "is_sign_in", staticmethod(lambda: False))
 
 
 @pytest.fixture(autouse=True)

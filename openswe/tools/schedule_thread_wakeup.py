@@ -288,6 +288,7 @@ async def schedule_thread_wakeup(
         "origin",
         "slack_thread",
         "linear_issue",
+        "notion_page",
         "github_login",
         "user_email",
         "schedule_id",

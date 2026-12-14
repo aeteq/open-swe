@@ -10,9 +10,7 @@ E2E="$ROOT/tests/e2e"
 BUILD="$E2E/.mda-build"
 PORT="${E2E_MDA_PORT:-2025}"
 
-if [[ "${E2E_MDA_CLI_PREBUILT:-0}" != 1 ]]; then
-  make -C "$ROOT" --no-print-directory mda-cli
-fi
+make -C "$ROOT" --no-print-directory mda-cli
 # mda/README.md, "Agent Server version".
 MDA_LANGGRAPH_API_VERSION="$(cat "$ROOT/mda/langgraph-api-version" 2>/dev/null || true)"
 export MDA_LANGGRAPH_API_VERSION
@@ -42,7 +40,6 @@ cd "$BUILD"
 exec env MDA_LOCAL_DEV=1 \
   MDA_HANDOFF_SECRET="${MDA_HANDOFF_SECRET:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}" \
   FF_TRANSCRIPT_API=true \
-  MDA_EXPERIMENTAL_FEATURES=media_offload \
   OPEN_SWE_BACKEND_URL="${E2E_BASE:-http://127.0.0.1:${E2E_PORT:-2024}}" \
   LANGSMITH_TRACING=false \
   uv run --project "$ROOT/mda" --locked \

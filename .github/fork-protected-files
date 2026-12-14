@@ -1,0 +1,34 @@
+# Fork deltas the sync must not take wholesale from upstream.
+# When upstream changes one, the sync PR lists it so the fork's behavior is re-applied by hand.
+# GitHub sign-in where LangSmith OAuth is not configured (#175):
+openswe/dashboard/auth_routes.py
+openswe/dashboard/github_link.py
+openswe/dashboard/principal.py
+openswe/threads/identity.py
+ui/src/lib/api.ts
+ui/src/routes/login.tsx
+tests/dashboard/test_dashboard_principal.py
+tests/e2e/tests/plan_review.spec.ts
+openswe/slack/webhook.py
+tests/conftest.py
+tests/slack/test_slack_ask.py
+# The Managed Deep Agents SDK stays vendored until MDA 0.11 is on PyPI: upstream installs it
+# from the private langchainplus repository, which the fork's builds can't read.
+pyproject.toml
+uv.lock
+mda/pyproject.toml
+mda/uv.lock
+langgraph.json
+Makefile
+.github/workflows/ci.yml
+scripts/vendor.py
+vendor/README.md
+vendor/managed-deepagents-sdk/*
+# Shorter human review card with the reviewer's one-line summary:
+openswe/human_review/card.py
+openswe/human_review/standard.py
+openswe/tools/publish_review.py
+openswe/resources/prompts/reviewer/main.md.jinja
+openswe/resources/prompts/tools/publish_review.md
+tests/human_review/test_standard.py
+tests/reviewer/test_reviewer_publish.py
