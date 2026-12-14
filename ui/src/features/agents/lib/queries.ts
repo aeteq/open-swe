@@ -1634,6 +1634,7 @@ export function useDeleteAgentThread() {
 
 export function useShareThread() {
   const queryClient = useQueryClient()
+  const navigate = useNavigate()
 
   return useMutation({
     mutationFn: (threadId: string) => agentsApi.shareThread(threadId),
@@ -1651,6 +1652,7 @@ export function useShareThread() {
       ])
       storeAgentThread(queryClient, thread)
       invalidateAgentThreadLists(queryClient)
+      navigate({ to: "/agents/$threadId", params: { threadId: thread.id } })
     },
   })
 }
