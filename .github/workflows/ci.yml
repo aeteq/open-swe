@@ -311,6 +311,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       agent_unit_tests: ${{ steps.changes.outputs.agent_unit_tests }}
+      browser: ${{ steps.changes.outputs.browser }}
+      desktop: ${{ steps.changes.outputs.desktop }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

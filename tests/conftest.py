@@ -543,6 +543,14 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_cached_trace_projects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test reads its threads' trace projects afresh."""
+    from openswe.threads.store import THREADS
+
+    monkeypatch.setattr(THREADS, "_trace_projects", {})
+
+
+@pytest.fixture(autouse=True)
 def _langsmith_is_the_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run upstream's tests as upstream signs in; the fork's GitHub sign-in tests opt back in."""
     monkeypatch.setattr(GitHubLink, "is_sign_in", staticmethod(lambda: False))

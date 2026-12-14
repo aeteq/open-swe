@@ -1377,11 +1377,13 @@ async def _launch_agent_schedule_record(
     repo: str | None,
     test_run: bool = False,
     prompt: str | None = None,
+    creator_prompt: bool = False,
     token_repositories: list[str] | None = None,
     origin: str = "schedule",
     slack_reply: AutomationSlackReply | None = None,
 ) -> dict[str, Any]:
     schedule_id = record["id"]
+    creator_input = (prompt is None or creator_prompt) and token_repositories is None
     if not test_run and not record.get("enabled"):
         return {"status": "disabled", "schedule_id": schedule_id}
 
@@ -1432,7 +1434,7 @@ async def _launch_agent_schedule_record(
         run_config["configurable"]["automation_slack_reply"] = slack_reply.model_dump(mode="json")
     if token_repositories is not None:
         metadata[GITHUB_TOKEN_REPOSITORIES_KEY] = token_repositories
-    if prompt is None and slack_reply is None and token_repositories is None:
+    if creator_input and slack_reply is None:
         # Its schedule or *Run now* started it, on the creator's own saved prompt: no event
         # put anyone else's words in, so a personal one's sandbox may act as its creator.
         metadata[AUTOMATION_INPUT_KEY] = CREATOR_INPUT
@@ -1453,7 +1455,7 @@ async def _launch_agent_schedule_record(
     # A personal automation acts as its creator only on the prompt they wrote; an event's
     # prompt quotes other people.
     creator_id = metadata.get("automation_creator_user_id")
-    on_behalf_of = uuid.UUID(creator_id) if creator_id and prompt is None else None
+    on_behalf_of = uuid.UUID(creator_id) if creator_id and creator_input else None
     run = await create_durable_run(
         thread_id,
         _AGENT_ASSISTANT_ID,
@@ -2129,6 +2131,7 @@ async def launch_scheduled_agent_run(
         record,
         repo=None,
         prompt=ScheduleTrigger.model_validate(fired["config"]).run_prompt(record),
+        creator_prompt=True,
     )
 
 
@@ -2155,6 +2158,7 @@ async def trigger_agent_schedule(
         test_run=True,
         origin=origin,
         prompt=ScheduleTrigger.test_prompt(record),
+        creator_prompt=True,
     )
     status = result.get("status")
     if status == "started":
