@@ -23,10 +23,12 @@ from openswe.dispatch import dispatch_agent_run, follow_up_configurable
 from openswe.input_messages import InputMessageContext, SystemIdentity
 from openswe.jobs import queue
 from openswe.jobs.queue import Job
+from openswe.notifications.service import AppNotification
 from openswe.proactivity.proactivity_engine import ProactivityEngine, check_in_id
 from openswe.proactivity.signals import CheckInSignals
 from openswe.prompts import prompt
 from openswe.slack.availability import ReviewerAvailability, WorkHours
+from openswe.threads.identity import ThreadIdentity
 from openswe.threads.index import IndexedThread, ThreadSearch
 from openswe.threads.runs import start_dashboard_thread
 from openswe.threads.store import THREADS
@@ -37,7 +39,6 @@ from openswe.threads.summary import (
     thread_source,
 )
 from openswe.users import User, UserPreferences, UserPreferencesPatch
-from openswe.utils.thread_participants import participant_search_filters
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +221,7 @@ class ProactiveHeartbeat:
             "kind": "system",
         }
         checked_at = self.now.isoformat()
+        await AppNotification.resolve(self.engine.user.id, key_prefix="proactive-offer:")
         check_in_run = {"proactive_check_in": True}
         metadata = {"proactive_check_in_id": check_in_id(self.engine.user.id, checked_at)}
         if thread is not None:
@@ -251,6 +253,8 @@ class ProactiveHeartbeat:
                 run_metadata={"proactive_review": "started", **metadata},
                 run_configurable=check_in_run,
                 on_behalf_of=self.engine.user.id,
+                # It reads their user memory and data sources, so its runs act as them.
+                acts_as_person=True,
             )
             outcome = "started"
             patch = UserPreferencesPatch(
@@ -263,7 +267,10 @@ class ProactiveHeartbeat:
         """The person's own threads active within ``LOOKBACK``, newest activity first."""
         login, threads = self.engine.login, dict[str, IndexedThread]()
         check_in_thread_id = self.engine.user.typed_preferences.proactive_thread_id
-        for metadata in participant_search_filters(login, self.engine.user.email or None):
+        searches = await ThreadIdentity(login).participant_search_filters(
+            self.engine.user.email or None
+        )
+        for metadata in searches:
             # Exclusions can't be expressed as a metadata filter, so page until enough pass.
             found = 0
             for offset in range(0, _SEARCH_SCAN_CAP, _SEARCH_PAGE):

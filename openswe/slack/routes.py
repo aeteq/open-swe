@@ -15,6 +15,7 @@ from openswe.human_review.posted import watch_post
 from openswe.routing.store import is_listening_channel
 from openswe.slack import (
     app_modals,
+    mcp_choices,
     mda_forwarding,
     pr_handoff,
     retry,
@@ -45,6 +46,7 @@ from openswe.slack.failures import (
     answer_slack_request,
     run_slack_task,
 )
+from openswe.slack.human_first import SlackHumanFirst
 from openswe.slack.parsed_message import ParsedSlackMessage, SlackAction
 from openswe.slack.payloads import (
     SlackBlockAction,
@@ -529,6 +531,12 @@ class SlackEventsDelivery:
         thread_ts = reply_thread_ts or original_message_ts
         user_id = updated_message.user if isinstance(updated_message.user, str) else ""
         attachments = updated_message.attachments
+        if (
+            text is None
+            and not updated_message.is_from_bot
+            and (updated_message.blocks or attachments or updated_message.files)
+        ):
+            text = ""
         if rejected_bot:
             return ignored("Event from a bot")
         if not (
@@ -552,12 +560,13 @@ class SlackEventsDelivery:
                 return ignored("Updated message identity changed")
             # Link unfurls arrive as edits that only add `attachments`, so comparing
             # them starts a run for text the agent has already been given.
-            if text == previous_message.text:
+            if text == previous_message.text and updated_message.blocks == previous_message.blocks:
                 return ignored("No user-visible message changes")
 
         in_dm_channel = event.channel_type == "im" or is_dm_channel(channel_context)
+        channel_listens = not in_dm_channel and await is_listening_channel(channel_id)
         listening_channel = not in_dm_channel and (
-            await is_listening_channel(channel_id)
+            channel_listens
             or (
                 not event.is_from_bot
                 and not updated_message.is_from_bot
@@ -621,6 +630,29 @@ class SlackEventsDelivery:
                     reviewable_link,
                 )
 
+        suppress_automatic = False
+        if (
+            channel_listens
+            and user_id
+            and not (
+                event.is_from_bot
+                or updated_message.is_from_bot
+                or event.app_id
+                or updated_message.app_id
+            )
+        ):
+            listening = SlackHumanFirst(channel_id, thread_ts)
+            if is_message_update and await listening.quiet():
+                return ignored("Robin stood down in this Slack thread")
+            if event.type in {"message", "app_mention"} and event.subtype in {
+                "",
+                "file_share",
+                "thread_broadcast",
+            }:
+                suppress_automatic = await listening.observe(
+                    original_message_ts, reply_thread_ts=reply_thread_ts, explicit=explicit_mention
+                )
+
         is_direct_message = not is_message_update and in_dm_channel and bool(user_id)
         leading_mention = re.match(r"\s*<@([^>]+)>", text)
         if (
@@ -673,6 +705,8 @@ class SlackEventsDelivery:
                 channel_id=channel_id, thread_ts=thread_ts, message_ts=original_message_ts
             )
         ):
+            in_listening_channel = solo_followup = False
+        if suppress_automatic:
             in_listening_channel = solo_followup = False
         if not (in_listening_channel or solo_followup):
             suggest_review()
@@ -734,6 +768,8 @@ class SlackEventsDelivery:
                     user_id=user_id,
                     text=text,
                     attachments=attachments,
+                    blocks=updated_message.blocks,
+                    files=updated_message.files,
                     bot_user_id=bot_user_id,
                     message_update=True,
                     concierge_mode=in_concierge_mode,
@@ -812,6 +848,8 @@ class SlackEventsDelivery:
                     user_id=user_id,
                     text=text,
                     attachments=attachments,
+                    blocks=updated_message.blocks,
+                    files=updated_message.files,
                     action_token=event.search_grant,
                     bot_user_id=bot_user_id,
                     thread_id=thread_id,
@@ -819,6 +857,10 @@ class SlackEventsDelivery:
                     or in_listening_channel
                     or solo_followup,
                     listening_channel=listening_channel,
+                    automatic_listening_turn=channel_listens
+                    and in_listening_channel
+                    and not explicit_mention
+                    and allowed_bot is None,
                     explicit_mention=explicit_mention,
                     concierge_mode=in_concierge_mode,
                     reply_thread_ts=reply_thread_ts if in_concierge_mode else "",
@@ -1123,6 +1165,8 @@ async def act_on_interaction(
             return await human_review.handle_button(interaction, button, background_tasks)
         if button.type == suggested_actions.BUTTON_TYPE:
             return await suggested_actions.handle_button(interaction, button, background_tasks)
+        if button.type == mcp_choices.BUTTON_TYPE:
+            return await mcp_choices.handle_button(interaction, button, background_tasks)
 
         if button.type == workflow_approval.BUTTON_TYPE:
             return await workflow_approval.handle_button(

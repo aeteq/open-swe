@@ -15,6 +15,7 @@ from openswe.dashboard.repo_access import require_repo_access_for_user
 from openswe.dashboard.settings import (
     Settings,
     SettingsUpdate,
+    get_settings,
     upsert_instance_settings,
 )
 from openswe.dashboard.settings_records import INSTANCE_SETTINGS
@@ -181,6 +182,7 @@ class SettingsResource(StrEnum):
         return self.model.model_validate(values, strict=True)
 
     async def patch_personal(self, person: User, patch: JsonObject) -> None:
+        (await get_settings()).require_personal_flags(patch)
         cfg = configurable()
         current = await self.personal_values(person)
         update = self.validate({**current, **patch})
@@ -314,7 +316,7 @@ async def read_settings(
     store = EXECUTION_DEFAULTS.records if selected == selected.EXECUTION else INSTANCE_SETTINGS
     snapshot = await store.snapshot()
     values = (
-        Settings.normalize_stored_backups(snapshot.value)
+        Settings.normalize_stored_models(snapshot.value)
         if selected == selected.INSTANCE
         else snapshot.value
     )
@@ -375,11 +377,15 @@ async def patch_settings(
         raise ValueError("Settings changed; read the resource privately again before retrying")
     current = {
         key: value
-        for key, value in Settings.normalize_stored_backups(snapshot.value).items()
+        for key, value in Settings.normalize_stored_models(snapshot.value).items()
         if key in SettingsUpdate.model_fields
     }
     update = SettingsUpdate.model_validate(selected.validate({**current, **patch}).model_dump())
     if "review_apps" in patch:
         await selected.validate_apps(update)
-    await upsert_instance_settings(update, expected_version=expected_version)
+    await upsert_instance_settings(
+        update,
+        expected_version=expected_version,
+        preserve_unpatched_models=(snapshot.value, patch.keys()),
+    )
     return {"ok": True, "resource": selected.value, "scope": "instance"}

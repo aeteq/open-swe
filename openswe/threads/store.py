@@ -37,7 +37,7 @@ from openswe.sandboxes.this_mac import MacSandbox
 from openswe.tasks.store import sidebar_memberships
 from openswe.threads import index
 from openswe.threads.attachments import InlineImage, ThreadAttachments
-from openswe.threads.index import MDA_TENANT_KEY, IndexedThread, ThreadStatus
+from openswe.threads.index import MDA_DEPLOYMENT_KEY, MDA_TENANT_KEY, IndexedThread, ThreadStatus
 from openswe.threads.runtimes import (
     MDA_BLOB_CONNECTIONS,
     RUNTIMES,
@@ -101,6 +101,7 @@ _REPLAY_ONLY: Final[Mapping[str, tuple[str, ...]]] = {
 _BACKEND_ONLY_MDA_KEYS: Final[frozenset[str]] = frozenset(
     {
         MDA_TENANT_KEY,
+        MDA_DEPLOYMENT_KEY,
         "relayed_thread",
         "user_mount_scope",
         "user_files_owner",
@@ -210,7 +211,7 @@ class _MetadataCopies:
             return
         try:
             if thread.runtime == "mda":
-                await RUNTIMES.mda.update(thread.thread_id, for_mda(patch))
+                await RUNTIMES.mda_for(thread.metadata).update(thread.thread_id, for_mda(patch))
             else:
                 await RUNTIMES.local.update(thread.thread_id, patch)
         except Exception:
@@ -303,15 +304,17 @@ class ThreadStore:
         title: str,
         metadata: Mapping[str, JsonValue],
         if_exists: Literal["raise", "do_nothing"] = "do_nothing",
+        poorwill: bool = False,
     ) -> IndexedThread:
         """A titled thread of the backend's own on MDA, unless ``thread_id`` is one already,
-        which keeps its metadata when ``if_exists`` is ``do_nothing``."""
+        which keeps its metadata when ``if_exists`` is ``do_nothing``. ``poorwill`` makes it
+        on the poorwill deployment, where it then stays."""
         from openswe.tasks.schemas import ThreadMetadata
 
         if if_exists == "do_nothing" and (known := await self.get(thread_id)) is not None:
             return known
         metadata = await MdaRuntime.new_thread_metadata(
-            await ThreadMetadata.for_new_thread(metadata)
+            await ThreadMetadata.for_new_thread(metadata), poorwill=poorwill
         )
         thread = await index.create(
             thread_id,
@@ -319,7 +322,7 @@ class ThreadStore:
             metadata={**metadata, "title": title, RUNTIME_METADATA_KEY: MDA_RUNTIME},
             if_exists=if_exists,
         )
-        await RUNTIMES.mda.create(thread_id, for_mda(thread.metadata))
+        await RUNTIMES.mda_for(thread.metadata).create(thread_id, for_mda(thread.metadata))
         return thread
 
     async def update(
@@ -373,6 +376,35 @@ class ThreadStore:
             await self.copies.settled(thread_id)
         return rewritten
 
+    async def record_started_run(
+        self,
+        thread_id: str,
+        run_id: str,
+        *,
+        thread_metadata: Mapping[str, JsonValue],
+        update: Mapping[str, JsonValue],
+    ) -> None:
+        """Record a run another service started on MDA, as :meth:`start_run` records its own.
+
+        smith-go creates its threads on MDA directly, so the first run indexes the thread,
+        from the metadata smith-go read. The index row names no ``mda_tenant``: smith-go
+        writes those threads with Robin's key, and so do the metadata copies.
+        """
+        await index.create(
+            thread_id,
+            runtime="mda",
+            metadata={**thread_metadata, RUNTIME_METADATA_KEY: MDA_RUNTIME},
+            if_exists="do_nothing",
+        )
+        await self.update(thread_id, update)
+        # Its completion webhook and the reconcile job settle the status, as for a run
+        # the backend starts.
+        await index.set_status(
+            thread_id,
+            "busy",
+            metadata={"latest_run_id": run_id, "latest_run_status": "pending"},
+        )
+
     async def archive_task_workers(
         self,
         coordinator_thread_id: str,
@@ -401,6 +433,13 @@ class ThreadStore:
                     extra={"thread_id": worker_id, "coordinator_thread_id": coordinator_thread_id},
                 )
 
+    async def unarchive(self, thread_id: str) -> None:
+        """Bring back an archived thread, since something in it is now unread."""
+        async with agent_thread_pr_state_lock(thread_id):
+            thread = await self.get(thread_id, fresh=True)
+            if thread is not None and thread.metadata.get("resolved") is True:
+                await self.update(thread_id, {"resolved": False, "resolved_at_ms": None})
+
     async def retitle(self, thread_id: str, title: str) -> None:
         """Give the thread a title of the system's choosing, unless a person renamed it."""
         metadata: dict[str, JsonValue] = {"title": title, "title_seed": None}
@@ -428,7 +467,7 @@ class ThreadStore:
         from openswe.tasks.messages import TaskMessage
 
         await self.copies.settled(thread.thread_id)
-        await RUNTIMES.runs_on(thread.runtime).delete(thread.thread_id)
+        await RUNTIMES.runs_on(thread.runtime, thread.metadata).delete(thread.thread_id)
         if thread.runtime == "mda":
             # MDA threads made before the Agent Server was sealed kept a copy here too.
             await RUNTIMES.local.delete(thread.thread_id)
@@ -463,7 +502,7 @@ class ThreadStore:
         validates them. ``timings`` gets the phases of the runtime's read, which add up over
         both reads of a thread it recreates.
         """
-        runtime = RUNTIMES.runs_on(thread.runtime)
+        runtime = RUNTIMES.runs_on(thread.runtime, thread.metadata)
         try:
             return await runtime.state(thread.thread_id, select=select, timings=timings)
         except (httpx.HTTPStatusError, httpx2.HTTPStatusError) as error:
@@ -480,6 +519,20 @@ class ThreadStore:
             )
         await runtime.create(thread.thread_id, for_mda(thread.metadata))
         return await runtime.state(thread.thread_id, select=select, timings=timings)
+
+    async def transcript_of(self, thread: IndexedThread) -> list[JsonValue]:
+        """Every message of the thread, oldest first.
+
+        A runtime whose state holds only the newest messages says so in
+        ``values.messages_window``; the rest are then read from its messages route.
+        """
+        values = (await self.state_of(thread, select=["values"])).get("values")
+        values = values if isinstance(values, dict) else {}
+        window = values.get("messages_window")
+        if thread.runtime == "mda" and isinstance(window, dict) and window.get("has_more"):
+            return await RUNTIMES.mda_for(thread.metadata).messages(thread.thread_id)
+        messages = values.get("messages")
+        return messages if isinstance(messages, list) else []
 
     async def client_state_of(
         self,
@@ -520,18 +573,37 @@ class ThreadStore:
         its type; ``None`` when there is none. Only MDA threads offload images."""
         if thread.runtime != "mda":
             return None
-        return await RUNTIMES.mda.blob(thread.thread_id, digest)
+        if await RUNTIMES.mda_runtime_for(thread.metadata).on_sandbox():
+            return (await self.sandbox_blobs(thread, [digest])).get(digest)
+        return await RUNTIMES.mda_for(thread.metadata).blob(thread.thread_id, digest)
+
+    async def sandbox_blobs(
+        self, thread: IndexedThread, digests: list[str]
+    ) -> dict[str, tuple[bytes, str]]:
+        """The images MDA offloaded from ``thread``'s state on a sandbox deployment, which
+        serves no blobs, read from the sandbox Robin bound the thread to when its run opened
+        it (``bind_sandbox``); none for a thread with no sandbox, or one on its owner's Mac."""
+        sandbox_id = thread.metadata.get("sandbox_id")
+        if not isinstance(sandbox_id, str) or not sandbox_id or thread.on_a_mac:
+            return {}
+        try:
+            return await RUNTIMES.mda.sandbox_blobs(sandbox_id, digests)
+        except httpx2.TimeoutException:
+            raise
+        except Exception:  # noqa: BLE001 -- an image the sandbox can't give is one it lacks
+            logger.warning(
+                "Could not read offloaded images from the thread's sandbox",
+                extra={"thread_id": thread.thread_id},
+                exc_info=True,
+            )
+            return {}
 
     async def inline_blobs(
         self, thread: IndexedThread, messages: Sequence[MutableMapping[str, object]]
     ) -> None:
         """Put the bytes of each image MDA offloaded back into ``messages``, which come from
         ``thread``'s state, so a copy of them on another thread doesn't need ``thread``'s
-        sandbox. An image MDA can't serve keeps its digest.
-
-        The digests are read concurrently, as many at once as the blob pool has connections.
-        Once a read times out the sandbox isn't answering, so reads not yet started are skipped
-        rather than each waiting out the timeout."""
+        sandbox. An image MDA can't serve keeps its digest."""
         offloaded: list[tuple[list[object], int, dict[str, object], str]] = []
         for message in messages:
             content = message.get("content")
@@ -541,21 +613,11 @@ class ThreadStore:
             for position, block in enumerate(blocks):
                 if isinstance(block, dict) and (digest := self._blob_digest(block)) is not None:
                     offloaded.append((blocks, position, block, digest))
-        digests = list(dict.fromkeys(digest for *_, digest in offloaded))
-        slots = asyncio.Semaphore(MDA_BLOB_CONNECTIONS)
-        unanswered = asyncio.Event()
-
-        async def read(digest: str) -> tuple[bytes, str] | None:
-            async with slots:
-                return (
-                    None
-                    if unanswered.is_set()
-                    else await self._blob_to_copy(thread, digest, unanswered)
-                )
-
-        blobs = dict(zip(digests, await asyncio.gather(*map(read, digests)), strict=True))
+        blobs = await self._blobs_to_copy(
+            thread, list(dict.fromkeys(digest for *_, digest in offloaded))
+        )
         for blocks, position, block, digest in offloaded:
-            if (blob := blobs[digest]) is None:
+            if (blob := blobs.get(digest)) is None:
                 continue
             blocks[position] = {
                 **self._without_blob_ref(block),
@@ -583,6 +645,42 @@ class ThreadStore:
         elif extras is not None:
             inlined["extras"] = extras
         return inlined
+
+    async def _blobs_to_copy(
+        self, thread: IndexedThread, digests: list[str]
+    ) -> Mapping[str, tuple[bytes, str] | None]:
+        """The images ``digests`` name in ``thread``'s state, for a copy; one MDA can't serve
+        is missing or ``None``.
+
+        On a sandbox deployment they are all read from the thread's sandbox at once
+        (:meth:`sandbox_blobs`). Otherwise each is read on its own, concurrently, as many at
+        once as the blob pool has connections. Once a read times out
+        the sandbox isn't answering, so reads not yet started are skipped rather than each
+        waiting out the timeout."""
+        if not digests:
+            return {}
+        if thread.runtime == "mda" and await RUNTIMES.mda_runtime_for(thread.metadata).on_sandbox():
+            try:
+                return await self.sandbox_blobs(thread, digests)
+            except httpx2.TimeoutException:  # the copy keeps the digests of the images it lacks
+                logger.warning(
+                    "Could not read offloaded images to copy",
+                    extra={"thread_id": thread.thread_id},
+                    exc_info=True,
+                )
+                return {}
+        slots = asyncio.Semaphore(MDA_BLOB_CONNECTIONS)
+        unanswered = asyncio.Event()
+
+        async def read(digest: str) -> tuple[bytes, str] | None:
+            async with slots:
+                return (
+                    None
+                    if unanswered.is_set()
+                    else await self._blob_to_copy(thread, digest, unanswered)
+                )
+
+        return dict(zip(digests, await asyncio.gather(*map(read, digests)), strict=True))
 
     async def _blob_to_copy(
         self, thread: IndexedThread, digest: str, unanswered: asyncio.Event
@@ -616,7 +714,6 @@ class ThreadStore:
         thread_id: str,
         *,
         reuse: bool = False,
-        runtime: index.Runtime | None = None,
     ) -> str:
         """The project the thread's latest run traced into, as its start recorded it, so
         links follow a routed thread even after its owner's groups or the routing change.
@@ -629,13 +726,10 @@ class ThreadStore:
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
         try:
-            resolved_runtime = runtime
-            if resolved_runtime is None:
-                thread = await self.get(thread_id)
-                resolved_runtime = thread.runtime if thread is not None else None
+            thread = await self.get(thread_id)
             run = (
-                await RUNTIMES.runs_on(resolved_runtime).latest_run(thread_id)
-                if resolved_runtime is not None
+                await RUNTIMES.runs_on(thread.runtime, thread.metadata).latest_run(thread_id)
+                if thread is not None
                 else None
             )
         except Exception:  # noqa: BLE001
@@ -667,7 +761,9 @@ class ThreadStore:
     async def read_latest_run(self, thread: IndexedThread) -> tuple[IndexedThread, MdaRun | None]:
         """Read the latest run and record its id and status in the thread index."""
         try:
-            run = await RUNTIMES.runs_on(thread.runtime).latest_run(thread.thread_id)
+            run = await RUNTIMES.runs_on(thread.runtime, thread.metadata).latest_run(
+                thread.thread_id
+            )
         except Exception:
             logger.warning(
                 "Could not read a thread's latest run",
@@ -721,7 +817,7 @@ class ThreadStore:
             return CommandReply.json(409, {"detail": refusal})
         write = ChannelWrite()
         if thread is not None and thread.runtime == "mda":
-            mda = RUNTIMES.mda_runtime
+            mda = RUNTIMES.mda_runtime_for(thread.metadata)
             if refusal is None:
                 try:
                     await mda.ensure_remote_thread(thread_id)
@@ -784,7 +880,7 @@ class ThreadStore:
             raise RunRefused(410, READ_ONLY)
         if thread.on_a_mac:
             thread = await self.move_off_mac(thread)
-        mda = RUNTIMES.mda_runtime
+        mda = RUNTIMES.mda_runtime_for(thread.metadata)
         # As its sender: in a channel's conversation, or in the thread's tenant.
         try:
             write = await mda.write_for(thread_id, thread.metadata, user_id=user_id)
@@ -810,6 +906,7 @@ class ThreadStore:
             run,
             starting_ms=starting_ms,
             write=write,
+            thread_metadata=thread.metadata,
             trace_headers=trace_headers,
         )
         post_metadata = _POST_RUN_METADATA.get()

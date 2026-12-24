@@ -88,6 +88,8 @@ class CollectionRules(BaseModel):
     server-side work; people read it but can't change it."""
 
 
+ReviewRepository = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+
 ReviewPath = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 
 
@@ -106,9 +108,22 @@ class ReviewStep(BaseModel):
     instructions: str = Field(min_length=1, max_length=16_000)
     writes: list[CollectionName] = Field(default_factory=list, max_length=8)
     browser: bool = False
+    comparisons: bool = False
     path: str | None = Field(default=None, min_length=1, max_length=512)
+    repositories: list[ReviewRepository] = Field(default_factory=list, max_length=64)
     paths: list[ReviewPath] = Field(default_factory=list, max_length=64)
     triage: str | None = Field(default=None, min_length=1, max_length=4_000)
+
+    @model_validator(mode="after")
+    def _comparisons_save_evidence(self) -> Self:
+        if self.comparisons and not (self.browser and self.writes):
+            raise ValueError("review.comparisons requires a browser and a writable collection")
+        return self
+
+    def supports_repository(self, repository: str) -> bool:
+        return not self.repositories or any(
+            name.lower() == repository.lower() for name in self.repositories
+        )
 
     @field_validator("path")
     @classmethod

@@ -1,5 +1,7 @@
+import * as Haptics from "expo-haptics"
+import { Image } from "expo-image"
 import { SymbolView, type SFSymbol } from "expo-symbols"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   ActivityIndicator,
   Animated,
@@ -10,30 +12,41 @@ import {
   View,
 } from "react-native"
 
-import { fileName, type DiffFile } from "../core/models"
+import { diffTotals, type BranchDiff } from "@/core/models"
 import {
   activitySummary,
   activityVerb,
   type ActivityGroup,
   type TodoItem,
+  type ToolActivity,
   type ToolKind,
+  type TranscriptImage,
   type TranscriptItem,
-} from "../core/transcript"
+} from "@/core/transcript"
 import {
   Card,
   ChangeCounts,
-  FileIcon,
   Separator,
   Symbol,
   usePulse,
-} from "../design/components"
-import { MarkdownText } from "../design/MarkdownText"
-import { Theme } from "../design/theme"
+} from "@/design/components"
+import { MarkdownText } from "@/design/MarkdownText"
+import { Theme } from "@/design/theme"
+import { useAgentStore } from "@/state/appModel"
 
 export function TranscriptItemView({ item }: { item: TranscriptItem }) {
   switch (item.kind) {
     case "user":
-      return <UserBubble text={item.text} queued={item.queued ?? false} />
+      return item.system ? (
+        <SystemNote text={item.text} />
+      ) : (
+        <UserBubble
+          text={item.text}
+          images={item.images ?? []}
+          queued={item.queued ?? false}
+          failed={item.failed ?? false}
+        />
+      )
     case "assistant":
       return <MarkdownText source={item.text} />
     case "activity":
@@ -43,14 +56,55 @@ export function TranscriptItemView({ item }: { item: TranscriptItem }) {
   }
 }
 
-const snappy = () =>
+/** A tap that folds or unfolds something: a tick under the finger, then the animated change. */
+const snappy = () => {
+  void Haptics.selectionAsync()
   LayoutAnimation.configureNext(
     LayoutAnimation.create(220, "easeInEaseOut", "opacity")
   )
+}
 
-/** What someone wrote; a follow-up still waiting for the run to end shows as queued. */
-function UserBubble({ text, queued }: { text: string; queued: boolean }) {
+/** A note from a system sender, such as an automation's prompt or a task's report. */
+function SystemNote({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false)
+  return (
+    <Pressable
+      onPress={() => {
+        snappy()
+        setExpanded(!expanded)
+      }}
+      style={{ flexDirection: "row", gap: 8 }}
+    >
+      <Symbol name="gearshape" size={13} color={Theme.textTertiary} />
+      <Text
+        style={{ flex: 1, fontSize: 14, color: Theme.textSecondary }}
+        numberOfLines={expanded ? undefined : 3}
+        selectable
+      >
+        {text}
+      </Text>
+    </Pressable>
+  )
+}
+
+/**
+ * What someone wrote; a follow-up still waiting for the run to end shows as
+ * queued, and a message the server refused as not sent.
+ */
+function UserBubble({
+  text,
+  images,
+  queued,
+  failed,
+}: {
+  text: string
+  images: TranscriptImage[]
+  queued: boolean
+  failed: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  // A long message shows its first lines until tapped.
+  const [overflows, setOverflows] = useState(false)
   return (
     <View
       style={{
@@ -60,24 +114,103 @@ function UserBubble({ text, queued }: { text: string; queued: boolean }) {
         opacity: queued ? 0.6 : 1,
       }}
     >
-      <Pressable
-        onPress={() => {
-          snappy()
-          setExpanded(!expanded)
-        }}
-        style={styles.bubble}
-      >
-        <Text
-          style={styles.bubbleText}
-          numberOfLines={expanded ? undefined : 8}
-          selectable
+      {images.length ? (
+        <View style={styles.userImages}>
+          {images.map((image, index) => (
+            <TranscriptImageView key={index} image={image} />
+          ))}
+        </View>
+      ) : null}
+      {text ? (
+        <Pressable
+          onPress={() => {
+            if (!overflows) return
+            snappy()
+            setExpanded(!expanded)
+          }}
+          style={[
+            styles.bubble,
+            !expanded && {
+              maxHeight: BUBBLE_COLLAPSED_HEIGHT,
+              overflow: "hidden",
+            },
+          ]}
         >
-          {text}
-        </Text>
-      </Pressable>
-      {queued ? (
+          <View
+            onLayout={({ nativeEvent }) =>
+              setOverflows(
+                nativeEvent.layout.height > BUBBLE_COLLAPSED_HEIGHT - 24
+              )
+            }
+          >
+            <MarkdownText source={text} trimEnd />
+          </View>
+        </Pressable>
+      ) : null}
+      {failed ? (
+        <Text style={{ fontSize: 13, color: Theme.error }}>Not sent</Text>
+      ) : queued ? (
         <Text style={{ fontSize: 13, color: Theme.textTertiary }}>Queued</Text>
       ) : null}
+    </View>
+  )
+}
+
+/** Eight lines of a person's message, and the bubble's padding. */
+const BUBBLE_COLLAPSED_HEIGHT = 8 * 23 + 24
+
+/**
+ * An image in the transcript, fitted to its own shape. A stored one loads
+ * through the session first.
+ */
+function TranscriptImageView({ image }: { image: TranscriptImage }) {
+  const { service } = useAgentStore()
+  // What the load of a stored image gave: its data URL, or null if it failed.
+  const [loaded, setLoaded] = useState<{
+    path: string
+    uri: string | null
+  } | null>(null)
+  const [aspectRatio, setAspectRatio] = useState(1)
+  const path = image.kind === "stored" ? image.path : null
+  useEffect(() => {
+    if (!path) return
+    let current = true
+    service.image(path).then(
+      (uri) => {
+        if (current) setLoaded({ path, uri })
+      },
+      () => {
+        if (current) setLoaded({ path, uri: null })
+      }
+    )
+    return () => {
+      current = false
+    }
+  }, [service, path])
+  const result = loaded?.path === path ? loaded : undefined
+  const uri = image.kind === "inline" ? image.uri : result?.uri
+  const failed = result?.uri === null
+  return (
+    <View style={[styles.image, { aspectRatio }]}>
+      {uri ? (
+        <Image
+          source={{ uri }}
+          contentFit="cover"
+          style={StyleSheet.absoluteFill}
+          onLoad={({ source }) =>
+            source.width > 0 &&
+            source.height > 0 &&
+            setAspectRatio(
+              Math.min(2, Math.max(0.5, source.width / source.height))
+            )
+          }
+          accessibilityLabel="Image"
+        />
+      ) : failed ? (
+        <Symbol name="photo" size={22} color={Theme.textTertiary} />
+      ) : (
+        <ActivityIndicator />
+      )}
     </View>
   )
 }
@@ -126,28 +259,83 @@ function ActivityRow({ group }: { group: ActivityGroup }) {
       {expanded ? (
         <View style={{ gap: 6, paddingLeft: 4 }}>
           {group.tools.map((tool, index) => (
-            <View
-              key={index}
-              style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
-            >
-              <View style={{ width: 18, alignItems: "center" }}>
-                <Symbol
-                  name={TOOL_SYMBOLS[tool.kind]}
-                  size={13}
-                  color={Theme.textTertiary}
-                />
-              </View>
-              <Text
-                style={[
-                  styles.toolDetail,
-                  tool.detail ? { fontFamily: "Menlo" } : null,
-                ]}
-                numberOfLines={1}
-                ellipsizeMode="middle"
-              >
-                {tool.detail ?? tool.name}
+            <ToolRow key={index} tool={tool} />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
+/** Output lines a tool row shows until its output is opened in full. */
+const OUTPUT_PREVIEW_LINES = 16
+
+/** One tool call, expandable to what the tool answered once it has. */
+function ToolRow({ tool }: { tool: ToolActivity }) {
+  const [expanded, setExpanded] = useState(false)
+  const [full, setFull] = useState(false)
+  const output = tool.output
+  const hasOutput = !!output && (!!output.text || output.images.length > 0)
+  const lines = output?.text.split("\n") ?? []
+  const truncated = !full && lines.length > OUTPUT_PREVIEW_LINES
+  return (
+    <View style={{ gap: 6 }}>
+      <Pressable
+        disabled={!hasOutput}
+        onPress={() => {
+          snappy()
+          setExpanded(!expanded)
+        }}
+        style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+      >
+        <View style={{ width: 18, alignItems: "center" }}>
+          <Symbol
+            name={TOOL_SYMBOLS[tool.kind]}
+            size={13}
+            color={output?.failed ? Theme.error : Theme.textTertiary}
+          />
+        </View>
+        <Text
+          style={[
+            styles.toolDetail,
+            tool.detail ? { fontFamily: "Menlo" } : null,
+          ]}
+          numberOfLines={expanded ? undefined : 1}
+          ellipsizeMode="middle"
+        >
+          {tool.detail ?? tool.name}
+        </Text>
+        {hasOutput ? (
+          <View
+            style={{ transform: [{ rotate: expanded ? "90deg" : "0deg" }] }}
+          >
+            <Symbol
+              name="chevron.right"
+              size={9}
+              color={Theme.textTertiary}
+              weight="semibold"
+            />
+          </View>
+        ) : null}
+      </Pressable>
+      {expanded && output ? (
+        <View style={styles.output}>
+          {output.text ? (
+            <Text style={styles.outputText} selectable>
+              {truncated
+                ? lines.slice(0, OUTPUT_PREVIEW_LINES).join("\n")
+                : output.text}
+            </Text>
+          ) : null}
+          {truncated ? (
+            <Pressable onPress={() => setFull(true)} hitSlop={6}>
+              <Text style={styles.outputMore}>
+                {lines.length - OUTPUT_PREVIEW_LINES} more lines
               </Text>
-            </View>
+            </Pressable>
+          ) : null}
+          {output.images.map((image, index) => (
+            <TranscriptImageView key={index} image={image} />
           ))}
         </View>
       ) : null}
@@ -256,16 +444,22 @@ export function WorkingIndicator() {
   )
 }
 
-/** "Changes 2" with each file and its counts; opens the full diff. */
 export function ChangesCard({
-  files,
+  diff,
   onPress,
 }: {
-  files: DiffFile[]
+  diff: BranchDiff
   onPress: () => void
 }) {
+  const totals = diff.truncated ? null : diffTotals(diff)
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={
+        totals
+          ? `Changes, ${totals.additions} additions, ${totals.deletions} deletions`
+          : "Changes, totals unavailable"
+      }
       onPress={onPress}
       style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
     >
@@ -279,12 +473,10 @@ export function ChangesCard({
             paddingVertical: 16,
           }}
         >
-          <Text style={{ fontSize: 17, color: Theme.textPrimary }}>
+          <Text style={{ fontSize: 17, color: Theme.textPrimary, flex: 1 }}>
             Changes
           </Text>
-          <Text style={{ fontSize: 17, color: Theme.textTertiary, flex: 1 }}>
-            {files.length}
-          </Text>
+          {totals ? <ChangeCounts {...totals} /> : null}
           <Symbol
             name="chevron.right"
             size={13}
@@ -292,48 +484,6 @@ export function ChangesCard({
             weight="semibold"
           />
         </View>
-        {files.slice(0, 8).map((file) => (
-          <View key={file.path}>
-            <Separator />
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 18,
-                paddingVertical: 14,
-              }}
-            >
-              <FileIcon path={file.path} />
-              <Text
-                style={{ fontSize: 16, color: Theme.textPrimary, flex: 1 }}
-                numberOfLines={1}
-              >
-                {fileName(file.path)}
-              </Text>
-              <ChangeCounts
-                additions={file.additions}
-                deletions={file.deletions}
-                size={16}
-              />
-            </View>
-          </View>
-        ))}
-        {files.length > 8 ? (
-          <>
-            <Separator />
-            <Text
-              style={{
-                fontSize: 15,
-                color: Theme.textTertiary,
-                paddingHorizontal: 18,
-                paddingVertical: 12,
-              }}
-            >
-              {files.length - 8} more files
-            </Text>
-          </>
-        ) : null}
       </Card>
     </Pressable>
   )
@@ -346,7 +496,32 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 12,
   },
-  bubbleText: { fontSize: 17, lineHeight: 23, color: Theme.textPrimary },
+  userImages: { alignItems: "flex-end", gap: 6 },
+  image: {
+    width: 220,
+    maxWidth: "100%",
+    borderRadius: 16,
+    borderCurve: "continuous",
+    overflow: "hidden",
+    backgroundColor: Theme.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  output: {
+    marginLeft: 26,
+    gap: 8,
+    padding: 10,
+    borderRadius: 10,
+    borderCurve: "continuous",
+    backgroundColor: Theme.surface,
+  },
+  outputText: {
+    fontFamily: "Menlo",
+    fontSize: 12,
+    lineHeight: 17,
+    color: Theme.textSecondary,
+  },
+  outputMore: { fontSize: 13, color: Theme.link },
   activity: { fontSize: 17 },
   toolDetail: { fontSize: 14, color: Theme.textTertiary, flexShrink: 1 },
   todoRow: {

@@ -72,14 +72,20 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from langgraph_sdk.errors import APIConnectionError, APIStatusError
 from langsmith import trace
+from managed_deepagents import ManagedRuntime
+from memory import INTERNAL_CHANNEL_PROVIDER
 from pydantic import BaseModel, JsonValue, TypeAdapter
-from runtime_api.catalog import JOINED_TASK_CONTEXT, Catalog, InboxSpec
+from runtime_api.catalog import JOINED_TASK_CONTEXT, ROUTES, Catalog, InboxSpec, kept_route
 from runtime_api.endpoint import call
 from runtime_api.loop import (
     INBOX,
+    MODEL_EXPERIMENT_KEY,
     MODEL_FAILED,
     MODEL_FALLBACK_KEY,
+    MODEL_ROUTE_KEPT_KEY,
+    MODEL_ROUTE_KEY,
     MODEL_SELECTION_KEY,
+    MODEL_SWITCH_KEY,
     PREPARE,
     REPLY_MODEL_ID_KEY,
     RUN_ATTEMPT_KEY,
@@ -92,6 +98,8 @@ from runtime_api.loop import (
     ModelFailed,
     ModelFallback,
     ModelResult,
+    ModelSwitch,
+    ModelSwitchReason,
     PhaseResult,
     Prepare,
     Prepared,
@@ -99,6 +107,7 @@ from runtime_api.loop import (
 )
 from runtime_api.model_errors import classify_exception, is_model_failure_reply
 from runtime_api.models import FABLE_MODEL_IDS, FallbackModels, chosen_model
+from runtime_api.route_questions import TaskRoute
 from runtime_api.workers import LAUNCH_WORKER, WORKER_LAUNCHED, Launch, Launched, LaunchReply
 
 from rt.backend import (
@@ -127,6 +136,7 @@ from rt.outbox import OUTBOX_KEY, carry
 from rt.routing import Route
 from rt.sandbox_binding import SandboxBinding
 from rt.sandbox_setup import sandbox_setup
+from rt.team_review import TeamReview
 from rt.tools import STATE_KEY, run_id, tool_report
 from rt.tracing import MIDDLEWARE_TRACE_POLICY
 
@@ -137,6 +147,8 @@ _json_object = TypeAdapter(dict[str, JsonValue])
 _json_dicts = TypeAdapter(list[dict[str, JsonValue]])
 _json_content = TypeAdapter(str | list[JsonValue])
 
+_SHADOW_REVIEW_GRACE_SECONDS: Final = 5
+
 DISPLAY_DESCRIPTION: Final = "display_description"
 LAUNCH_WORKER_TOOL: Final = "start_async_task"
 # deepagents' tools for the tasks it tracks; Open SWE's task tools track its workers.
@@ -146,8 +158,15 @@ _TRACKED_BY_OPEN_SWE: Final = frozenset(
 WORKER_GRANT_KEY: Final = "__worker_grant"
 # The catalog a run's graph is built from, planned by the backend as the run starts.
 CATALOG_KEY: Final = "__catalog"
-# What ``start_async_task`` takes besides deepagents' own arguments: the worker's model.
-_WORKER_MODEL_PROPERTIES: Final[Mapping[str, JsonValue]] = {
+# The launch arguments Robin consumes before calling deepagents.
+_WORKER_PROPERTIES: Final[Mapping[str, JsonValue]] = {
+    "user_requested": {
+        "type": "boolean",
+        "description": (
+            "True only if a person explicitly asked Robin to delegate this work to a subagent. "
+            "It shows the worker in the sidebar. Omit it for delegation Robin chose on its own."
+        ),
+    },
     "model_id": {
         "type": "string",
         "description": (
@@ -165,6 +184,8 @@ _WORKER_MODEL_PROPERTIES: Final[Mapping[str, JsonValue]] = {
         ),
     },
 }
+# Only an explicit pending label can be filled on a later turn, never a legacy checkpoint.
+_PENDING_TASK: Final = "pending"
 # Waits before launching again a worker MDA failed to start for a reason that may pass.
 _LAUNCH_RETRY_SECONDS: Final = (4.0, 12.0)
 # How long an inbox read started as a step's tools finished stands for the inbox at the
@@ -193,6 +214,8 @@ class RunState(AgentState):
     open_swe_prepared_for: NotRequired[Annotated[str, OmitFromOutput]]
     # The thread the state was prepared on: a Slack branch starts with its source's.
     open_swe_thread: NotRequired[Annotated[str, OmitFromOutput]]
+    # Trace only; never consulted by routing.
+    open_swe_thread_task_type: NotRequired[Annotated[str | None, OmitFromOutput]]
     # What the latest turn with git work named (``rt.git_evidence.GIT_KEY``).
     open_swe_git: NotRequired[Annotated[dict[str, JsonValue], OmitFromOutput]]
 
@@ -537,6 +560,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         self._pre_model = pre_model
         self._prepared_inbox = RunLocal(_PreparedInbox)
         self._inbox_ahead = RunLocal(_InboxAhead)
+        self._team_reviews = RunLocal(dict[str, asyncio.Task[None]])
 
     @property
     def _inbox(self) -> InboxSpec | None:
@@ -591,6 +615,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
     async def abefore_agent(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:
         turn_git(self._backend.run).carry(state)
         update, opened = await self._before_agent(state, runtime)
+        if update is not None and update.get("jump_to") == "end":
+            return self._carrying(state, update)
         held = {**state.get(STATE_KEY, {}), **_held(update)}
         run = self._backend.run
         external = run.sandbox.external
@@ -607,7 +633,9 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             record=run.trace.update,
         )
         if not external:
-            turn_git(run).start(files, held.get("work_dir"), sandbox_setup(run).done)
+            turn_git(run).start(
+                files, held.get("work_dir"), partial(sandbox_setup(run).done, retry=False)
+            )
         return self._carrying(state, update)
 
     @property
@@ -640,10 +668,14 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         trace = self._backend.run.trace
         trace.start()
         trace.update(self._trace_metadata())
-        if self._starts_thread(state):
+        starts_thread = self._starts_thread(state)
+        task_type = None if starts_thread else state.get("open_swe_thread_task_type")
+        if starts_thread:
             # Charts count threads by their first run, since they can count runs but not
             # the distinct threads they belong to.
             trace.update({"thread_start": True})
+        elif task_type and task_type != _PENDING_TASK:
+            trace.update({"thread_task_type": task_type})
         trace.tag(self._backend.run.catalog.trace_tags)
         # A run whose catalog names no sandbox ends here, on its trace, before it does anything.
         if self._backend.awaiting_adoption:
@@ -675,11 +707,13 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             opened = OpenedSandbox() if binds_later else await self._proxied(runtime, await opening)
             pre = self._backend.run.catalog.prepared
             receipts = self._backend.outbox.receiving()
+            memory_guidance = self._memory_guidance(runtime)
             pre_prepared = (
                 self._from_pre_prepared(
                     Prepared.model_validate(pre),
                     state,
                     has_unsent_receipts=bool(receipts.queued or receipts.events),
+                    memory_guidance=memory_guidance,
                 )
                 if binds_later and pre is not None
                 else None
@@ -704,8 +738,12 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
                         if self._inbox is not None
                         else None,
                         bind_later=binds_later,
+                        memory_guidance=memory_guidance,
                     ),
                 )
+            if prepared.jump_to == "end":
+                binding.abandon()
+                return _apply(prepared), False
             await loading
             self._prepared_inbox.get(self._backend.run).keep(prepared.inbox)
             # What the backend's preparation writes wins over where a turn starts from.
@@ -748,7 +786,47 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         update = {**update, "open_swe_prepared_for": invocation}
         if (thread_id := self._thread_id()) is not None:
             update["open_swe_thread"] = thread_id
+        if classified and (starts_thread or task_type == _PENDING_TASK):
+            task_type = self._accepted_task_type(classified, prepared)
+            if task_type:
+                trace.update({"thread_task_type": task_type})
+            update["open_swe_thread_task_type"] = task_type or _PENDING_TASK
+        elif starts_thread and "open_swe_thread_task_type" in state:
+            # A Slack branch may inherit the source's route, but never its task.
+            update["open_swe_thread_task_type"] = None
         return update, opened.error is None
+
+    def _accepted_task_type(
+        self, classified: Mapping[str, JsonValue], prepared: Prepared
+    ) -> str | None:
+        rules = self._loop.rules.routing
+        if rules is not None and rules.preclassified_route is not None:
+            outcome = rules.preclassified_task_type_outcome
+        elif prepared.preclassified_route is not None:
+            outcome = prepared.preclassified_task_type_outcome
+        else:
+            outcome = classified.get("jev_task_type_outcome")
+        task = classified.get("jev_task_type")
+        if outcome == "accepted" and isinstance(task, str) and task != TaskRoute.NO_TASK:
+            return task
+        return None
+
+    def _memory_guidance(self, runtime: Runtime) -> bool:
+        """Whether MDA mounts memory on this run, by ``memory.memory_is_internal``'s rule: a
+        run a channel started mounts it only from Slack, any other only where its scope is
+        internal."""
+        scope = self._backend.run.catalog.memory
+        if scope is None or not scope.internal:
+            return False
+        auth_user: object = get_config().get("configurable", {}).get("langgraph_auth_user")
+        channel_fields = (
+            auth_user.get(key) if isinstance(auth_user, Mapping) else getattr(auth_user, key, None)
+            for key in ("mda_source_provider", "mda_source_thread_id")
+        )
+        if not all(isinstance(field, str) and field.strip() for field in channel_fields):
+            return True
+        origin = runtime.thread.origin if isinstance(runtime, ManagedRuntime) else None
+        return origin is not None and origin.channel.provider == INTERNAL_CHANNEL_PROVIDER
 
     @staticmethod
     def _from_pre_prepared(
@@ -756,6 +834,7 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         state: RunState,
         *,
         has_unsent_receipts: bool = False,
+        memory_guidance: bool,
     ) -> Prepared | None:
         """Validate and filter pre-prepared context against checkpointed ``state``.
 
@@ -764,6 +843,10 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         """
         held_before = state.get(STATE_KEY, {})
         if not isinstance(held_before.get("rendered_system_prompt"), str):
+            return None
+        # Prepared ahead for a run with memory, it lacks the note that the prompt's memory
+        # guidance does not apply.
+        if not memory_guidance:
             return None
         if (
             prepared.execution_prompt is not None
@@ -802,7 +885,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             humans=human_messages(since_last_reply(state["messages"])),
             model_id=chosen("selected_model_id"),
             effort=chosen("selected_effort"),
-            model_route=chosen("model_route"),
+            model_route=kept_route(self._backend.run.route or held.get("model_route")),
+            model_experiment=self._backend.run.catalog.loop.model_experiment,
             invocation_id=self._backend.invocation_id,
             sender=prepared.sender,
         )
@@ -843,6 +927,15 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:
+        try:
+            return await self._before_model_hook(state, runtime)
+        except Exception, asyncio.CancelledError:
+            await self._finish_team_review(cancel=True)
+            raise
+
+    async def _before_model_hook(
+        self, state: RunState, runtime: Runtime
+    ) -> dict[str, object] | None:
         await self._ensure_adopted(state)
         self._backend.outbox.adopt(state)
         if self._loop.rules.offload_conversation:
@@ -959,8 +1052,22 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         await self._ensure_adopted(request.state)
+        run = self._backend.run
         with self._labeled():
-            response = await self._call_model(request, handler)
+            if (
+                run.graph == "reviewer"
+                and (invocation_run := _current_run_id()) is not None
+                and not _run_attempt()
+                and invocation_run not in (tasks := self._team_reviews.get(run))
+            ):
+                tasks[invocation_run] = asyncio.create_task(
+                    TeamReview.run(self._backend, invocation_run)
+                )
+            try:
+                response = await self._call_model(request, handler)
+            except Exception, asyncio.CancelledError:
+                await self._finish_team_review(cancel=True)
+                raise
         update: dict[str, object] = {}
         # A web follow-up the run took just now moves its answers there before any tool the
         # reply calls, or a reply posted for the model, reads where they go.
@@ -987,6 +1094,9 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         try:
             with self._labeled():
                 result = await handler(request)
+        except Exception, asyncio.CancelledError:
+            await self._finish_team_review(cancel=True)
+            raise
         finally:
             ahead.calling -= 1
         if not ahead.calling and self._inbox is not None:
@@ -1011,6 +1121,22 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         if isinstance(result.update, dict):
             return dataclasses.replace(result, update={**result.update, OUTBOX_KEY: carried})
         return result
+
+    async def _finish_team_review(self, *, cancel: bool = False) -> None:
+        run = self._backend.run
+        if (
+            run.graph == "reviewer"
+            and (invocation_run := _current_run_id()) is not None
+            and (task := self._team_reviews.get(run).get(invocation_run)) is not None
+        ):
+            if not cancel:
+                _, pending = await asyncio.wait((task,), timeout=_SHADOW_REVIEW_GRACE_SECONDS)
+                if not pending:
+                    if not task.cancelled():
+                        task.result()
+                    return
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _labeled(self) -> AbstractContextManager[None]:
         """Tag the call made inside with the person, repo and branch."""
@@ -1113,9 +1239,13 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
 
     @hook_config(can_jump_to=["model", "end"])
     async def aafter_model(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:  # noqa: ARG002
-        await self._ensure_adopted(state)
-        self._backend.outbox.adopt(state)
-        return self._carrying(state, await self._after_model(state))
+        try:
+            await self._ensure_adopted(state)
+            self._backend.outbox.adopt(state)
+            return self._carrying(state, await self._after_model(state))
+        except Exception, asyncio.CancelledError:
+            await self._finish_team_review(cancel=True)
+            raise
 
     async def _after_model(self, state: RunState) -> dict[str, object] | None:
         last = state["messages"][-1] if state["messages"] else None
@@ -1125,15 +1255,20 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         return _apply(await self._loop.after_model(state))
 
     async def aafter_agent(self, state: RunState, runtime: Runtime) -> dict[str, object] | None:  # noqa: ARG002
-        await self._ensure_adopted(state)
-        self._backend.outbox.adopt(state)
-        git = turn_git(self._backend.run)
-        git.finish()
-        update = await self._after_agent(state)
-        if carried := await git.carried_update():
-            update = {**(update or {}), **carried}
-        # What the backend has not taken by now waits in the thread's state for its next run.
-        return self._carrying(state, update)
+        try:
+            await self._ensure_adopted(state)
+            self._backend.outbox.adopt(state)
+            git = turn_git(self._backend.run)
+            git.finish()
+            update = await self._after_agent(state)
+            if carried := await git.carried_update():
+                update = {**(update or {}), **carried}
+            await self._finish_team_review()
+            # What the backend has not taken by now waits in the thread's state for its next run.
+            return self._carrying(state, update)
+        except Exception, asyncio.CancelledError:
+            await self._finish_team_review(cancel=True)
+            raise
 
     async def _after_agent(self, state: RunState) -> dict[str, object] | None:
         run = self._backend.run
@@ -1150,7 +1285,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             try:
                 await self._bound_at_end()
             finally:
-                run.trace.end(self._trace_metadata(), turn_git(run).finished)
+                git = turn_git(run)
+                run.trace.end(self._trace_metadata(), git.finished, git.start_commits)
 
     async def _bound_at_end(self) -> None:
         """Let a sandbox the run opened behind its preparation be bound to the thread before
@@ -1197,8 +1333,9 @@ class ReportRepliesMiddleware(AgentMiddleware):
         """Stamp ``response``'s replies and queue them for the backend."""
         held = request.state.get(STATE_KEY)
         held = held if isinstance(held, Mapping) else {}
-        route = held.get("model_route")
-        route = route if isinstance(route, str) and route else None
+        # The run's own route, which a route Jev was unsure of never leaves in ``held``.
+        route = kept_route(self._backend.run.route or held.get("model_route"))
+        experiment = self._backend.run.catalog.loop.model_experiment
         # Read per call: a worker learns its invocation only once it adopts its run.
         invocation_id = self._backend.invocation_id
         fell_back = _ON_FALLBACK.get()
@@ -1206,16 +1343,30 @@ class ReportRepliesMiddleware(AgentMiddleware):
         model_id = _REPLY_MODEL_ID.get() if not inside else None
         selection = held.get(MODEL_SELECTION_KEY) if not inside else None
         attempt = _run_attempt() if not inside else None
+        switch = (
+            self._switch(request, held, model_id, fell_back=fell_back is not None)
+            if model_id
+            else None
+        )
         for message in response.result:
             if isinstance(message, AIMessage):
                 message.response_metadata = {
                     **message.response_metadata,
                     **({MODEL_FALLBACK_KEY: dict(fell_back)} if fell_back else {}),
+                    **({MODEL_SWITCH_KEY: dict(switch)} if switch else {}),
                     **({REPLY_MODEL_ID_KEY: model_id} if model_id else {}),
                     **({MODEL_SELECTION_KEY: selection} if selection is not None else {}),
                     **({RUN_ATTEMPT_KEY: attempt} if attempt is not None else {}),
                     **({} if inside else {RUN_STARTED_AT_KEY: self._backend.run.started_at_ms}),
-                    **({"open_swe_model_route": route} if route else {}),
+                    **(
+                        {
+                            MODEL_ROUTE_KEY: route,
+                            MODEL_ROUTE_KEPT_KEY: self._backend.run.route_kept,
+                        }
+                        if route
+                        else {}
+                    ),
+                    **({MODEL_EXPERIMENT_KEY: experiment} if experiment else {}),
                     **(
                         {
                             "open_swe_invocation_id": invocation_id,
@@ -1248,6 +1399,43 @@ class ReportRepliesMiddleware(AgentMiddleware):
         )
         if not inside:
             answered.yet = True
+
+    def _switch(
+        self,
+        request: ModelRequest,
+        held: Mapping[str, object],
+        model_id: str,
+        *,
+        fell_back: bool,
+    ) -> ModelSwitch | None:
+        """How the reply's model differs from the one that wrote the conversation's previous
+        reply; None when it is the same model, or no earlier reply says which it was."""
+        previous = next(
+            (
+                message.response_metadata
+                for message in reversed(request.messages)
+                if isinstance(message, AIMessage)
+                and isinstance(message.response_metadata.get(REPLY_MODEL_ID_KEY), str)
+            ),
+            None,
+        )
+        if previous is None or previous[REPLY_MODEL_ID_KEY] == model_id:
+            return None
+        previous_model = cast(str, previous[REPLY_MODEL_ID_KEY])
+        planned = request.state.get("open_swe_call")
+        vision = ModelCall.model_validate(planned).vision if isinstance(planned, Mapping) else None
+        reason: ModelSwitchReason
+        if fell_back or previous.get(MODEL_FALLBACK_KEY):
+            reason = "provider_fallback"
+        elif vision is not None and vision.model_id in (model_id, previous_model):
+            reason = "image_input"
+        elif held.get("requested_model") == model_id:
+            reason = "requested"
+        elif self._backend.run.route in ROUTES:
+            reason = "routed"
+        else:
+            reason = "other"
+        return {"previous": previous_model, "reason": reason}
 
     @staticmethod
     def _first_in_thread(state: Mapping[str, object]) -> bool:
@@ -1394,7 +1582,7 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         # deepagents' launch, with the worker's model to pick as well.
         tools = [
-            self._tools.extended(tool, _WORKER_MODEL_PROPERTIES)
+            self._tools.extended(tool, _WORKER_PROPERTIES)
             if isinstance(tool, BaseTool) and tool.name == LAUNCH_WORKER_TOOL
             else tool
             for tool in request.tools
@@ -1419,23 +1607,23 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
             return await handler(request)
         args = tool_call["args"]
         description = args.get("description")
-        picked = {name: args.get(name) for name in _WORKER_MODEL_PROPERTIES}
-        if any(value is not None and not isinstance(value, str) for value in picked.values()):
+        picked = (args.get("model_id"), args.get("effort"))
+        if any(value is not None and not isinstance(value, str) for value in picked):
             return _refused(tool_call["name"], tool_call_id, "model_id and effort must be strings.")
         model_id, effort = (
-            value.strip() if isinstance(value, str) and value.strip() else None
-            for value in picked.values()
+            value.strip() if isinstance(value, str) and value.strip() else None for value in picked
         )
         launch = Launch(
             tool_call_id=tool_call_id,
             instructions=description if isinstance(description, str) else "",
             model_id=model_id,
             effort=effort,
+            user_requested=args.get("user_requested") is True,
         )
         request = request.override(
             tool_call={
                 **tool_call,
-                "args": {k: v for k, v in args.items() if k not in _WORKER_MODEL_PROPERTIES},
+                "args": {k: v for k, v in args.items() if k not in _WORKER_PROPERTIES},
             }
         )
         try:
@@ -1502,7 +1690,9 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
 
     def _launch_catalog(self, launch: Launch, reply: LaunchReply) -> Catalog:
         """The catalog the worker's graph is built from until it adopts its own: its
-        coordinator's, with the model picked for the worker, which deepagents summarizes with.
+        coordinator's, with the model the backend resolved for the worker, which deepagents
+        summarizes with. That differs from the coordinator's when picked, or when routing
+        moved the thread off the model the coordinator's run started on.
 
         It names no sandbox: the coordinator's catalog was planned as its run started, maybe
         before its thread had one, so only the worker's adopted catalog names the sandbox
@@ -1513,12 +1703,9 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
         picked = launch.model_id is not None or launch.effort is not None
         # The graph keeps its model for the whole run, past the backend's Fable switch,
         # so a Fable pick takes it only from its adopted catalog's own calls.
-        if (
-            models is None
-            or reply.model_id is None
-            or not picked
-            or reply.model_id in FABLE_MODEL_IDS
-        ):
+        if models is None or reply.model_id is None or reply.model_id in FABLE_MODEL_IDS:
+            return catalog
+        if not picked and reply.model_id == models.model.model_id:
             return catalog
         model = chosen_model(reply.model_id, reply.effort, fallbacks=FallbackModels.of(models))
         return catalog.model_copy(update={"models": models.model_copy(update={"model": model})})

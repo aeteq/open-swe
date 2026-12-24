@@ -166,6 +166,14 @@ The bound recovery tool uses Robin's bot credential for production Homebase, not
 It checks the current failed candidate and both retry budgets before writing.
 Set the workflow quarantine endpoint to production Homebase and verify in a controlled queue run that a retry picks up only the intended new identity.
 
+GitHub schedules non-blocking LangChainPlus advisory CI hourly at minute 7 (UTC), independently of queue recovery.
+The run compares its `main` SHA with the previous scheduled run’s SHA regardless of outcome, skipping the suites if `main` has not moved.
+With recovery and validation configured, Robin polls for failed scheduled runs and investigates PRs and direct commits in the recorded range.
+The GitHub App needs Actions read access, not `workflow_run` subscriptions.
+Each verified failure gets one internal alert and a private investigation.
+Robin opens a focused fix PR as the GitHub App only after verifying the defect still affects current `main` and checking for an existing fix.
+An hourly run's recorded range helps triage, but does not authorize quarantine or culprit attribution.
+
 For an approved retry whose candidate, base and queue members are unchanged, the controller reopens the failed attempt once and asks the gateway to rerun the failed suite in the same GitHub run.
 The gateway accepts it only for its own failed service-validation dispatch when every failed job belongs to one suite, and reruns that suite's trusted setup job.
 GitHub repeats the setup job and everything that depends on it, so the suite fetches a fresh quarantine snapshot and passing suites and smoke are not repeated.
@@ -175,7 +183,7 @@ A refused rerun, failures in smoke or several suites, or a second retry falls ba
 Deploy the gateway before the controller; until then reruns are refused and retries stay fresh.
 
 The dispatch gateway owns GitHub writes: workflow dispatch and reruns, passing-check publication, and native queue removal.
-Robin's controller retains diagnosis, pause/resume state, dependency checks, and outcome reconciliation; its native-queue GitHub token is read-only.
+Robin's controller retains diagnosis, pause/resume state, and outcome reconciliation; its native-queue GitHub token is read-only.
 
 The gateway policy `allow_main_advance` (default false; enable with a new policy revision) permits successful tests to approve a replacement candidate after main advances, only for the same ordered queue entries and PR heads under unchanged validation policy.
 The check records both tested and accepted SHAs; failed old runs retry on current main within the original batch budget, while changed membership requires fresh testing.
@@ -185,6 +193,7 @@ Deferral sends a `POST` to the sibling `deferrals` endpoint of the configured `d
 The request includes the exact original dispatch body, recovery request key, queue entry ID, PR number/head SHA, and persisted batch deadline.
 Its signature is HMAC-SHA256 over `b"deferral:" + body` with the existing dispatch secret.
 The gateway verifies the original dispatch receipt and current workflow policy, repository, candidate lineage, and selected member before recording a single durable deferral intent for that attempt; it can include multiple exact members via `additional_members`.
+Deferral only removes explicitly selected candidate members; queued PRs that share their commits remain subject to normal validation.
 The recovery deadline remains bounded to one day after the original attempt deadline, allowing a timed-out attempt to be diagnosed within the batch's remaining budget.
 The gateway uses its configured App with repository-scoped `merge_queues: write`, plus read-only contents, metadata, and pull requests.
 Neither the gateway nor Robin repeats an uncertain removal: Robin reads GitHub to confirm the outcome and requires a fresh validation attempt for the surviving candidate.

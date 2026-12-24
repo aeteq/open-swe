@@ -1,6 +1,6 @@
 {
   "name": "open-swe-desktop",
-  "version": "0.3.27",
+  "version": "0.3.29",
   "private": true,
   "description": "Experimental Robin desktop client",
   "main": "build/main.cjs",
@@ -48,6 +48,10 @@
         "to": "icon.png"
       },
       {
+        "from": "resources/holiday-icon.png",
+        "to": "holiday-icon.png"
+      },
+      {
         "from": "../cli/dist/robin",
         "to": "bin/robin"
       },
@@ -64,6 +68,7 @@
       "gatekeeperAssess": false,
       "entitlements": "entitlements.mac.plist",
       "extendInfo": {
+        "NSMicrophoneUsageDescription": "Robin uses the microphone for local voice dictation.",
         "NSUserActivityTypes": [
           "NSUserActivityTypeBrowsingWeb"
         ]

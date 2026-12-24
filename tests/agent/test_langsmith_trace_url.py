@@ -291,10 +291,12 @@ async def test_trace_link_uses_the_recorded_project_even_after_configuration_is_
     monkeypatch.delenv("ROBIN_TRACE_PROJECT_GROUPS", raising=False)
     monkeypatch.setenv("LANGSMITH_TENANT_ID", "workspace")
     # The thread's latest run was routed before the configuration was removed.
-    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda")))
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda", metadata={}))
+    )
     latest = AsyncMock(return_value=SimpleNamespace(metadata={TRACE_PROJECT_KEY: "restricted"}))
     monkeypatch.setattr(
-        store.RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest)
+        store.RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest)
     )
     monkeypatch.setattr(
         ls_utils, "resolve_project_id_by_name", _resolver({"restricted": "project-id"})
@@ -310,10 +312,12 @@ async def test_trace_links_reuse_the_latest_runs_answer_until_it_expires(
 ) -> None:
     clock = [1000.0]
     monkeypatch.setattr(store.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda")))
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda", metadata={}))
+    )
     latest = AsyncMock(return_value=SimpleNamespace(metadata={TRACE_PROJECT_KEY: "restricted"}))
     monkeypatch.setattr(
-        store.RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest)
+        store.RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest)
     )
 
     assert await THREADS.trace_project("thread-1", reuse=True) == "restricted"
@@ -327,10 +331,12 @@ async def test_trace_links_reuse_the_latest_runs_answer_until_it_expires(
 
 
 async def test_feedback_reads_the_trace_project_afresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda")))
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda", metadata={}))
+    )
     latest = AsyncMock(return_value=SimpleNamespace(metadata={TRACE_PROJECT_KEY: "old"}))
     monkeypatch.setattr(
-        store.RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest)
+        store.RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest)
     )
     assert await THREADS.trace_project("thread-1", reuse=True) == "old"
 
@@ -340,10 +346,12 @@ async def test_feedback_reads_the_trace_project_afresh(monkeypatch: pytest.Monke
 
 async def test_a_thread_with_no_run_yet_is_not_reused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A link built before a routed thread's first run must not keep the default project."""
-    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda")))
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda", metadata={}))
+    )
     latest = AsyncMock(return_value=None)
     monkeypatch.setattr(
-        store.RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest)
+        store.RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest)
     )
     assert await THREADS.trace_project("thread-1", reuse=True) == default_trace_project()
 
@@ -354,7 +362,9 @@ async def test_a_thread_with_no_run_yet_is_not_reused(monkeypatch: pytest.Monkey
 async def test_trace_project_reads_again_after_a_failed_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda")))
+    monkeypatch.setattr(
+        THREADS, "get", AsyncMock(return_value=SimpleNamespace(runtime="mda", metadata={}))
+    )
     latest = AsyncMock(
         side_effect=[
             RuntimeError("runtime down"),
@@ -362,8 +372,51 @@ async def test_trace_project_reads_again_after_a_failed_read(
         ]
     )
     monkeypatch.setattr(
-        store.RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest)
+        store.RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest)
     )
 
     assert await THREADS.trace_project("thread-1", reuse=True) == default_trace_project()
     assert await THREADS.trace_project("thread-1", reuse=True) == "restricted"
+
+
+@pytest.mark.parametrize(
+    ("run", "expected_session"),
+    [
+        ({"metadata": {TRACE_PROJECT_KEY: "routed"}}, "routed-id"),
+        ({"metadata": {}}, "default-id"),
+        (None, None),
+        ("unreachable", None),
+    ],
+)
+async def test_feedback_names_the_project_of_the_run_on_its_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    run: dict[str, object] | str | None,
+    expected_session: str | None,
+) -> None:
+    from openswe.threads import runtimes
+
+    async def get_run(thread_id: str, run_id: str) -> SimpleNamespace | None:
+        assert (thread_id, run_id) == ("thread-1", "run-1")
+        if run == "unreachable":
+            raise LangSmithError("MDA is unreachable")
+        return None if run is None else SimpleNamespace(**run)
+
+    async def runtime_of(_self: object, thread_id: str) -> SimpleNamespace:
+        assert thread_id == "thread-1"
+        return SimpleNamespace(run=get_run)
+
+    created = AsyncMock()
+    monkeypatch.setattr(runtimes.Runtimes, "mda_runtime_of", runtime_of)
+    monkeypatch.setattr(ls_utils, "_build_langsmith_feedback_clients", lambda: (("key", "url"),))
+    monkeypatch.setattr(
+        ls_utils,
+        "async_langsmith_client",
+        lambda *_: SimpleNamespace(create_feedback=created),
+    )
+    monkeypatch.setattr(ls_utils, "resolve_project_id_by_name", _resolver({"routed": "routed-id"}))
+    monkeypatch.setattr(ls_utils, "default_trace_project_id", AsyncMock(return_value="default-id"))
+
+    assert await ls_utils.create_langsmith_feedback("run-1", "key", thread_id="thread-1", score=1)
+
+    assert created.await_args is not None
+    assert created.await_args.kwargs["session_id"] == expected_session

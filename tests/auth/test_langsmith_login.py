@@ -16,15 +16,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from langchain_core.runnables import RunnableConfig
-from runtime_api.loop import GatewayCredential
+from runtime_api.agent_access_tokens import AgentAccessToken, AgentAccessTokens
+from runtime_api.loop import GatewayCredential, GatewayPerson
 from sqlalchemy import event, select, update
 
 from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.dashboard import auth_routes, authentication, langsmith_login, langsmith_oauth, oauth
+from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
 from openswe.dashboard.langsmith_login import LangSmithAccount
 from openswe.dashboard.login_lost import login_lost
 from openswe.dashboard.oauth_credentials import load_credential, save_credential
-from openswe.dashboard.principal import DashboardPrincipal
+from openswe.dashboard.principal import DashboardPrincipal, LangSmithCaller
 from openswe.dashboard.profiles import PROFILES, get_profile
 from openswe.dashboard.profiles import router as profiles_router
 from openswe.dashboard.user_preferences import USER_PREFERENCES
@@ -331,6 +333,27 @@ async def test_langsmith_credentials_authenticate_without_a_robin_cookie(
     assert forwarded["x-tenant-id"] == server.deployment_workspace
     for key, value in headers.items():
         assert forwarded[key] == ("_ls_oauth_user=langsmith-session" if key == "Cookie" else value)
+    # The request's own calls to LangSmith carry the credential LangSmith just verified,
+    # and no stored grant was made for them.
+    caller = LangSmithCaller.of_request(session)
+    assert caller is not None and caller.subject == server.subject
+    assert httpx2.Headers(caller.headers()) == httpx2.Headers(
+        {**{key: forwarded[key] for key in headers}, "X-Tenant-Id": server.deployment_workspace}
+    )
+
+
+@pytest.mark.parametrize(
+    "headers", [{"X-Api-Key": "deployment-key"}, {"Authorization": "Bearer deployment-key"}]
+)
+async def test_robins_own_key_never_authenticates_a_dashboard_request(
+    langsmith_client, headers: dict[str, str]
+) -> None:
+    """A request's credential is forwarded to LangSmith as the person, so Robin's own key
+    must never pass as one."""
+    server, client = langsmith_client
+    response = await client.get("/dashboard/api/me", headers=headers)
+    assert response.status_code == 403
+    assert not server.request_headers
 
 
 @pytest.mark.parametrize("cookie", ["analytics_id=abc", '_ls_oauth_user=" "'])
@@ -1423,3 +1446,188 @@ async def test_a_billed_run_without_a_usable_login(
             assert "sign in to Robin again" in credential.unavailable
     # Only a lapsed login is theirs to fix, so only then are they told.
     assert told == ([user_id] if case == "lapsed" else [])
+
+
+@pytest.mark.parametrize(
+    "case", ["sent", "automation", "never_linked", "not_a_member", "not_installed", "down"]
+)
+async def test_with_agent_access_tokens_a_run_names_its_person_instead_of_their_login(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The backend names the person for the runtime to mint its own token, once Agent Auth
+    minted one naming them here; their stored login is never read. Someone Agent Auth won't
+    name is told before any model call, and an automation's run names its cron."""
+    monkeypatch.setenv("ROBIN_AGENT_ACCESS_TOKENS", "true")
+    monkeypatch.setattr(langsmith_oauth, "langsmith_oauth_configured", lambda: False)
+    monkeypatch.setattr(langsmith_oauth, "OAUTH_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(
+        langsmith_oauth, "langsmith_access_token", AsyncMock(side_effect=AssertionError("login"))
+    )
+    monkeypatch.setattr(
+        langsmith_login.LANGSMITH_ORG_DISCOVERY, "resolve", AsyncMock(return_value=("org", "ws"))
+    )
+    answers = {
+        "not_a_member": (400, {"ls_error": "user_not_in_workspace"}),
+        "not_installed": (400, {"ls_error": "agent_not_registered"}),
+        "down": (503, {"ls_error": "dependency_down"}),
+    }
+    forms: list[dict[str, list[str]]] = []
+
+    def agent_auth(request: httpx2.Request) -> httpx2.Response:
+        forms.append(parse_qs(request.content.decode()))
+        status, body = answers.get(case, (200, {"access_token": "minted", "expires_in": 300}))
+        return httpx2.Response(status, json=body)
+
+    tokens = AgentAccessTokens(
+        token_url="https://langsmith.test/token",
+        deployment_key="backend-key",
+        transport=httpx2.MockTransport(agent_auth),
+    )
+    monkeypatch.setattr(PERSON_TOKENS, "client", lambda: tokens)
+    user_id = uuid4()
+    linked = (
+        [] if case == "never_linked" else [UserIdentity(provider="langsmith", external_id="ls-1")]
+    )
+    person = Mock(id=user_id, identities=linked, github_login="", email="o@x.test")
+    monkeypatch.setattr(User, "get", AsyncMock(return_value=person))
+    cron = "44444444-4444-4444-8444-444444444444"
+    config: RunnableConfig = (
+        {"metadata": {SENDER_USER_KEY: str(user_id)}}
+        if case == "sent"
+        else {
+            "configurable": {"schedule_id": cron},
+            "metadata": {"billing_bucket": "user", "billed_robin_user_id": str(user_id)},
+        }
+    )
+    access = langsmith_oauth.LangSmithModelAccess.for_run(config)
+
+    credential = await access.credential()
+
+    if case in {"sent", "automation"}:
+        named = GatewayPerson(
+            ls_user_id="ls-1", workspace_id="ws", cron_id=cron if case == "automation" else None
+        )
+        assert credential == GatewayCredential(person=named)
+        token = await access.token()
+        assert isinstance(token, AgentAccessToken) and token.value == "minted"
+        assert forms[0]["ls_user_id"] == ["ls-1"]
+        assert forms[0].get("ls_trigger_id") == ([cron] if case == "automation" else None)
+    elif case == "never_linked":
+        assert credential == GatewayCredential()
+    else:
+        assert credential.person is None and credential.unavailable is not None
+        assert "o@x.test's" in credential.unavailable
+        expected = {
+            "not_a_member": "no longer a member",
+            "not_installed": "won't let Robin",
+            "down": "couldn't get",
+        }[case]
+        assert expected in credential.unavailable
+        assert len(forms) == (2 if case == "down" else 1)
+
+
+@pytest.mark.parametrize(
+    "case", ["sender_read_failed", "owner_read_failed", "owner_missing", "workspace", "key"]
+)
+async def test_with_agent_access_tokens_unresolved_billing_cannot_use_the_deployment_key(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    monkeypatch.setenv("ROBIN_AGENT_ACCESS_TOKENS", "true")
+    monkeypatch.delenv("ROBIN_AGENT_AUTH_API_KEY", raising=False)
+    user_id = uuid4()
+    person = Mock(
+        identities=[UserIdentity(provider="langsmith", external_id="ls-1")],
+        github_login="octocat",
+    )
+    monkeypatch.setattr(
+        User,
+        "get",
+        AsyncMock(
+            return_value=None if case == "owner_missing" else person,
+            side_effect=TimeoutError("user read failed") if case.endswith("read_failed") else None,
+        ),
+    )
+    monkeypatch.setattr(
+        langsmith_login.LANGSMITH_ORG_DISCOVERY,
+        "resolve",
+        AsyncMock(
+            return_value=("org", "ws"),
+            side_effect=HTTPException(503, "workspace unavailable")
+            if case == "workspace"
+            else None,
+        ),
+    )
+    sent = case == "sender_read_failed"
+    config: RunnableConfig = {
+        "metadata": (
+            {SENDER_USER_KEY: str(user_id)}
+            if sent
+            else {"billing_bucket": "user", "billed_robin_user_id": str(user_id)}
+        )
+    }
+
+    credential = await langsmith_oauth.LangSmithModelAccess.for_run(config).credential()
+
+    assert credential.unavailable is not None
+    assert "rather than call models on another account" in credential.unavailable
+    assert credential.person is None and credential.token is None
+
+
+async def test_with_agent_access_tokens_user_groups_come_from_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace routing reads a person's groups from the gateway with a token naming them,
+    never their stored login, and keeps the answer like the stored login's; a gateway
+    answer about someone else is not used."""
+    from openswe.dashboard import agent_access_tokens
+
+    monkeypatch.setenv("ROBIN_AGENT_ACCESS_TOKENS", "true")
+    monkeypatch.setenv("LANGSMITH_GATEWAY_BASE_URL", "https://gateway.test")
+    monkeypatch.setattr(
+        langsmith_login.LangSmithLogin,
+        "authorize_user",
+        AsyncMock(side_effect=AssertionError("stored login")),
+    )
+    monkeypatch.setattr(
+        langsmith_login.LANGSMITH_ORG_DISCOVERY, "resolve", AsyncMock(return_value=("org", "ws"))
+    )
+    tokens = AgentAccessTokens(
+        token_url="https://langsmith.test/token",
+        deployment_key="backend-key",
+        transport=httpx2.MockTransport(
+            lambda _: httpx2.Response(200, json={"access_token": "minted", "expires_in": 300})
+        ),
+    )
+    monkeypatch.setattr(PERSON_TOKENS, "client", lambda: tokens)
+    answer = {"workspace_id": "ws", "ls_user_id": "ls-1"}
+    seen: list[httpx2.Request] = []
+
+    def gateway(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                **answer,
+                "organization_id": "org",
+                "user_group_ids": ["workspace-group"],
+                "organization_user_group_ids": ["org-group"],
+            },
+        )
+
+    monkeypatch.setattr(
+        agent_access_tokens, "pooled_transport", lambda: httpx2.MockTransport(gateway)
+    )
+    person = Mock(id=uuid4(), identities=[UserIdentity(provider="langsmith", external_id="ls-1")])
+    login = langsmith_login.LangSmithLogin()
+
+    assert await login.user_group_ids(person, "ls-1") == {"workspace-group", "org-group"}
+    assert await login.user_group_ids(person, "ls-1") == {"workspace-group", "org-group"}
+    assert len(seen) == 1
+    assert str(seen[0].url) == "https://gateway.test/v1/agent-access-token/caller"
+    assert seen[0].headers["X-LangSmith-Agent-Access-Token"] == "minted"
+    assert "authorization" not in seen[0].headers
+
+    langsmith_login.LANGSMITH_USER_GROUPS.clear()
+    answer["ls_user_id"] = "someone-else"
+    with pytest.raises(ValueError, match="someone else"):
+        await login.user_group_ids(person, "ls-1")

@@ -17,6 +17,7 @@ from openswe.threads import (
     handlers,
     listing,
     plan_api,
+    runtimes,
     store,
     summary,
     workflow_approval_api,
@@ -56,6 +57,7 @@ def private_thread(monkeypatch, request):
     for module in (handlers, listing, tools):
         monkeypatch.setattr(module, "langgraph_client", lambda: client)
     serve_threads_from(monkeypatch, client.threads.get)
+    monkeypatch.setattr(store.THREADS, "state_of", client.threads.get_state)
     monkeypatch.setattr(
         handlers, "_thread_summary", AsyncMock(side_effect=lambda t, **_: t["metadata"])
     )
@@ -468,7 +470,9 @@ async def sharing_store(private_thread, monkeypatch):
         handlers,
         "RUNTIMES",
         SimpleNamespace(
-            runs_on=lambda _: SimpleNamespace(has_active_run=AsyncMock(return_value=False)),
+            runs_on=lambda _runtime, _metadata: SimpleNamespace(
+                has_active_run=AsyncMock(return_value=False)
+            ),
             mda=SimpleNamespace(seed_messages=AsyncMock()),
         ),
     )
@@ -642,7 +646,7 @@ async def test_publish_refuses_live_runs(private_thread, monkeypatch):
     monkeypatch.setattr(
         store.RUNTIMES,
         "runs_on",
-        lambda _: SimpleNamespace(has_active_run=AsyncMock(return_value=True)),
+        lambda _runtime, _metadata: SimpleNamespace(has_active_run=AsyncMock(return_value=True)),
     )
     with pytest.raises(HTTPException) as exc:
         await handlers.share_thread("private-thread", "alice")
@@ -697,6 +701,17 @@ async def test_continue_privately_copies_transcript_and_drops_linkage(private_th
     assert copied[0]["additional_kwargs"]["x"] == 1
 
 
+@pytest.fixture
+def _on_an_agent_server(monkeypatch) -> None:
+    """MDA runs on an Agent Server, which serves the thread's offloaded images itself."""
+    monkeypatch.setattr(
+        runtimes.Runtimes,
+        "mda_runtime",
+        property(lambda _self: runtimes.MdaRuntime("http://mda.test", sandbox=False)),
+    )
+
+
+@pytest.mark.usefixtures("_on_an_agent_server")
 async def test_continue_privately_inlines_images_mda_offloaded(
     private_thread, registry_db, monkeypatch
 ):
@@ -739,6 +754,7 @@ async def test_continue_privately_inlines_images_mda_offloaded(
     ]
 
 
+@pytest.mark.usefixtures("_on_an_agent_server")
 async def test_continue_privately_stops_reading_images_once_the_sandbox_times_out(
     private_thread, registry_db, monkeypatch
 ):

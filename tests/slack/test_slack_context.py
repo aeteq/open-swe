@@ -15,6 +15,7 @@ from runtime_api.provenance import PROVENANCE_KEY, Provenance
 from runtime_api.slack import SlackMessageOrigin
 
 from openswe.agent_api.connections import SENDER_USER_KEY
+from openswe.dashboard.agent_access_tokens import RobinNotAvailable
 from openswe.dashboard.langsmith_login import LangSmithAccessToken
 from openswe.github.token_scope import GITHUB_TOKEN_REPOSITORIES_KEY
 from openswe.routing.store import INTEGRATIONS
@@ -421,7 +422,7 @@ def _setup_slack_mention_fakes(
         return {"U123": "Mason", "U456": "Teammate"}
 
     async def fake_resolve_slack_links_in_context(
-        context_messages: list[dict], user_names_by_id: dict[str, str]
+        context_messages: list[dict], user_names_by_id: dict[str, str], *, channel_id: str
     ) -> tuple[str, list[str]]:
         captured["context_messages"] = context_messages
         captured["user_names_by_id"] = user_names_by_id
@@ -1182,7 +1183,7 @@ def bot_run(monkeypatch, allowed_bot):
     return request, client.threads, captured
 
 
-@pytest.mark.parametrize("reason", ["unlinked", "revoked"])
+@pytest.mark.parametrize("reason", ["unlinked", "revoked", "unavailable"])
 @pytest.mark.parametrize("opening", ["new", "placeholder", "public-user", "public-system"])
 async def test_signed_out_ask_answers_without_borrowing_an_account(
     monkeypatch, bot_run, opening, reason
@@ -1206,6 +1207,15 @@ async def test_signed_out_ask_answers_without_borrowing_an_account(
         authorization = slack_webhooks.SlackAuthorization("U123", None, None, "revoked")
         monkeypatch.setattr(
             slack_webhooks.SlackAuthorization, "resolve", AsyncMock(return_value=authorization)
+        )
+    elif reason == "unavailable":
+        # A linked sender while Agent Auth refuses Robin in its workspace.
+        linked = User(identities=[UserIdentity(provider="github", external_id="1", login="ada")])
+        monkeypatch.setattr(User, "for_identity", AsyncMock(return_value=linked))
+        monkeypatch.setattr(
+            slack_webhooks.LangSmithLogin,
+            "authorize_member",
+            AsyncMock(side_effect=RobinNotAvailable()),
         )
     if opening == "placeholder":
         threads.metadata = {
@@ -2110,3 +2120,23 @@ async def test_performance_directive_switches_unless_quoted(
     # Without a pick the thread stays on Auto, so the web picker keeps it there.
     if not switches:
         assert pin == {"model_selection": "auto"}
+
+
+class TestStructuredSlackContext:
+    def test_bot_summary_and_details(self) -> None:
+        message = {
+            "bot_id": "B1",
+            "text": "Incident summary",
+            "blocks": [
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_section",
+                            "elements": [{"type": "text", "text": "Details"}],
+                        }
+                    ],
+                }
+            ],
+        }
+        assert "Incident summary\nDetails" in format_slack_messages_for_prompt([message])

@@ -85,6 +85,9 @@ async def test_a_reply_counts_its_uncached_input_apart_from_the_cache(
             "model_provider": "google_genai",
             "model_name": "gemini-4-carbon",
             "open_swe_invocation_id": "invocation-1",
+            "open_swe_model_route": "performance",
+            "open_swe_model_route_kept": False,
+            "open_swe_model_experiment": "router",
         },
     )
 
@@ -95,7 +98,10 @@ async def test_a_reply_counts_its_uncached_input_apart_from_the_cache(
         billed_robin_user_id="user-1",
     )
 
-    tags = f"openswe_env:production,provider:google_genai,model:gemini-4-carbon,call_position:{position}"
+    tags = (
+        "openswe_env:production,provider:google_genai,model:gemini-4-carbon,"
+        f"call_position:{position},model_route:performance,model_experiment:router"
+    )
     uncached = input_tokens - cache_read - cache_creation
     assert dogstatsd.recv(4096).decode().splitlines() == [
         f"openswe_model_usage_tokens:{uncached}|c|#token_type:input,{tags}",
@@ -127,6 +133,9 @@ async def test_a_reply_counts_its_uncached_input_apart_from_the_cache(
             "output_tokens": 10,
             "billed_robin_user_id": "user-1",
             "model_failure": None,
+            "model_route": "performance",
+            "model_route_kept": False,
+            "model_experiment": "router",
         }.items()
     )
     assert observed[1].__dict__["cost_usd"] == pytest.approx(
@@ -148,7 +157,10 @@ async def test_an_uncached_reply_still_counts_zero_cache_tokens(
 
     await ModelUsageMetrics.record([reply], position="first")
 
-    tags = "openswe_env:production,provider:openai,model:gpt-6.1,call_position:first"
+    tags = (
+        "openswe_env:production,provider:openai,model:gpt-6.1,call_position:first,"
+        "model_route:none,model_experiment:none"
+    )
     assert dogstatsd.recv(4096).decode().splitlines() == [
         f"openswe_model_usage_tokens:30000|c|#token_type:input,{tags}",
         f"openswe_model_usage_tokens:0|c|#token_type:cache_read,{tags}",
@@ -230,6 +242,10 @@ async def test_anthropic_cache_writes_use_their_ttl_rates(
 
     (observed,) = [r for r in caplog.records if r.message == "Model usage observed"]
     assert observed.__dict__["cost_usd"] == pytest.approx(4.56)
+    # What the uncached input and both cache writes cost over cache reads.
+    assert observed.__dict__["cache_miss_cost_usd"] == pytest.approx(
+        10_000 * 3.6e-6 + 100_000 * 4.6e-6 + 500_000 * 7.6e-6
+    )
     assert observed.__dict__["uncached_input_tokens"] == 10_000
     assert observed.__dict__["cache_creation_tokens"] == 600_000
 
@@ -249,6 +265,7 @@ async def test_a_model_langsmith_does_not_price_logs_no_cost(
 
     (observed,) = [r for r in caplog.records if r.message == "Model usage observed"]
     assert observed.__dict__["cost_usd"] is None
+    assert observed.__dict__["cache_miss_cost_usd"] is None
     assert observed.__dict__["billed_robin_user_id"] is None
 
 

@@ -9,7 +9,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Final, Literal, Self
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 from langgraph_sdk.schema import ThreadSelectField
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
@@ -36,6 +36,11 @@ SelectField = Literal[
 STOPPED_AT_KEY: Final = "stopped_at_ms"
 # The MDA tenant a thread was created in. Set once at creation; updates never change it.
 MDA_TENANT_KEY: Final = "mda_tenant"
+# The MDA deployment a thread runs on, when not the one at MDA_RUNTIME_URL: POORWILL for
+# the one at MDA_POORWILL_RUNTIME_URL. Set once at creation; updates never change it, so
+# every later read, run and cancel finds the thread where it was made.
+MDA_DEPLOYMENT_KEY: Final = "mda_deployment"
+POORWILL: Final = "poorwill"
 _LIVE_RUN: Final = frozenset({"pending", "running"})
 # What the index keeps of an Agent Server thread; its values are its whole conversation.
 INDEXED_FIELDS: Final[list[ThreadSelectField]] = [
@@ -45,7 +50,28 @@ INDEXED_FIELDS: Final[list[ThreadSelectField]] = [
     "created_at",
     "updated_at",
 ]
-_COLUMNS: Final = "thread_id, runtime, metadata, status, created_at, updated_at"
+# A thread made before its owner linked GitHub names them ``user:<owner_user_id>``, while
+# their session and every later thread name them by their GitHub login. The thread's owner
+# is ``owner_user_id``, so it reads as that person's GitHub login once they link one, unless
+# another person's GitHub identity carries the same login, as after a rename and reuse.
+_METADATA: Final = """(CASE
+    WHEN metadata->>'owner_login' = 'user:' || (metadata->>'owner_user_id') THEN metadata
+        || coalesce((
+            SELECT jsonb_build_object('owner_login', github.login) FROM user_identity AS github
+            WHERE github.user_id = CAST(metadata->>'owner_user_id' AS uuid)
+              AND github.provider = 'github' AND github.login <> ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_identity AS other
+                  WHERE other.provider = 'github'
+                    AND lower(other.login) = lower(github.login)
+                    AND other.user_id <> github.user_id
+              )
+            ORDER BY github.external_id
+            LIMIT 1
+        ), '{}'::jsonb)
+    ELSE metadata
+END) AS metadata"""
+_COLUMNS: Final = f"thread_id, runtime, {_METADATA}, status, created_at, updated_at"
 # The thread's sidebar title, derived as ``summary.metadata_title`` does.
 _TITLE: Final = """(CASE
     WHEN jsonb_typeof(metadata->'title') = 'string' AND btrim(metadata->>'title') <> ''
@@ -126,6 +152,41 @@ class IndexedThread(BaseModel):
     def from_row(cls, row: RowMapping) -> Self:
         return cls.model_validate(dict(row))
 
+    @classmethod
+    async def sandbox_caller(cls, sandbox_id: str, *, limit: int) -> tuple[Self, bool] | None:
+        """Read the first non-worker binding and its pinned owner's GitHub link together."""
+        async with reads() as conn:
+            row = (
+                (
+                    await conn.execute(
+                        text(f"""
+                        WITH bound AS (
+                            SELECT {_COLUMNS} FROM thread_index
+                            WHERE metadata @> CAST(:filter AS jsonb)
+                            ORDER BY created_at, thread_id
+                            LIMIT :limit
+                        )
+                        SELECT {_COLUMNS}, coalesce((
+                            SELECT login <> '' FROM user_identity
+                            WHERE user_id = CAST(bound.metadata->>'owner_user_id' AS uuid)
+                              AND provider = 'github'
+                            ORDER BY external_id
+                            LIMIT 1
+                        ), false) AS owner_has_github
+                        FROM bound
+                        WHERE metadata->>'task_id' IS NULL
+                          AND (SELECT count(*) FROM bound) < :limit
+                        ORDER BY created_at, thread_id
+                        LIMIT 1
+                    """),
+                        {"filter": json.dumps({"sandbox_id": sandbox_id}), "limit": limit},
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        return (cls.from_row(row), bool(row["owner_has_github"])) if row else None
+
     @property
     def latest_run_live(self) -> bool:
         """Whether the latest run recorded in its metadata is still pending or running."""
@@ -166,7 +227,14 @@ class IndexedThread(BaseModel):
         return {
             key: value
             for key, value in metadata.items()
-            if key not in {MDA_TENANT_KEY, "relayed_thread", "user_mount_scope", "user_files_owner"}
+            if key
+            not in {
+                MDA_TENANT_KEY,
+                MDA_DEPLOYMENT_KEY,
+                "relayed_thread",
+                "user_mount_scope",
+                "user_files_owner",
+            }
         }
 
     async def update_if_current(
@@ -330,6 +398,22 @@ class ThreadSearch(BaseModel):
                 text(f"SELECT count(*) FROM thread_index WHERE {where}"), params
             )
         return int(counted or 0)
+
+
+class OwnedThreadSearch(ThreadSearch):
+    owner_id: UUID
+    owner_login: str
+
+    def _where(self) -> tuple[str, dict[str, object]]:
+        where, params = super()._where()
+        params["owner"] = json.dumps({"owner_user_id": str(self.owner_id)})
+        params["owner_login"] = self.owner_login.strip().lower()
+        return (
+            f"{where} AND (metadata @> CAST(:owner AS jsonb) OR "
+            "(metadata->>'owner_user_id' IS NULL AND "
+            "lower(btrim(metadata->>'owner_login')) = :owner_login))",
+            params,
+        )
 
 
 async def has_sandbox(sandbox_id: str) -> bool:

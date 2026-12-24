@@ -13,6 +13,7 @@ Admins control allowlisted Slack bots globally with the `slack_bot_trigger_mode`
 The bot allowlist always applies.
 In `true` mode, unmentioned bot thread replies are ignored and unmentioned starts are limited to one per bot per channel per minute.
 Admins can enable the thread composer model picker under **Model Routing** in **Defaults**, or use `manage_feature_flags` (`model_selection_enabled`); it is off by default.
+Admins can choose Gemini 4 Neon for Fast, Balanced or Performance in **Model Routing**, but not as a role default or backup.
 Shadow reviews (experimental) run a second reviewer on another model over a sample of pull requests without posting anything; an admin sets them under **Defaults** or uses `manage_review_shadow`.
 **Auto-review spend limit** caps how much Robin spends on automatic push-triggered re-reviews for a pull request before pausing automatic reviews and posting a notice with a link to resume (default `$10`; `0` disables the cap); an admin sets it under **Defaults** or with `patch_settings(resource="instance", ...)` (`review_auto_spend_limit_usd`).
 Sandboxes' GitHub API budget meters the GitHub API calls each thread's sandbox makes on Robin's App token: by default it only counts and logs them (observe); in enforce it caps each thread's calls an hour and pauses them when the shared quota runs low.
@@ -58,6 +59,7 @@ Publication does not stop the source sandbox.
   Auto ignores the effort.
   A blank or unsupported effort falls back to the model default.
 - **Settings → Git** (`/my-settings/git`): default repository, base branch, branch prefix, and pull request draft/review preferences.
+  Automatic babysitting on GitHub **Merge when ready** is off by default, gated by the admin feature flag `baby_sit_on_auto_merge_enabled`, and tool-only per user: `save_user_settings` with `baby_sit_on_auto_merge` (boolean).
 - **Settings → Instructions** (`/my-settings/instructions`): personal standing instructions.
 - **Connections** (below Skills in the main sidebar at `/agents/connections`, also under **Settings → Connections** at `/my-settings/connections`): an **Accounts** section showing whether GitHub (connected after LangSmith sign-in; required for coding features), Slack and their LangSmith sign-in are connected, which Robin needs to work; below it, a searchable **Integrations** table of LangSmith Managed Tools connections (connect or disconnect; used in their private threads) and custom remote MCP connections they add for themselves via **Add custom integration** (or ask you to propose one with `add_managed_tools_server`); other threads use Robin's bot kit, with accounts a LangSmith workspace admin connected for the bot, and workspace services and the bot kit are managed in LangSmith.
   The table lists the person's kit servers only, and its **Sandbox** column lets a person turn a connection on for their private threads' sandboxes, so the sandbox's HTTPS calls to the connection's hosts carry their own token, added by the sandbox proxy and never put in the sandbox; a built-in sign-in (Google, Microsoft, Salesforce, Linear, LinkedIn) turns on at once for its fixed hosts, while any other connection opens a **Sandbox hosts** dialog when turned on, asking which hosts it may answer for (one per line, at most 20, pre-filled from the hosts its provider is bound to; the server's refusal of a host, such as one outside the origins Agent Auth allows, shows in the dialog; don't wildcard domains that run other customers' code, like `*.force.com`), and an **Edit hosts** button on an enabled one reopens it; one that is on can always be turned off.
@@ -67,13 +69,16 @@ Publication does not stop the source sandbox.
 - **Code review** (`/review`): configure auto-review repositories.
   **Review styles** (`/review/styles`) and **Repository instructions** (`/agents/instructions`) manage per-repository review and agent guidance.
 - **Automations** (`/agents/automations`): every user can create personal automations and manage their own; admins can manage any.
+  Pick a named icon or emoji in the automation editor, or pass `icon` to `create_automation` or `update_automation` (`icon:<key>` or `emoji:<one emoji>`).
+  Pass `icon: null` in an update to restore the default.
   In the web or desktop editor, the **Skills** section lets the creator of a personal, non-admin automation review and pin one personal SKILL.md revision.
   The attachment does not grant access to other skill files.
   Detaching on save pauses the automation.
   Skill approval is a human-only action.
   Schedule triggers accept an IANA time zone (for example, America/New_York) and follow its daylight saving changes; omitted time zones preserve UTC scheduling.
-  A personal automation, an admin's included, runs as its creator on Auto model routing and is billed to them, with no cap on how many they keep or how much each spends.
-  Admins also create **system** automations, which belong to the deployment and may pick any model.
+  A personal automation runs as its creator and is billed to them.
+  It uses **Auto** unless you pick a model and reasoning effort in the editor or with `create_automation` or `update_automation`.
+  Admins also create **system** automations, which belong to the deployment and use the workspace default unless a model is selected.
   An automation an admin creates, personal or system, may run as an admin thread.
   People see their own automations; only admins see system ones, and they switch the list to **All** to inspect, pause or delete anyone's, as `list_automations` does with `all_users`.
 - **Usage** (`/usage`): view agent usage and reviewer statistics.

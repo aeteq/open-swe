@@ -4,14 +4,16 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Final, Self
+from typing import Final, Literal, Self
 from uuid import NAMESPACE_URL, UUID, uuid5, uuid7
 
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from runtime_api.slack import SlackNotice
 from sqlalchemy import select
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
@@ -52,7 +54,7 @@ from openswe.merge_queue.store import (
 )
 from openswe.prompts import prompt
 from openswe.run_config import RunConfig
-from openswe.slack.blocks import escape
+from openswe.slack.blocks import escape, mrkdwn
 from openswe.slack.channels import SlackChannel
 from openswe.slack.http import SlackClient
 from openswe.slack.records import bind_slack_thread_id, lookup_slack_thread_id
@@ -65,6 +67,9 @@ from openswe.users.models import User
 
 JOB: Final = "merge_queue_recovery"
 REPAIR_JOB: Final = "merge_queue_conflict_repair"
+REPAIR_CI_FOLLOWUPS: Final = 10
+REPAIR_PREDECESSOR_FOLLOWUPS: Final = 15
+REPAIR_WAKEUP_LIMIT: Final = REPAIR_PREDECESSOR_FOLLOWUPS + REPAIR_CI_FOLLOWUPS
 WATCHDOG: Final = "merge-queue-watchdog"
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,11 @@ class SlackMessage(BaseModel):
     ts: str
     user: str | None = None
     metadata: dict[str, JsonValue] | None = None
+
+
+RepairStage = Literal[
+    "conflict_with_main", "conflict_in_queue", "unverified", "updating", "check_queue"
+]
 
 
 class ConflictRepair(BaseModel):
@@ -85,6 +95,8 @@ class ConflictRepair(BaseModel):
     recipient_id: str
     notice_ts: str
     report_only: bool = False
+    requeue_seen: bool = False
+    queue_predecessors: tuple[int, ...] = ()
 
     @property
     def deadline(self) -> datetime:
@@ -95,6 +107,31 @@ class ConflictRepair(BaseModel):
         return str(
             uuid5(self.queue_id, f"{REPAIR_JOB}:{self.request.number}:{self.request.head_sha}")
         )
+
+    def event_key(self, stage: str) -> str:
+        return f"{REPAIR_JOB}:{self.thread_id}:{self.request.entry_id}:{stage}"
+
+    @classmethod
+    async def bound_to(cls, cfg: RunConfig) -> Self | None:
+        if not cfg.thread_id or cfg.origin != RunOrigin.AUTOMATION or cfg.source != "dashboard":
+            return None
+        thread = await THREADS.get(cfg.thread_id)
+        if thread is None or thread.metadata.get("visibility") != "private":
+            return None
+        key = thread.metadata.get("merge_queue_repair")
+        if not isinstance(key, str) or not key.startswith(f"{REPAIR_JOB}:{cfg.thread_id}:"):
+            return None
+        job = await jobs.get(key)
+        if job is None or job.kind != REPAIR_JOB:
+            return None
+        work = cls.model_validate(job.payload)
+        if (
+            not work.report_only
+            or key != work.event_key("outcome")
+            or thread.metadata.get("owner_user_id") != str(work.operator_id)
+        ):
+            return None
+        return work
 
     def removal_id(self, pull: DequeuedPull | None, repository: str, actor: int) -> str | None:
         if (
@@ -134,8 +171,9 @@ class QueueRecovery:
         self.config, self.queue = config, queue
 
     @classmethod
-    async def current(cls) -> Self:
-        config = await QueueConfiguration.load()
+    async def current(cls, config: QueueConfiguration | None = None) -> Self:
+        if config is None:
+            config = await QueueConfiguration.load()
         if config is None or config.mode != "native" or config.recovery is None:
             raise PermissionError("Automatic queue recovery is disabled")
         repository = await Repository.get(config.repository)
@@ -155,6 +193,11 @@ class QueueRecovery:
         return cls(config, queue)
 
     async def operator(self) -> User:
+        user = await self.operator_identity()
+        await self.require_slack_channel()
+        return user
+
+    async def operator_identity(self) -> User:
         settings = self.config.recovery
         assert settings is not None
         user = await User.get(settings.operator_id)
@@ -165,10 +208,15 @@ class QueueRecovery:
             or user.email.lower() not in self.config.operator_emails
         ):
             raise PermissionError("Recovery requires a linked, authorized queue operator")
+        return user
+
+    async def require_slack_channel(self) -> SlackChannel:
+        settings = self.config.recovery
+        assert settings is not None
         channel = await SlackChannel.load(settings.channel_id, use_cache=False)
         if channel is None or not channel.can_listen:
             raise PermissionError("Recovery channel is no longer verified and readable")
-        return user
+        return channel
 
     @retry(
         retry=retry_if_exception_type(QueueBusy),
@@ -334,6 +382,7 @@ class QueueRecovery:
         *,
         enqueue_event_id: str | None = None,
         conflict_source: ConflictSource | None = None,
+        queue_predecessors: tuple[int, ...] = (),
     ) -> None:
         if self.config.recovery is None:
             return
@@ -350,6 +399,10 @@ class QueueRecovery:
             and not result.uncertain
             and not result.forbidden
             and removed == expected
+            and not result.stack_removed
+            and bool(enqueue_event_id)
+            and self.config.policy.validation is not None
+            and (conflict_source != "queue" or bool(queue_predecessors))
         )
         operator = await self.operator()
         owner, repo = self.config.repository.split("/", 1)
@@ -412,6 +465,15 @@ class QueueRecovery:
             )
         elif removed == expected:
             text = f"Merge queue update: {who}, Robin dequeued {link}.\n"
+            if result.stack_removed:
+                others = ", ".join(
+                    f"<https://github.com/{self.config.repository}/pull/{other}|#{other}>"
+                    for other in result.stack_removed
+                )
+                text += (
+                    f"GitHub also removed {others} from the queue because they're in the same "
+                    "stack. Requeue them once this PR is fixed.\n"
+                )
             if conflict_source == "main":
                 if request.reason == "unmergeable":
                     text += (
@@ -420,7 +482,7 @@ class QueueRecovery:
                     )
                 else:
                     text += "Issue: GitHub reported a conflict with main.\n"
-                if repair and enqueue_event_id and self.config.policy.validation is not None:
+                if repair:
                     text += (
                         "Robin will attempt to update the PR from main and requeue it when "
                         "safe, and will send an update here."
@@ -431,13 +493,30 @@ class QueueRecovery:
                 text += (
                     "Issue: GitHub marked this PR unmergeable in the merge queue. "
                     "It conflicts with an earlier queued PR.\n"
-                    "You can tag Robin here and ask it to watch this PR, update it from main "
-                    "once the blocker merges, and requeue it when safe."
+                )
+                if repair:
+                    text += (
+                        "Robin will watch for the conflict to clear, update this PR from main "
+                        "if needed, and requeue it when safe."
+                    )
+                else:
+                    text += (
+                        "Automatic recovery is unavailable for this removal. You can ask Robin "
+                        "here to watch the PR and requeue it when safe."
+                    )
+            elif repair:
+                text += (
+                    f"Issue: {issue}\n"
+                    "Robin will investigate automatically. If it verifies a queue blocker, "
+                    "it will wait for it to clear and requeue this PR when safe."
                 )
             else:
                 text += f"Issue: {issue}\nSuggested fix: {fix}, pass checks, and requeue the PR."
-                if repair:
-                    text += " Robin may investigate whether it can safely repair the conflict."
+            if repair:
+                text += (
+                    " To opt out, reply here asking Robin to stop recovery. "
+                    "Robin checks replies before making changes."
+                )
         else:
             assert removed is not None
             text = (
@@ -462,14 +541,17 @@ class QueueRecovery:
                 channel_id=self.config.recovery.channel_id,
                 recipient_id=(user.slack_user_id if user else None) or operator.slack_user_id,
                 notice_ts=notice_ts,
+                queue_predecessors=queue_predecessors if conflict_source == "queue" else (),
             )
             for report in (True, False):
                 await jobs.schedule(
                     REPAIR_JOB,
                     work.model_copy(update={"report_only": report}).model_dump(mode="json"),
-                    key=f"{REPAIR_JOB}:{work.thread_id}"
-                    + (f":{request.entry_id}:outcome" if report else ""),
-                    due_at=work.deadline if report else datetime.now(UTC) + timedelta(seconds=15),
+                    key=work.event_key("outcome") if report else f"{REPAIR_JOB}:{work.thread_id}",
+                    due_at=work.deadline
+                    if report
+                    else datetime.now(UTC)
+                    + timedelta(seconds=60 if work.queue_predecessors else 15),
                     replace=False,
                 )
 
@@ -532,6 +614,7 @@ class QueueRecovery:
         *,
         oldest: datetime | None = None,
         thread_ts: str | None = None,
+        notice_kind: str | None = None,
     ) -> str:
         # Reconcile an uncertain send before posting again. The stable client id is a
         # second deduplication layer when Slack has not made its history visible yet.
@@ -578,6 +661,17 @@ class QueueRecovery:
                     break
 
             posted = await slack.chat_postMessage(
+                blocks=(
+                    None
+                    if notice_kind is None
+                    else [
+                        {
+                            "type": "section",
+                            "block_id": SlackNotice(kind=notice_kind, key=event_id).block_id,
+                            "text": mrkdwn(text),
+                        }
+                    ]
+                ),
                 channel=settings.channel_id,
                 text=text,
                 thread_ts=None if root else thread_ts,
@@ -808,24 +902,27 @@ class QueueRecovery:
             await event_claims.release(scope, key)
 
     async def create_thread(
-        self, thread_id: str, operator: User, *, watchdog: bool = False, repair: bool = False
+        self,
+        thread_id: str,
+        operator: User,
+        *,
+        kind: Literal["recovery", "watchdog", "repair", "advisory"] = "recovery",
+        repair_key: str | None = None,
     ) -> IndexedThread:
         owner, name = self.config.repository.split("/", 1)
-        private = watchdog or repair
-        title = (
-            "Merge queue conflict repair"
-            if repair
-            else "Merge queue watchdog"
-            if watchdog
-            else "Merge queue recovery"
-        )
-        marker = {"merge_queue_watchdog" if watchdog else "merge_queue_recovery": True}
+        private = kind != "recovery"
+        title = {
+            "repair": "Merge queue conflict repair",
+            "watchdog": "Merge queue watchdog",
+            "recovery": "Merge queue recovery",
+            "advisory": "Merge queue advisory triage",
+        }[kind]
         return await THREADS.create(
             thread_id,
             title=title,
             metadata={
                 "source": "dashboard" if private else "slack",
-                **({} if repair else marker),
+                f"merge_queue_{kind}": repair_key if kind == "repair" else True,
                 "visibility": "private" if private else "public",
                 "owner_type": "user",
                 "owner_user_id": str(operator.id),
@@ -861,46 +958,173 @@ class QueueRecovery:
         ):
             return
         async with asyncio.timeout(90):
-            await service.handle_conflict_repair(work)
+            if work.report_only:
+                await service.report_conflict_outcome(job, work)
+            else:
+                await service.handle_conflict_repair(work)
+
+    async def post_repair_update(self, work: ConflictRepair, stage: str, text: str) -> None:
+        await self.post_once(
+            None,
+            work.event_key(stage),
+            f"<@{work.recipient_id}> PR #{work.request.number}: {text}",
+            thread_ts=work.notice_ts,
+            notice_kind=REPAIR_JOB,
+        )
+
+    async def repair_progress(
+        self, cfg: RunConfig, work: ConflictRepair, stage: RepairStage, predecessor: int | None
+    ) -> None:
+        from openswe.merge_queue.controller import QueueController
+
+        settings = self.config.recovery
+        validation = self.config.policy.validation
+        if (
+            cfg.origin != RunOrigin.AUTOMATION
+            or cfg.source != "dashboard"
+            or cfg.thread_id != work.thread_id
+            or not work.report_only
+            or datetime.now(UTC) >= work.deadline
+            or settings is None
+            or settings.channel_id != work.channel_id
+            or settings.operator_id != work.operator_id
+            or self.config.repository_id != work.request.repository_id
+            or not settings.repairs_conflicts(self.config.repository)
+            or validation is None
+        ):
+            raise PermissionError("No active conflict recovery is bound to this run")
+        operator = await self.operator()
+        if (
+            not cfg.github_login
+            or cfg.github_login.casefold() != operator.github_login.casefold()
+            or cfg.user_id not in (None, str(operator.id))
+        ):
+            raise PermissionError("Only the configured recovery operator may report progress")
+        if stage == "check_queue":
+            await jobs.run_now(work.event_key("outcome"))
+            return
+        if predecessor is not None and (
+            stage != "updating" or predecessor not in work.queue_predecessors
+        ):
+            raise ValueError("A named predecessor must belong to the recorded blocking prefix")
+
+        async with QueueController(self.config).open_repo(self.queue) as repo:
+            pull = await repo.pull_request(work.request.number).dequeue_state()
+            if not work.removal_id(pull, self.config.repository, validation.dispatch_actor_id):
+                raise ValueError("The original dequeued PR state changed")
+            if predecessor is not None:
+                blocker = await repo.pull_request(predecessor).dequeue_state()
+                if blocker is None or blocker.state != "MERGED" or blocker.base_ref_name != "main":
+                    raise ValueError("GitHub has not confirmed this predecessor merged into main")
+
+        if stage == "updating":
+            landed = (
+                f"<https://github.com/{self.config.repository}/pull/{predecessor}|#{predecessor}>, "
+                "part of the blocking queue prefix, merged into main. "
+                if predecessor is not None
+                else ""
+            )
+            await self.post_repair_update(
+                work, stage, f"{landed}Robin is starting to update this PR from main."
+            )
+            return
+        links = ", ".join(
+            f"<https://github.com/{self.config.repository}/pull/{number}|#{number}>"
+            for number in work.queue_predecessors[:10]
+        )
+        prefix = f" The blocking prefix includes {links}." if links else ""
+        text = {
+            "conflict_with_main": (
+                "Robin verified a conflict with main. It will attempt a mechanical fix and "
+                "requeue only after checks pass."
+            ),
+            "conflict_in_queue": (
+                f"Robin verified a conflict with an earlier queue group.{prefix} "
+                "It will wait for the group to clear, then check against main before requeueing."
+            ),
+            "unverified": (
+                "Robin could not verify a conflict with main or a blocking queue group. "
+                "It will leave the branch and queue unchanged."
+            ),
+        }[stage]
+        await self.post_repair_update(work, "diagnosis", text)
+
+    async def report_conflict_outcome(self, job: Job, work: ConflictRepair) -> None:
+        from openswe.merge_queue.controller import QueueController
+
+        await self.operator()
+        try:
+            async with QueueController(self.config).open_repo(self.queue) as repo:
+                pull = await repo.pull_request(work.request.number).dequeue_state()
+        except Exception:
+            logger.warning("Could not verify the conflict repair outcome", exc_info=True)
+            pull = None
+
+        now = datetime.now(UTC)
+        watch_until = work.deadline + timedelta(hours=24)
+        if pull is not None and pull.state == "MERGED":
+            if not work.requeue_seen and any(
+                event is not None
+                and event.kind == "AddedToMergeQueueEvent"
+                and event.id != work.enqueue_event_id
+                and event.created_at >= work.request.enqueued_at
+                for event in pull.events
+            ):
+                await self.post_repair_update(
+                    work, "requeued", "GitHub put this PR back in the merge queue."
+                )
+            status = "GitHub confirmed this PR merged."
+        elif pull is not None and pull.state == "CLOSED":
+            status = "GitHub closed this PR without merging it."
+        elif pull is not None and pull.is_in_merge_queue is True:
+            if not work.requeue_seen:
+                await self.post_repair_update(
+                    work, "requeued", "GitHub put this PR back in the merge queue."
+                )
+            if now < watch_until:
+                await job.reschedule(
+                    work.model_copy(update={"requeue_seen": True}).model_dump(mode="json"),
+                    due_at=min(now + timedelta(minutes=2), watch_until),
+                )
+                return
+            status = "This PR is still in the merge queue. Robin stopped watching after 24 hours."
+        elif pull is not None and pull.is_in_merge_queue is False:
+            if not work.requeue_seen and now < work.deadline:
+                await job.reschedule(job.payload, due_at=work.deadline)
+                return
+            status = (
+                "This PR is no longer in the merge queue."
+                if work.requeue_seen
+                else "This PR is still out of the merge queue."
+            )
+        else:
+            retry_until = watch_until if work.requeue_seen else work.deadline
+            if now < retry_until:
+                await job.reschedule(
+                    job.payload, due_at=min(now + timedelta(minutes=2), retry_until)
+                )
+                return
+            status = "GitHub queue status could not be verified."
+        await self.post_repair_update(work, "outcome", status)
 
     async def handle_conflict_repair(self, work: ConflictRepair) -> None:
         from openswe.merge_queue.controller import QueueController
 
         operator = await self.operator()
         number = work.request.number
-        try:
-            async with QueueController(self.config).open_repo(self.queue) as repo:
-                pull = await repo.pull_request(number).dequeue_state()
-        except Exception:
-            if not work.report_only:
-                raise
-            logger.warning("Could not verify the conflict repair outcome", exc_info=True)
-            pull = None
-        if work.report_only:
-            if pull and pull.state in {"MERGED", "CLOSED"}:
-                status = pull.state.lower()
-            else:
-                status = {
-                    True: "back in the merge queue",
-                    False: "still out of the merge queue",
-                    None: "queue status could not be verified",
-                }[pull.is_in_merge_queue if pull else None]
-            await self.post_once(
-                None,
-                f"{REPAIR_JOB}:{work.thread_id}:{work.request.entry_id}:outcome",
-                f"<@{work.recipient_id}> PR #{number}: {status}.",
-                thread_ts=work.notice_ts,
-            )
-            return
+        async with QueueController(self.config).open_repo(self.queue) as repo:
+            pull = await repo.pull_request(number).dequeue_state()
         validation = self.config.policy.validation
         assert validation is not None
         removal_id = work.removal_id(pull, self.config.repository, validation.dispatch_actor_id)
         if removal_id is None:
             return
-        thread = await self.create_thread(work.thread_id, operator, repair=True)
+        thread = await self.create_thread(
+            work.thread_id, operator, kind="repair", repair_key=work.event_key("outcome")
+        )
         if thread.metadata.get("owner_user_id") != str(operator.id):
             return
-        if await RUNTIMES.runs_on(thread.runtime).latest_run(thread.thread_id):
+        if await RUNTIMES.runs_on(thread.runtime, thread.metadata).latest_run(thread.thread_id):
             return
         sender = "system:merge-queue-conflict-repair"
         await dispatch_agent_run(
@@ -909,9 +1133,19 @@ class QueueRecovery:
                 "merge-queue/conflict-repair",
                 pr_url=f"https://github.com/{self.config.repository}/pull/{number}",
                 head_sha=work.request.head_sha,
+                observed_main_sha=work.request.main_sha,
                 reason=work.request.reason,
                 removal_id=removal_id,
                 deadline=work.deadline.isoformat(),
+                ci_followups=REPAIR_CI_FOLLOWUPS,
+                queue_wait_until=(work.deadline - timedelta(minutes=5 * REPAIR_CI_FOLLOWUPS))
+                .replace(second=0, microsecond=0)
+                .isoformat(),
+                queue_predecessors=work.queue_predecessors,
+                notice_channel=work.channel_id,
+                notice_ts=work.notice_ts,
+                recipient_slack_id=work.recipient_id,
+                operator_slack_id=operator.slack_user_id,
             ),
             {
                 "thread_id": thread.thread_id,
@@ -1040,8 +1274,8 @@ class QueueRecovery:
         await self.schedule_watchdog()
         operator = await self.operator()
         thread_id = self.watchdog_thread_id()
-        thread = await self.create_thread(thread_id, operator, watchdog=True)
-        latest = await RUNTIMES.runs_on(thread.runtime).latest_run(thread_id)
+        thread = await self.create_thread(thread_id, operator, kind="watchdog")
+        latest = await RUNTIMES.runs_on(thread.runtime, thread.metadata).latest_run(thread_id)
         if latest and latest.active:
             return
         sender = f"system:{WATCHDOG}"
@@ -1128,7 +1362,7 @@ class QueueRecovery:
             )
             thread = await THREADS.get(state.thread_id)
             latest = (
-                await RUNTIMES.runs_on(thread.runtime).latest_run(state.thread_id)
+                await RUNTIMES.runs_on(thread.runtime, thread.metadata).latest_run(state.thread_id)
                 if thread
                 else None
             )
@@ -1208,6 +1442,12 @@ class QueueRecovery:
             raise
 
     async def quarantine(self, request: RecoveryQuarantine) -> dict[str, JsonValue]:
+        return await self.quarantine_identity(request, self.quarantine_retry(request))
+
+    @asynccontextmanager
+    async def quarantine_retry(
+        self, request: RecoveryQuarantine
+    ) -> AsyncGenerator[tuple[BaseTool, UUID]]:
         from openswe.merge_queue.controller import QueueController
 
         if self.config.repository != "langchain-ai/langchainplus":
@@ -1220,17 +1460,7 @@ class QueueRecovery:
             history, state = await self.bound()
             if request.batch_id != history.batch.id:
                 raise PermissionError("Quarantine belongs to another recovery sequence")
-            tools = await load_mcp_tools(BotTools().source(), connection_name="lmt")
-            matches = [
-                tool
-                for tool in tools
-                if (tool.metadata or {}).get("mcp_tool_name")
-                == "homebase_prod_bot_flaky_tests_quarantine"
-            ]
-            if len(matches) != 1:
-                raise ValueError(
-                    "Production Homebase quarantine tool is unavailable in Robin's bot kit"
-                )
+            tool = await self.quarantine_tool()
             snapshot = await repo.native_queue(self.queue.target_branch)
             if snapshot.repository_id != self.config.repository_id:
                 raise PermissionError("Queue repository identity changed")
@@ -1245,6 +1475,24 @@ class QueueRecovery:
             await self.queue.check_native_retry(
                 proposal, state.thread_id, snapshot, lease, trust=self.config.native_trust
             )
+            yield tool, proposal.request_key
+
+    @staticmethod
+    async def quarantine_tool() -> BaseTool:
+        tools = await load_mcp_tools(BotTools().source(), connection_name="lmt")
+        name = "homebase_prod_bot_flaky_tests_quarantine"
+        matches = [tool for tool in tools if (tool.metadata or {}).get("mcp_tool_name") == name]
+        if len(matches) != 1:
+            raise ValueError(
+                "Production Homebase quarantine tool is unavailable in Robin's bot kit"
+            )
+        return matches[0]
+
+    @staticmethod
+    async def quarantine_identity(
+        request: RecoveryQuarantine, invocation: AbstractAsyncContextManager[tuple[BaseTool, UUID]]
+    ) -> dict[str, JsonValue]:
+        async with invocation as (tool, request_key):
             arguments: dict[str, JsonValue] = {"reason": request.reason}
             if request.test_identity_id is not None:
                 arguments["test_identity_ids"] = [str(request.test_identity_id)]
@@ -1254,11 +1502,10 @@ class QueueRecovery:
                 arguments["failed_run"] = request.failed_run.model_dump(
                     mode="json", exclude_none=True
                 )
-            tool = matches[0]
             response = await tool.ainvoke(
                 {
                     "type": "tool_call",
-                    "id": str(proposal.request_key),
+                    "id": str(request_key),
                     "name": tool.name,
                     "args": arguments,
                 }

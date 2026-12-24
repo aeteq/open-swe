@@ -61,6 +61,9 @@ export interface DesignSystemFinding {
   location: string | null
   /** The scenario whose screenshots show it, when one does. */
   scenario: string | null
+  recommendation: string | null
+  /** Pixel bounds on the linked scenario's light PR screenshot. */
+  region: PixelRect | null
 }
 
 /** The review's check of every visual change against the repository's design system. */
@@ -138,6 +141,8 @@ export interface FrontendReport {
   assessment_error: string | null
   build_verification: "unverified" | "verified"
   video_status: "unavailable" | "recorded"
+  /** Every surface the review mapped from the diff; empty for captures saved before it listed them. */
+  surfaces: string[]
   /** The surfaces the review mapped from the diff but couldn't capture. */
   missed: MissedSurface[]
   scenarios: FrontendScenario[]
@@ -163,16 +168,34 @@ export interface FrontendReviewRun {
 export const UNFINISHED_AFTER_MS = 15 * 60 * 1000
 
 export class CaptureAttempt {
+  private static readonly refreshAfter = 90 * 60_000
+
   constructor(
     readonly outcome: ReviewOutcome | null,
     readonly now = Date.now()
   ) {}
 
-  get previewPending(): boolean {
+  get stalled(): boolean {
     return (
-      this.outcome?.status === "blocked" &&
-      this.now - Date.parse(this.outcome.created_at) < 90 * 60_000 &&
-      CaptureAttempt.isPreviewPending(this.outcome.reason)
+      this.outcome?.status === "queued" &&
+      this.now - Date.parse(this.outcome.created_at) >=
+        CaptureAttempt.refreshAfter
+    )
+  }
+
+  get previewPending(): boolean {
+    return this.waitingForPreview(this.outcome)
+  }
+
+  waitingForPreview(
+    source: ReviewOutcome | FrontendReviewRun | null | undefined
+  ): boolean {
+    return (
+      source?.status === "blocked" &&
+      this.now - Date.parse(source.created_at) < CaptureAttempt.refreshAfter &&
+      CaptureAttempt.isPreviewPending(
+        "reason" in source ? source.reason : source.error
+      )
     )
   }
 
@@ -197,6 +220,7 @@ export class CaptureAttempt {
   }
 
   get label(): string {
+    if (this.stalled) return "No capture update"
     if (this.previewPending) return "Preview pending"
     if (
       this.outcome?.status === "blocked" &&
@@ -206,7 +230,13 @@ export class CaptureAttempt {
     if (this.nonvisual) return "No visual changes"
     if (this.unavailable) return "Comparison unavailable"
     if (this.outcome?.status === "queued") return "Capture queued"
-    if (this.outcome?.status === "blocked") return "Capture blocked"
+    if (this.outcome?.status === "blocked") {
+      if (/^Sign-in required\b/i.test(this.outcome.reason))
+        return "Sign-in required"
+      if (/^Comparison unavailable:/i.test(this.outcome.reason))
+        return "Comparison unavailable"
+      return "Capture blocked"
+    }
     if (this.outcome?.status === "failed") return "Capture failed"
     return "Captured"
   }
@@ -351,7 +381,7 @@ export class StoredCapture {
                 ["unavailable", "recorded"],
                 "unavailable"
               ),
-              missed: StoredCapture.missed(reported.fields("coverage")),
+              ...StoredCapture.coverage(reported.fields("coverage")),
               scenarios,
             },
     }
@@ -375,18 +405,19 @@ export class StoredCapture {
     }
   }
 
-  /** Whether `scenario` was also shot in dark mode on both sides. */
+  /** Whether `scenario` was shot in dark mode on both sides. */
   static hasDark(scenario: FrontendScenario): boolean {
-    return scenario.before_dark_url !== null && scenario.after_dark_url !== null
+    return Boolean(scenario.before_dark_url && scenario.after_dark_url)
   }
 
-  /** `scenario`'s screenshots in `theme`, or its light ones when it has no dark pair. */
+  /** Prefer `theme`, falling back to the available pair. */
   static shots(scenario: FrontendScenario, theme: ShotTheme): ScenarioShots {
-    return theme === "dark" && StoredCapture.hasDark(scenario)
+    return StoredCapture.hasDark(scenario) &&
+      (theme === "dark" || !scenario.before_url || !scenario.after_url)
       ? {
           before: scenario.before_dark_url,
           after: scenario.after_dark_url,
-          theme,
+          theme: "dark",
         }
       : {
           before: scenario.before_url,
@@ -419,6 +450,8 @@ export class StoredCapture {
         const finding = Fields.of(value)
         const title = finding.text("title")
         if (title === null) return []
+        const scenario = finding.text("scenario")
+        const region = finding.fields("region").rect()
         return [
           {
             severity: finding.oneOf(
@@ -430,15 +463,27 @@ export class StoredCapture {
             body: finding.text("body") ?? "",
             rule: finding.text("rule") ?? "",
             location: finding.text("location"),
-            scenario: finding.text("scenario"),
+            scenario,
+            recommendation: finding.text("recommendation")?.trim() || null,
+            region:
+              scenario &&
+              region &&
+              region.x >= 0 &&
+              region.y >= 0 &&
+              region.width > 0 &&
+              region.height > 0
+                ? region
+                : null,
           },
         ]
       }),
     }
   }
 
-  private static missed(found: Fields): MissedSurface[] {
-    return found.list("missed").flatMap((value) => {
+  private static coverage(
+    found: Fields
+  ): Pick<FrontendReport, "surfaces" | "missed"> {
+    const missed = found.list("missed").flatMap((value) => {
       const surface = Fields.of(value)
       const path = surface.text("path")
       const title = surface.text("title") ?? path
@@ -452,15 +497,21 @@ export class StoredCapture {
             },
           ]
     })
+    return { surfaces: found.texts("surfaces"), missed }
   }
 
   private static scenario(value: JsonValue, index: number): FrontendScenario {
     const found = Fields.of(value)
     const path = found.text("path") ?? "/"
     const actions = found.texts("actions")
+    const scenarioTitle = found.text("title") ?? path
+    const label = " (stubbed empty response)"
     return {
       id: found.text("id") ?? `scenario-${index + 1}`,
-      title: found.text("title") ?? path,
+      title:
+        found.isTrue("stubbed") && !scenarioTitle.endsWith(label)
+          ? scenarioTitle + label
+          : scenarioTitle,
       path,
       status: found.oneOf(
         "status",

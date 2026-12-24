@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import JsonValue
 from runtime_api.catalog import InboxSpec
+from runtime_api.model_catalog import NEON_MODEL_ID
 from sqlalchemy import func, select, update
 
 from openswe.dashboard.settings import Settings
@@ -81,6 +82,19 @@ class Launch(Protocol):
             },
             id="opening-model-handoff",
         ),
+        pytest.param(
+            {
+                "model": MODEL,
+                "effort": "high",
+                "model_route": "performance",
+                "agent_settings": {
+                    "model_id": WORKSPACE_MODEL,
+                    "effort": "low",
+                    "model_routing_enabled": True,
+                },
+            },
+            id="routed",
+        ),
     ],
 )
 async def test_worker_inherits_coordinator_model_and_effort(
@@ -117,6 +131,25 @@ async def test_worker_model_overrides_and_defaults(
         WORKSPACE_MODEL,
         "low",
     )
+    for selection in ({"model_routing_enabled": True}, {"model_routing_enabled": False}):
+        stale_neon = {
+            "model": NEON_MODEL_ID,
+            "effort": "xhigh",
+            "resolved_model": NEON_MODEL_ID,
+            "resolved_effort": "xhigh",
+            "agent_settings": {"model_id": NEON_MODEL_ID, "effort": "xhigh", **selection},
+        }
+        assert await service.model_choice(stale_neon, None, None) == (WORKSPACE_MODEL, "low")
+        assert await service.model_choice(stale_neon, NEON_MODEL_ID, None) == (
+            NEON_MODEL_ID,
+            "high",
+        )
+        for pin in ({"explicit_model": True}, {"requested_model": NEON_MODEL_ID}):
+            assert await service.model_choice(
+                {**stale_neon, "agent_settings": {**stale_neon["agent_settings"], **pin}},
+                None,
+                None,
+            ) == (NEON_MODEL_ID, "xhigh")
     with pytest.raises(ValueError, match="not supported"):
         await service.model_choice(metadata, None, "none")
 
@@ -1111,9 +1144,13 @@ async def test_async_subagent_becomes_one_ordinary_worker_of_its_coordinators_ta
         await service.authorize_async_worker(actor, "launch", "Implement login fix"),
         service.Delegation,
     )
-    first = await service.register_async_worker(actor, "launch", worker, "Implement login fix")
+    first = await service.register_async_worker(
+        actor, "launch", worker, "Implement login fix", user_requested=True
+    )
     # The coordinator's registration and the worker's own adoption race; both land once.
-    again = await service.register_async_worker(actor, "launch", worker, "Implement login fix")
+    again = await service.register_async_worker(
+        actor, "launch", worker, "Implement login fix", user_requested=True
+    )
     assert again == first
     # A replayed launch reuses its worker instead of launching another.
     assert await service.authorize_async_worker(actor, "launch", "Implement login fix") == first
@@ -1133,6 +1170,7 @@ async def test_async_subagent_becomes_one_ordinary_worker_of_its_coordinators_ta
     assert metadata["sandbox_id"] == "shared-sandbox"
     assert metadata["owner_login"] == OWNER
     assert metadata[MDA_GRAPH_METADATA_KEY] == MDA_WORKER_GRAPH_ID
+    assert metadata["user_requested_worker"] is True
     # Written in the tenant MDA launched the thread in, which may not be Robin's default.
     assert metadata[MDA_TENANT_KEY] == "ws-robin"
     # MDA started the assignment; Open SWE queued nothing to start it again.

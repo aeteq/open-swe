@@ -14,7 +14,7 @@ import shlex
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Self
 
 from deepagents.backends.protocol import SandboxBackendProtocol
 from langgraph_sdk import get_client
@@ -85,11 +85,17 @@ class SandboxCredentialPolicy:
                 return True
         return False
 
-    async def allows_github(self) -> bool:
+    async def allows_github(self, *, owner_has_github: bool | None = None) -> bool:
         if await self.external():
             return False
         if self.metadata.owner_type != "user":
             return True
+        if (
+            owner_has_github is not None
+            and self.metadata.owner_user_id is not None
+            and not (self.metadata.owner_login or "").startswith("user:")
+        ):
+            return owner_has_github
         owner = await self.metadata.owner()
         subject = self.metadata.owner_subject(owner)
         return not subject.startswith("user:") and bool(owner.github_login)
@@ -106,12 +112,7 @@ class SandboxCredentialPolicy:
         its coordinator's sandbox, or a run whose sender has no linked GitHub account, gets
         the coordinator's, the thread's own scope.
         """
-        if not await cls(ThreadMetadata.model_validate(metadata)).allows_github():
-            return SandboxGitHubAccess()
-        repositories, permissions = await _thread_proxy_scope(thread_id, metadata)
-        if repositories == []:
-            return SandboxGitHubAccess()
-        return await _proxy_token(thread_id, repositories, permissions)
+        return await (await SandboxGitHubScope.of(thread_id, metadata)).token()
 
     @classmethod
     async def reaches_github(cls, thread_id: str, metadata: Mapping[str, object]) -> bool:
@@ -121,21 +122,63 @@ class SandboxCredentialPolicy:
         out without minting one; when the lookup cannot be read, a token is assumed. A private
         thread's requests carry its owner's own token where they have linked GitHub, as it is
         now, not when the thread was made (``personal_thread``)."""
-        policy = cls(ThreadMetadata.model_validate(metadata))
         if personal_thread(metadata):
+            policy = cls(ThreadMetadata.model_validate(metadata))
             return not await policy.external() and bool(
                 (await policy.metadata.owner()).github_login
             )
-        if not await policy.allows_github():
-            return False
-        repositories, _permissions = await _thread_proxy_scope(thread_id, metadata)
-        if repositories is None:
+        return await (await SandboxGitHubScope.of(thread_id, metadata)).reaches()
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxGitHubScope:
+    """How far the token of Robin's app reaches for requests from a thread's sandbox, worked
+    out from the thread and its owner without minting it, so that one answer can be used to
+    count a request and to mint for it."""
+
+    thread_id: str
+    # None is the whole installation; empty where the thread's requests carry no token.
+    repositories: Sequence[str] | None
+    permissions: PermissionMap | None = None
+
+    @classmethod
+    async def of(
+        cls,
+        thread_id: str,
+        metadata: Mapping[str, object],
+        *,
+        owner_has_github: bool | None = None,
+    ) -> Self:
+        """The thread's GitHub scope, using its owner's link from the same read if given."""
+        if not await SandboxCredentialPolicy(ThreadMetadata.model_validate(metadata)).allows_github(
+            owner_has_github=owner_has_github
+        ):
+            return cls(thread_id, [])
+        repositories, permissions = await _thread_proxy_scope(thread_id, metadata)
+        return cls(thread_id, repositories, permissions)
+
+    @property
+    def allowed(self) -> bool:
+        """Whether the scope names the whole installation or some repository."""
+        return self.repositories is None or bool(self.repositories)
+
+    async def token(self) -> SandboxGitHubAccess:
+        """The token for this scope; none where it names no repository."""
+        if not self.allowed:
+            return SandboxGitHubAccess()
+        return await _proxy_token(self.thread_id, self.repositories, self.permissions)
+
+    async def reaches(self) -> bool:
+        """Whether requests under this scope carry a token: it names the whole installation
+        or some repository a recent lookup did not find missing from it. When the lookup
+        cannot be read, a token is assumed."""
+        if self.repositories is None:
             return True
-        if not repositories:
+        if not self.repositories:
             return False
         try:
             return not await Repository.none_installed(
-                (repo.lower() for repo in repositories),
+                (repo.lower() for repo in self.repositories),
                 checked_since=datetime.now(UTC) - RECHECK_MISSING_AFTER,
             )
         except Exception:
@@ -320,10 +363,7 @@ _WORK_DIR_READY = "__open_swe_work_dir_ready__"
 
 async def configure_git_identity(sandbox_backend: SandboxBackendProtocol, git: GitIdentity) -> None:
     """Write ``git``, the thread owner's identity, and ready the provider's work dir in one command."""
-    identity = (
-        f"git config --global user.name {shlex.quote(git.name)} && "
-        f"git config --global user.email {shlex.quote(git.email)}"
-    )
+    identity = git.configure_command()
     work_dir = declared_work_dir(sandbox_backend)
     command = identity
     if work_dir is not None:
@@ -722,6 +762,17 @@ async def _bind_mda_sandbox(
     if metadata.sandbox_id is not None:
         SANDBOX_CONNECTIONS.pop(metadata.sandbox_id, None)
     config.record_boot(thread_id)
+    logger.info(
+        "Bound a thread to a new sandbox",
+        extra={
+            "thread_id": thread_id,
+            "sandbox_id": sandbox_id,
+            "thread_kind": raw.get("kind"),
+            "preserve_memory_on_stop": config.langsmith_options().extra_fields.get(
+                "preserve_memory_on_stop"
+            ),
+        },
+    )
 
 
 @dataclass(frozen=True, slots=True)

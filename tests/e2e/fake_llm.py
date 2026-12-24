@@ -10,6 +10,7 @@ the preceding tool result, exactly as a real model would.
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -483,7 +484,12 @@ def _text(content: Any) -> str:
 
 
 _REPLY_GUARD_SENDER_ID = "system:reply-guard"
-_FRAMING_SENDER_IDS = ("system:slack-context", "system:dashboard-handoff", _REPLY_GUARD_SENDER_ID)
+_FRAMING_SENDER_IDS = (
+    "system:slack-context",
+    "system:dashboard-handoff",
+    "system:reminder",
+    _REPLY_GUARD_SENDER_ID,
+)
 
 
 def _is_reply_nudge(message: BaseMessage) -> bool:
@@ -491,10 +497,18 @@ def _is_reply_nudge(message: BaseMessage) -> bool:
     return isinstance(message, HumanMessage) and _REPLY_GUARD_SENDER_ID in _text(message.content)
 
 
-def _is_dynamic_context(message: BaseMessage) -> bool:
-    """Context the backend adds to a turn, such as the task a watch joined: never a turn itself."""
+def _is_memory_context(message: BaseMessage) -> bool:
+    """The run's memory mounts and the caller's memory, which MDA adds after the conversation."""
     return isinstance(message, HumanMessage) and _text(message.content).lstrip().startswith(
-        "<dynamic-context "
+        "<memory_mounts>"
+    )
+
+
+def _is_dynamic_context(message: BaseMessage) -> bool:
+    """Context the backend or runtime adds to a turn: never a turn itself."""
+    return _is_memory_context(message) or (
+        isinstance(message, HumanMessage)
+        and _text(message.content).lstrip().startswith("<dynamic-context ")
     )
 
 
@@ -519,7 +533,14 @@ def _envelope_follows(messages: list[BaseMessage], index: int) -> bool:
 
 def _latest_turn_text(messages: list[BaseMessage]) -> str:
     """The human messages that arrived together before the model's latest replies."""
-    last_human = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+    last_human = max(
+        (
+            i
+            for i, m in enumerate(messages)
+            if isinstance(m, HumanMessage) and not _is_memory_context(m)
+        ),
+        default=-1,
+    )
     replied = max(
         (i for i, m in enumerate(messages[:last_human]) if isinstance(m, AIMessage)), default=-1
     )
@@ -1780,6 +1801,15 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         _dynamic_step(_plan_complete_step),
         StepSpec(content="The requested plan is published as an HTML artifact."),
     ),
+    "dictation": (
+        _tool_step(
+            "",
+            "record_dictation_transcript",
+            {"transcript": "Run the unit tests for SmithDB"},
+            "call-dictation-transcript",
+        ),
+        _dynamic_step(lambda _messages: AIMessage(content="Running the SmithDB unit tests now.")),
+    ),
     "followup": (_dynamic_step(_followup_step),),
 }
 
@@ -1873,6 +1903,7 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
         "human_review_assign",
         lambda ctx: _UNCLAIMED_MARKER in ctx.last_text or _DECLINED_MARKER in ctx.pending_text,
     ),
+    ScriptRule("dictation", lambda ctx: "<dictation>" in ctx.last_text),
     ScriptRule("hello", lambda ctx: "E2E_HELLO" in ctx.last_text),
     ScriptRule("followup", lambda ctx: "E2E_FOLLOWUP" in ctx.last_text),
     ScriptRule("human_review_dismiss", lambda ctx: HUMAN_REVIEW_DISMISS_MARKER in ctx.last_text),
@@ -1910,11 +1941,8 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
 )
 
 
-def _script_for(context: ScriptContext) -> tuple[StepSpec, ...]:
-    for rule in SCRIPT_RULES:
-        if rule.predicate(context):
-            return SCRIPT_LIBRARY[rule.name]
-    return SCRIPT_LIBRARY["followup"]
+def _script_name(context: ScriptContext) -> str:
+    return next((rule.name for rule in SCRIPT_RULES if rule.predicate(context)), "followup")
 
 
 def build_script() -> list[StepSpec]:
@@ -1944,6 +1972,21 @@ class FakeScriptedChatModel(BaseChatModel):
             and "display_description" in spec["function"].get("parameters", {}).get("required", [])
         ]
         return self
+
+    @staticmethod
+    def _report_turn(script: str, messages: list[BaseMessage]) -> None:
+        """Say on stderr which script a turn runs and the messages it chose by, so a spec's
+        service logs tell a turn the fake misrouted from one that went wrong later."""
+        shown = [
+            f"{type(message).__name__}:{_text(message.content).lstrip()[:100]!r}"
+            for message in messages
+            if not isinstance(message, SystemMessage)
+        ]
+        print(
+            f"Fake model turn runs script {script}: {' | '.join(shown)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     async def _memory_reply(self, messages: list[BaseMessage], context: ScriptContext) -> AIMessage:
         if any(
@@ -1988,7 +2031,9 @@ class FakeScriptedChatModel(BaseChatModel):
                 and provenance.kind == "human"
             ), "Recall must not receive the original conversation"
             prompt = "\n".join(
-                _text(message.content) for message in messages if isinstance(message, SystemMessage)
+                _text(message.content)
+                for message in messages
+                if isinstance(message, SystemMessage) or _is_memory_context(message)
             )
             number = re.search(r"Remembered number: (\d+)", prompt)
             answer = (
@@ -2046,7 +2091,8 @@ class FakeScriptedChatModel(BaseChatModel):
             human_count=len(humans),
             pending_text=_latest_turn_text(messages),
         )
-        script = _script_for(context)
+        script_name = _script_name(context)
+        script = SCRIPT_LIBRARY[script_name]
         if EVAL_DESCRIPTION_MARKER in context.first_text:
             assert self.described_tool_names == ["eval"], self.described_tool_names
 
@@ -2061,6 +2107,8 @@ class FakeScriptedChatModel(BaseChatModel):
             default=-1,
         )
         step_index = sum(1 for m in messages[last_human + 1 :] if isinstance(m, AIMessage))
+        if step_index == 0:
+            self._report_turn(script_name, messages)
 
         # Keep a run busy on demand so E2E can land follow-ups mid-run (exercising
         # the interrupt-debounce path). Only the triggering message carries the

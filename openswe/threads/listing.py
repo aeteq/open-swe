@@ -21,6 +21,7 @@ from openswe.slack.client import parse_github_pr_url, parse_slack_thread_url
 from openswe.slack.records import lookup_slack_link_thread_id
 from openswe.slack.routed_work import RoutedWork
 from openswe.source_context import SourceContext
+from openswe.tasks.schemas import USER_REQUESTED_WORKER_KEY
 from openswe.tasks.store import SidebarTaskMembership, sidebar_memberships
 from openswe.threads import index
 from openswe.threads.identity import ThreadIdentity
@@ -57,7 +58,6 @@ from openswe.users.records import UserRecords
 from openswe.utils.json_types import JsonObject, ThreadLike, as_thread_dict
 from openswe.utils.search import FuzzySearch
 from openswe.utils.thread_ops import langgraph_client
-from openswe.utils.thread_participants import participant_search_filters
 from openswe.walkthrough.record import Walkthrough
 
 _THREADS_SEARCH_PAGE = 50
@@ -145,7 +145,7 @@ class SidebarOrders:
         project = None if body.project == "none" else body.project
         if project is not None and project not in filing.projects:
             raise ValueError("Project not found")
-        searches = _participant_search_filters(login, email=email)
+        searches = await _participant_search_filters(login, email=email)
         if project:
             searches = [*searches, {PROJECT_ID_KEY: project}]
         previous = await self.ids(login, body)
@@ -206,12 +206,12 @@ class _ScoutRunStatus(BaseModel):
     status: str = ""
 
 
-def _participant_search_filters(
+async def _participant_search_filters(
     login: str, *, email: str | None = None, include_all: bool = False
 ) -> list[dict[str, Any]]:
     if include_all:
         return [{}]
-    return participant_search_filters(login, email)
+    return await ThreadIdentity(login).participant_search_filters(email)
 
 
 def _search_metadata_filter(
@@ -1152,7 +1152,7 @@ async def list_unresolved_dashboard_threads(
     login: str, *, email: str | None = None
 ) -> list[ThreadLike]:
     seen: dict[str, ThreadLike] = {}
-    for metadata in _participant_search_filters(login, email=email):
+    for metadata in await _participant_search_filters(login, email=email):
         offset = 0
         while batch := await _search_threads_batch(
             metadata, limit=_THREADS_SEARCH_PAGE, offset=offset
@@ -1259,7 +1259,7 @@ async def list_dashboard_thread_repos(
     filing = await PROJECTS.filing_for(login)
     candidates = await _collect_thread_candidates(
         None,
-        _participant_search_filters(login, email=email, include_all=include_all),
+        await _participant_search_filters(login, email=email, include_all=include_all),
         viewer_login=login,
         viewer_email=email,
         resolved=None if include_resolved else False,
@@ -1313,7 +1313,13 @@ async def pin_dashboard_thread(thread_id: str, login: str) -> None:
         raise HTTPException(404, "thread not found") from exc
     if not isinstance(thread, Mapping):
         raise HTTPException(404, "thread not found")
-    assert_thread_readable(_thread_metadata(thread), login)
+    metadata = _thread_metadata(thread)
+    assert_thread_readable(metadata, login)
+    if (
+        metadata.get("trigger_kind") == "task_delegation"
+        and metadata.get(USER_REQUESTED_WORKER_KEY) is not True
+    ):
+        raise HTTPException(409, "Automatically delegated workers cannot be pinned")
     await pin_thread(login, thread_id)
 
 
@@ -1383,7 +1389,7 @@ async def list_dashboard_threads_page(
         # Bot threads have no participants, and every signed-in user may read them.
         searches = [{"trigger_kind": SLACK_BOT_TRIGGER_KIND}]
     else:
-        searches = _participant_search_filters(
+        searches = await _participant_search_filters(
             search_login, email=search_email, include_all=include_all
         )
     order, filing = SidebarThreadOrder(), NO_PROJECTS

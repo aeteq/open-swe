@@ -1433,11 +1433,11 @@ async def test_mcp_runs_offer_search_without_any_integration_listed() -> None:
     assert not catalog.mcp_pending
 
 
-@pytest.mark.parametrize("tool_mode", [None, "code", "traditional"])
+@pytest.mark.parametrize("tool_mode", [None, "code", "default", "traditional"])
 async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     monkeypatch: pytest.MonkeyPatch,
     registry_db: None,
-    tool_mode: Literal["code", "traditional"] | None,
+    tool_mode: Literal["code", "default", "traditional"] | None,
 ) -> None:
     """Seldom-needed tools go to MDA's code mode, not the model's schemas; the graph's own stays here.
 
@@ -1537,9 +1537,11 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
         *([f"tool_mode:{tool_mode}"] if tool_mode else []),
     ]
     if tool_mode:
-        assert (metadata["tool_mode_experiment"], metadata["tool_mode"]) == ("v2", tool_mode)
+        assert (metadata["tool_mode_experiment"], metadata["tool_mode"]) == ("v3", tool_mode)
     else:
         assert "tool_mode_experiment" not in metadata
+    # MDA runs the default arm exactly as it runs a thread that was never split.
+    assert catalog["tool_mode"] == (None if tool_mode == "default" else tool_mode)
     assert (metadata["model_routing"], metadata["model_experiment"]) == ("inactive", "performance")
     operations = catalog["operations"]
     assert isinstance(operations, list)
@@ -1585,7 +1587,11 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     # but never one the graph excludes.
     # The code arm reads files directly too, so an image read reaches the model.
     assert catalog["also_from_code"] == (
-        direct_tools if tool_mode is None else ["read_file"] if tool_mode == "code" else []
+        direct_tools
+        if tool_mode in (None, "default")
+        else ["read_file"]
+        if tool_mode == "code"
+        else []
     )
     assert catalog["search_tools"] is True
     # MDA's search_tools reads as the backend describes it, with how to call what it finds.
@@ -1676,9 +1682,24 @@ async def test_a_kept_tool_set_is_read_from_postgres_once_per_digest() -> None:
     from openswe.database import postgres
 
     tool_sets._read.clear()
-    digest = await ToolSet(
-        [ToolSpec(name="lookup", description="Look it up.", parameters={})]
-    ).keep()
+    # Declared in the tool's own argument order, which JSONB does not keep.
+    built = ToolSpec(
+        name="lookup",
+        description="Look it up.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "POST"]},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "data": {"type": "string"},
+                "params": {"type": "object"},
+                "timeout": {"type": "integer"},
+            },
+            "required": ["url"],
+        },
+    )
+    digest = await ToolSet([built]).keep()
 
     reads = 0
     session = postgres.session
@@ -1693,6 +1714,9 @@ async def test_a_kept_tool_set_is_read_from_postgres_once_per_digest() -> None:
         first = await ToolSet.kept(digest)
         again = await ToolSet.kept(digest)
         assert first is again
+        # Read back, the spec is the one built: a run sees the tool the same way whether
+        # it reads the kept set or receives the specs as built.
+        assert first.tools[0].model_dump_json() == built.model_dump_json()
         assert reads == 1
         # One no run reads any more is gone, and so never found again.
         with pytest.raises(ToolSetNotKeptError):
@@ -1703,6 +1727,43 @@ async def test_a_kept_tool_set_is_read_from_postgres_once_per_digest() -> None:
     assert [tool.name for tool in first.search("look it up")] == ["lookup"]
     assert await purge_tool_sets() == 0
     tool_sets._read.clear()
+
+
+def test_a_tool_set_reads_the_same_whatever_order_its_schema_keys_arrive_in() -> None:
+    from runtime_api.catalog import ToolSpec
+
+    from openswe.agent_api.tool_sets import ToolSet
+
+    def reversed_keys(value: object) -> object:
+        if isinstance(value, dict):
+            return {key: reversed_keys(value[key]) for key in reversed(list(value))}
+        if isinstance(value, list):
+            return [reversed_keys(item) for item in value]
+        return value
+
+    built = ToolSpec(
+        name="http_request",
+        description="Make an HTTP request.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "POST"]},
+                "headers": {"type": "object"},
+                "data": {"type": "string"},
+                "params": {"type": "object"},
+                "timeout": {"type": "integer"},
+            },
+            "required": ["url", "method"],
+        },
+    )
+    # As a store that keeps objects but not their key order hands the spec back.
+    stored = ToolSpec.model_validate(reversed_keys(built.model_dump(mode="json")))
+
+    assert stored.model_dump_json() == built.model_dump_json()
+    assert ToolSet([stored]).digest == ToolSet([built]).digest
+    # Lists keep their order: it can mean something, as in ``enum``.
+    assert stored.parameters["required"] == ["url", "method"]
 
 
 def test_search_tools_ranks_name_matches_above_long_descriptions() -> None:
@@ -2108,7 +2169,12 @@ async def test_a_launch_grants_the_worker_the_model_its_coordinator_picked(
 
     reply = await async_workers.launch(
         coordinator,
-        Launch(tool_call_id="call-1", instructions="Review", model_id="openai:gpt-6.2-sol"),
+        Launch(
+            tool_call_id="call-1",
+            instructions="Review",
+            model_id="openai:gpt-6.2-sol",
+            user_requested=True,
+        ),
     )
 
     authorize.assert_awaited_once_with(
@@ -2119,6 +2185,7 @@ async def test_a_launch_grants_the_worker_the_model_its_coordinator_picked(
     assert reply.grant is not None
     grant = verify_worker_grant(reply.grant)
     assert (grant.model_id, grant.effort) == ("openai:gpt-6.2-sol", "high")
+    assert grant.user_requested is True
 
 
 async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
@@ -2144,6 +2211,7 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
         request_id="call-1",
         model_id="google_genai:gemini-4-carbon",
         effort="high",
+        user_requested=True,
     )
     register = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(async_workers.service, "register_async_worker", register)
@@ -2178,7 +2246,13 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
     assert adopted.settings == RunSettings(draft_prs=True)
     # Registered on the model its coordinator picked, whichever side registers it first.
     register.assert_awaited_once_with(
-        "actor", "call-1", "worker", "Fix it", model="google_genai:gemini-4-carbon", effort="high"
+        "actor",
+        "call-1",
+        "worker",
+        "Fix it",
+        model="google_genai:gemini-4-carbon",
+        effort="high",
+        user_requested=True,
     )
 
     # Re-adopting after a drain preserves invocation_id and allows empty instructions.

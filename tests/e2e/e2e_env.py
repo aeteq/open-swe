@@ -70,8 +70,9 @@ _DEFAULTS = {
     # any PostgreSQL on 5432 works. Export POSTGRES_URI to point elsewhere.
     "POSTGRES_URI": "postgresql://postgres:postgres@localhost:5432/postgres",
     # Webhook signing + bot identity.
-    # MDA's channels sign their calls to the backend with it.
-    "MDA_SERVICE_SECRET": "test-mda-service-secret",
+    # MDA's channels sign their calls to the backend with it: a Standard Webhooks
+    # secret, the only shape MDA takes.
+    "MDA_SERVICE_SECRET": "whsec_cm9iaW4tZTJlLW1kYS1zZXJ2aWNlLXNlY3JldC0zMmI=",
     "SLACK_SIGNING_SECRET": "test-slack-secret",
     "RUN_COMPLETE_WEBHOOK_SECRET": "test-run-complete-secret",
     "SLACK_BOT_TOKEN": "xoxb-test-token",
@@ -150,7 +151,8 @@ _DEFAULTS["ALLOWED_GITHUB_USERS"] = ",".join(
         "workspace-default-onboarding-e2e",
     ]
 )
-_DEFAULTS["CONFIGURED_ADMINS"] = ADMIN_USER["email"]
+# LangSmith sign-ins are admin only by GitHub login (session_is_admin drops their email).
+_DEFAULTS["CONFIGURED_ADMINS"] = f"{ADMIN_USER['login']},{ADMIN_USER['email']}"
 
 # The default Slack sender / thread owner; a session with this email may continue
 # the thread on the web. Any other logged-in user is read-only.

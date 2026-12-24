@@ -274,12 +274,14 @@ async def test_private_read_exposes_all_ordinary_settings_only_for_requester(
                 "default_thread_model": "",
                 "default_thread_effort": "",
                 "progress_updates": "quiet",
+                "baby_sit_on_auto_merge": False,
                 "experimental_proactivity": False,
             },
             "preferences": {
                 "default_visibility": "private",
                 "follow_up_behavior": "queue",
                 "auto_show_changes": True,
+                "poorwill_runtime": False,
             },
             "instructions": "",
         }

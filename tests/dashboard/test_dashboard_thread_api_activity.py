@@ -81,7 +81,7 @@ class FakeClient:
         """Serve the dashboard's thread reads, its index and its runtime from this client."""
         patch_thread_module(monkeypatch, "langgraph_client", lambda: self)
         threads = ThreadStoreOverClient()
-        runtimes = SimpleNamespace(runs_on=lambda runtime: self.runs)
+        runtimes = SimpleNamespace(runs_on=lambda runtime, _metadata: self.runs)
         patch_thread_module(monkeypatch, "THREADS", threads)
         monkeypatch.setattr(routes, "THREADS", threads)
         for module in (store, routes):
@@ -380,6 +380,16 @@ class TestThreadReadState:
             self.client, [self.client.threads.thread], viewer_login="other"
         )
         assert summaries[0]["viewed"] is True
+
+    async def test_a_reply_is_unread_only_for_whoever_asked_for_its_run(self) -> None:
+        owner = await User.for_login("github", "octocat")
+        assert owner is not None
+        states = routes.THREAD_READ_STATES
+        assert not await states.record_reply("tid", "run-1", "reply-1")
+        await states.asked("tid", owner.id, "run-1")
+        assert not await states.record_reply("tid", "run-2", "reply-2")
+        assert await states.record_reply("tid", "run-1", "reply-1")
+        assert (await thread_api.get_dashboard_thread("tid", "octocat"))["viewed"] is False
 
     @pytest.mark.parametrize("observed", [None, "message:1"])
     async def test_stale_acknowledgement_preserves_new_response(self, observed) -> None:

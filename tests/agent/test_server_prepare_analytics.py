@@ -7,6 +7,7 @@ one turn to the next.
 """
 
 import json
+import logging
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -379,6 +380,45 @@ async def test_prepare_probes_only_when_mda_did_not_open_the_bound_sandbox(
             attach.assert_not_awaited()
 
 
+async def test_a_run_without_memory_keeps_the_prompt_and_gets_a_note(
+    prepare_harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "construct_system_prompt", construct_system_prompt)
+    config = {"configurable": {"thread_id": "thread-1", "source": "github"}}
+    kept = cast(
+        PrepareRunState,
+        {
+            **construct_system_prompt(repo_guidance=False).state(),
+            "messages": [HumanMessage("Check the change")],
+        },
+    )
+
+    def prepare(memory_guidance: bool) -> server.PrepareAgentRunMiddleware:
+        return server.PrepareAgentRunMiddleware(
+            cast(RunnableConfig, config),
+            _turn(config),
+            repo_instructions=None,
+            memory_guidance=memory_guidance,
+        )
+
+    without = await prepare(False)._prepare(kept, Runtime())
+
+    assert "rendered_system_prompt" not in without
+    told = [message["content"] for message in cast(list[dict[str, str]], without["messages"])]
+    assert AnyContext("environment", "Memory is not available") in told
+    back = cast(
+        PrepareRunState,
+        {**kept, "messages": [*kept["messages"], *(HumanMessage(text) for text in told)]},
+    )
+    with_memory = await prepare(True)._prepare(back, Runtime())
+    environment = [
+        message["content"]
+        for message in cast(list[dict[str, str]], with_memory["messages"])
+        if message["content"] == AnyContext("environment", "")
+    ]
+    assert environment and "Memory is not available" not in environment[0]
+
+
 async def test_a_thread_keeps_its_system_prompt_while_each_turn_says_where_it_came_from(
     prepare_harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -611,6 +651,50 @@ async def test_a_thread_given_a_repository_later_keeps_its_prompt_and_is_told_on
     assert fifth["rendered_system_prompt"] == unbound_prompt
 
 
+@pytest.mark.parametrize(
+    ("github_linked", "event_triggered", "requires_full_url"),
+    [(True, False, False), (False, False, True), (True, True, True)],
+)
+async def test_repository_url_guard_follows_sandbox_github_authorization(
+    prepare_harness: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    github_linked: bool,
+    event_triggered: bool,
+    requires_full_url: bool,
+) -> None:
+    monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "langchain-ai")
+    login = "mason-gh" if github_linked else "user:00000000-0000-0000-0000-000000000001"
+    metadata = {"visibility": "private", "owner_type": "user", "owner_login": login}
+    if event_triggered:
+        metadata["thread_category"] = "automation"
+    prepare_harness["thread_metadata"] = metadata
+    prepare_harness["github_token"] = "oauth-token" if github_linked else ""
+    monkeypatch.setattr(server, "get_sandbox_metadata", AsyncMock(return_value=metadata))
+    config: RunnableConfig = {
+        "configurable": {
+            "thread_id": "thread-1",
+            "source": "schedule" if event_triggered else "dashboard",
+            "github_login": login,
+            "github_linked": github_linked,
+            "invocation_id": "i1",
+        }
+    }
+    turn = AgentTurnSettings(
+        profile_login=login, credential_login=login, title_model_id="openai:gpt-5"
+    )
+    middleware = server.PrepareAgentRunMiddleware(config, turn, repo_instructions=None)
+    prepared = await middleware._prepare({"messages": []}, MagicMock())
+    source = next(
+        m["content"]
+        for m in cast(list[dict[str, str]], prepared["messages"])
+        if AnyContext("source", "") == m["content"]
+    )
+
+    assert (
+        "includes its full `https://github.com/<owner>/<repo>` URL" in source
+    ) is requires_full_url
+
+
 async def test_a_thread_rendered_with_a_repository_gets_no_appended_workflows(
     prepare_harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -643,3 +727,24 @@ async def test_a_thread_rendered_with_a_repository_gets_no_appended_workflows(
         AnyContext("environment", "#### Repository Setup Steps"),
         AnyContext("source", ""),
     ]
+
+
+async def test_a_run_logs_the_route_and_arm_it_started_on(
+    prepare_harness: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    config = _slack_config()
+    started = RunStarted(
+        run_id="run-1",
+        model_id="anthropic:claude-opus-5-5",
+        model_route="performance",
+        model_experiment="router",
+    )
+    with caplog.at_level(logging.INFO, logger=server.logger.name):
+        await server.record_agent_run(cast(Any, config), _turn(config), started, carried=False)
+
+    record = next(r for r in caplog.records if r.getMessage() == "Agent run started")
+    assert (record.model_route, record.model_experiment, record.model_id) == (
+        "performance",
+        "router",
+        "anthropic:claude-opus-5-5",
+    )

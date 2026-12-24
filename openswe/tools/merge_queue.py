@@ -1,18 +1,45 @@
 """Recovery operations authorized by the current run's bound queue thread."""
 
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue, StringConstraints
 
 from openswe.audit_logs.tools import audit_tool
-from openswe.merge_queue.diagnosis import QueueRecovery
+from openswe.merge_queue.advisory import AdvisoryTriage
+from openswe.merge_queue.configuration import QueueConfiguration
+from openswe.merge_queue.diagnosis import ConflictRepair, QueueRecovery, RepairStage
 from openswe.merge_queue.recovery import (
+    QuarantineFailedRun,
+    QuarantineTestIdentity,
     RecoveryMember,
     RecoveryProposal,
     RecoveryQuarantine,
     ValidationCancellation,
     WatchdogEscalation,
 )
+from openswe.merge_queue.store import MergeQueue
+from openswe.run_config import RunConfig
+from openswe.trace_metadata import RunOrigin
+
+
+@audit_tool()
+async def merge_queue_repair_progress(
+    stage: RepairStage, predecessor: Annotated[int, Field(gt=0)] | None = None
+) -> dict[str, JsonValue]:
+    """Report a verified conflict recovery milestone to the original Slack dequeue thread."""
+    cfg = RunConfig.from_runtime()
+    if not cfg.thread_id or cfg.origin != RunOrigin.AUTOMATION or cfg.source != "dashboard":
+        raise PermissionError("Only an automated conflict repair can report progress")
+    work = await ConflictRepair.bound_to(cfg)
+    if work is None:
+        raise PermissionError("The conflict recovery binding changed or is no longer active")
+    config = await QueueConfiguration.load(work.routing_id)
+    queue = await MergeQueue.load(work.queue_id, work.routing_id)
+    if config is None or config.mode != "native" or queue is None or queue.mode != "native":
+        raise PermissionError("This queue no longer supports automatic conflict repair")
+    await QueueRecovery(config, queue).repair_progress(cfg, work, stage, predecessor)
+    return {"ok": True}
 
 
 async def merge_queue_recovery_status() -> dict[str, JsonValue]:
@@ -75,3 +102,49 @@ async def merge_queue_notify(event_id: str) -> dict[str, JsonValue]:
     """Deliver one confirmed recovery outcome to this thread's Slack conversation."""
     service = await QueueRecovery.current()
     return await service.notify(event_id)
+
+
+async def merge_queue_advisory_status() -> dict[str, JsonValue]:
+    """Read the exact failed advisory run, tested candidate and historical batch members."""
+    return await (await AdvisoryTriage.current()).status()
+
+
+@audit_tool()
+async def merge_queue_advisory_report(
+    cause: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)],
+    next_step: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)
+    ],
+) -> dict[str, JsonValue]:
+    """Update this advisory run's Slack alert with its diagnosis and next step."""
+    return await (await AdvisoryTriage.current()).report(cause, next_step)
+
+
+@audit_tool()
+async def merge_queue_advisory_quarantine(
+    failed_run: QuarantineFailedRun,
+    reason: Annotated[str, Field(min_length=1, max_length=2000)],
+    test_identity_id: UUID | None = None,
+    test: QuarantineTestIdentity | None = None,
+) -> dict[str, JsonValue]:
+    """Quarantine one proven bad test by its existing production Homebase identity."""
+    return await (await AdvisoryTriage.current()).quarantine(
+        failed_run, reason, test_identity_id, test
+    )
+
+
+@audit_tool()
+async def merge_queue_advisory_notify(
+    fix_number: Annotated[int, Field(gt=0, strict=True)],
+    reason: Annotated[str, Field(min_length=1, max_length=1000)],
+    culprit_number: Annotated[int, Field(gt=0, strict=True)] | None = None,
+    existing_fix: bool = False,
+) -> dict[str, JsonValue]:
+    """Tag the author of a linked existing fix, or for a new fix the culprit author or latest editor.
+
+    This is an informational Slack cc, even for drafts. Put only the diagnosis in reason.
+    Pass existing_fix=True only for a verified existing fix, and omit culprit_number.
+    """
+    return await (await AdvisoryTriage.current()).notify(
+        culprit_number, fix_number, reason, existing_fix=existing_fix
+    )

@@ -31,6 +31,7 @@ from runtime_api.catalog import (
 )
 from runtime_api.models import FallbackModels, model_spec
 from runtime_api.skills import RunSkills
+from runtime_api.slack import AUTOMATIC_TURN
 
 from openswe.agent_api.connections import operation_connections
 from openswe.agent_api.git_metadata import trace_actor
@@ -178,6 +179,8 @@ class RunCatalog:
                 defaults = (
                     current_defaults if current_defaults is not None else await cached_settings()
                 )
+            if kind.reviews:
+                execution = execution.for_review_thread()
             config["configurable"] = {
                 **(config.get("configurable") or {}),
                 "execution": await execution.keep(),
@@ -330,6 +333,7 @@ class RunCatalog:
                 parameters=described.parameters,
                 reads=injections.reads,
                 reads_all=injections.reads_all,
+                message_view=injections.message_view,
                 code_name=code_name(described.name) if from_code and not is_client else None,
                 seconds=call_seconds(described.name),
                 connections=connections,
@@ -404,7 +408,7 @@ class RunCatalog:
         elif surface.tool_mode == "traditional":
             from_code_only = set()
         return Catalog(
-            tool_mode=surface.tool_mode,
+            tool_mode=None if surface.tool_mode == "default" else surface.tool_mode,
             operations=[spec for spec in self._specs if spec.name not in withheld],
             mcp_servers=list(surface.mcp_servers),
             subagents=[
@@ -466,6 +470,7 @@ class RunCatalog:
                 "model_routing_split": defaults.model_routing_split,
                 "fable_enabled": defaults.fable_enabled,
                 "expedited_review_enabled": defaults.expedited_review_enabled,
+                "baby_sit_on_auto_merge_enabled": defaults.baby_sit_on_auto_merge_enabled,
                 "human_review_auto_merge_enabled": defaults.human_review_auto_merge_enabled,
                 "slack_bot_trigger_mode": mode if mode in {"true", "false"} else "mentions",
             },
@@ -506,7 +511,11 @@ class RunCatalog:
 
     async def _pre_prepare(self, catalog: Catalog) -> dict[str, JsonValue] | None:
         """Ready an eligible follow-up agent turn during ``start_run`` so MDA skips ``/agent-api/prepare``."""
-        if self.kind.assistant_id != "agent" or self.agent_turn is None:
+        if (
+            self.kind.assistant_id != "agent"
+            or self.agent_turn is None
+            or AUTOMATIC_TURN in self.run.metadata
+        ):
             return None
         from openswe.server import PrepareAgentRunMiddleware
 
@@ -542,6 +551,7 @@ class RunCatalog:
         if not spec.bind_after_prepare or spec.external:
             pre_prepared = None
         metadata = self.config.get("metadata") or {}
+        keeps_memory = spec.create.extra_fields.get("preserve_memory_on_stop")
         return catalog.model_copy(
             update={
                 "trace_metadata": {
@@ -554,7 +564,7 @@ class RunCatalog:
                     ).value,
                     **agent_version_metadata(),
                     **(
-                        {"tool_mode_experiment": "v2", "tool_mode": self.surface.tool_mode}
+                        {"tool_mode_experiment": "v3", "tool_mode": self.surface.tool_mode}
                         if self.surface.tool_mode
                         else {}
                     ),
@@ -565,6 +575,13 @@ class RunCatalog:
                     **(
                         {"model_experiment": catalog.loop.model_experiment}
                         if catalog.loop.model_experiment
+                        else {}
+                    ),
+                    # What the thread's sandbox was created to do with its memory at a stop,
+                    # so runs that wake it group by it.
+                    **(
+                        {"sandbox_memory_on_stop": "preserved" if keeps_memory else "discarded"}
+                        if isinstance(keeps_memory, bool)
                         else {}
                     ),
                 },

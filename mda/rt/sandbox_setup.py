@@ -7,8 +7,9 @@ leaves a readied sandbox as it was. The run asks for a new sandbox without waiti
 boot, so readying it first waits for the boot. A call that needs the sandbox waits for the
 boot (``booted``), and a tool that may change a checkout for the readying (``done``),
 both in ``rt.file_tools``; the turn's git baseline (``rt.git_evidence``) waits for the
-readying too, since it reads the work dir, so a sandbox that never booted is never reached
-for, and so never made again.
+readying too without retrying a failed boot, since it runs in the background, whereas the
+first tool call that needs the sandbox retries a cached boot failure once so a sandbox
+that recovered after run start is not ended by a stale error.
 
 A sandbox boots from an image whose checkouts may be hours old, so as MDA creates one the
 readying also fetches the repositories the catalog names (``SandboxSpec.refresh_checkouts``)
@@ -93,20 +94,31 @@ class SandboxSetup:
     """One run's readying of its sandbox; each run has its own (``sandbox_setup``)."""
 
     def __init__(self) -> None:
+        self._boot: Callable[[], Awaitable[Boot]] | None = None
         self._booted: asyncio.Future[Boot] | None = None
+        self._boot_retried = False
         self._ready: asyncio.Task[None] | None = None
+        self._setup_args: (
+            tuple[
+                SandboxBackendProtocol,
+                GitIdentity,
+                Sequence[str],
+                Callable[[Mapping[str, JsonValue]], None] | None,
+            ]
+            | None
+        ) = None
+        self._setup_boot_failed = False
         self._refreshes = False
         self._report: list[str] | None = None
 
     @staticmethod
     def command(identity: GitIdentity) -> str:
-        """Try to ready the work dir, and require writing ``identity``."""
+        """Try to ready the work dir, and require ``identity`` to be configured."""
         work_dir = shlex.quote(WORK_DIR)
         return (
             f"mkdir -p {work_dir} && test -w {work_dir} || "
             f"echo Cannot prepare sandbox work directory {work_dir} >&2; "
-            f"git config --global user.name {shlex.quote(identity.name)} && "
-            f"git config --global user.email {shlex.quote(identity.email)}"
+            f"{identity.configure_command()}"
         )
 
     @staticmethod
@@ -143,11 +155,16 @@ class SandboxSetup:
         checkouts it brings up to date, and ``record`` takes what that did, for the trace."""
         if not isinstance(files, SandboxBackendProtocol):
             return
+        self._boot = boot
+        self._boot_retried = False
         self._booted = None if boot is None else asyncio.ensure_future(boot())
+        self._setup_boot_failed = False
         if skip_setup:
+            self._setup_args = None
             self._ready = None
             return
         self._refreshes = bool(refresh)
+        self._setup_args = (files, identity, refresh, record)
         self._ready = asyncio.ensure_future(self._setup(files, identity, refresh, record))
 
     @property
@@ -163,16 +180,35 @@ class SandboxSetup:
         report, self._report = self._report, None
         return report
 
-    async def booted(self) -> None:
-        """Wait for the sandbox to boot; raise ``SandboxUnavailableError`` with why it could not."""
+    async def booted(self, *, retry: bool = True) -> None:
+        """Wait for the sandbox to boot; raise ``SandboxUnavailableError`` with why it could not.
+
+        When ``retry`` is true and the cached boot attempt failed, retries ``boot`` once so a
+        sandbox that recovered after run start is not ended by a stale failure.
+        """
         if self._booted is None:
             return
-        boot = await asyncio.shield(self._booted)
-        if boot.error is not None:
-            raise SandboxUnavailableError(boot.error)
+        current = self._booted
+        boot = await asyncio.shield(current)
+        if boot.error is None:
+            return
+        if retry and self._boot is not None:
+            if self._booted is current and not self._boot_retried:
+                self._boot_retried = True
+                self._booted = asyncio.ensure_future(self._boot())
+            if self._booted is not current:
+                boot = await asyncio.shield(self._booted)
+                if boot.error is None:
+                    return
+        raise SandboxUnavailableError(boot.error)
 
-    async def done(self) -> None:
-        await self.booted()
+    async def done(self, *, retry: bool = True) -> None:
+        await self.booted(retry=retry)
+        if self._ready is not None and not self._ready.done():
+            await asyncio.shield(self._ready)
+        if retry and self._setup_boot_failed and self._setup_args is not None:
+            self._setup_boot_failed = False
+            self._ready = asyncio.ensure_future(self._setup(*self._setup_args))
         if self._ready is not None:
             await asyncio.shield(self._ready)
 
@@ -184,9 +220,10 @@ class SandboxSetup:
         record: Callable[[Mapping[str, JsonValue]], None] | None,
     ) -> None:
         try:
-            await self.booted()
+            await self.booted(retry=False)
         except SandboxUnavailableError:
-            # The calls that need the sandbox report it.
+            # The calls that need the sandbox retry and report it.
+            self._setup_boot_failed = True
             return
         command = self.command(identity)
         try:

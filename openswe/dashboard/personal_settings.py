@@ -9,6 +9,7 @@ from openswe.dashboard.profiles import (
     get_profile,
     normalize_profile_for_response,
 )
+from openswe.dashboard.settings import get_settings
 from openswe.dashboard.user_preferences import (
     USER_PREFERENCES,
     UserPreferencesUpdate,
@@ -43,6 +44,7 @@ PREFERENCE_SETTING_KEYS = frozenset(
         "default_visibility",
         "follow_up_behavior",
         "auto_show_changes",
+        "poorwill_runtime",
     }
 )
 type SettingValue = str | bool | None
@@ -69,6 +71,7 @@ async def patch_personal_settings(
     }
     if invalid := [key for key, value in flag_patch.items() if not isinstance(value, bool)]:
         raise ValueError(f"Feature flags must be true or false: {', '.join(sorted(invalid))}")
+    (await get_settings()).require_personal_flags(flag_patch)
     sql_update = UserPreferencesPatch.model_validate(sql_patch) if sql_patch else None
     profile = None
     preferences = None

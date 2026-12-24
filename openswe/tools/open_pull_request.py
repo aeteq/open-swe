@@ -27,6 +27,7 @@ from openswe.github.comments import derive_pr_state
 from openswe.github.http import GitHubClient
 from openswe.github.pull_requests import AGENT_OPENED_LINK_SOURCE, PullRequest, ThreadLink
 from openswe.github.token import GitHubUserAuthRequired
+from openswe.merge_queue.advisory import AdvisoryTriage
 from openswe.notion.notifications import record_pull_request
 from openswe.prompts import prompt
 from openswe.run_auth import PRRequesterRequired
@@ -678,8 +679,7 @@ def _run_model(
 
 async def _record_pr_telemetry(
     *,
-    client: httpx2.AsyncClient,
-    token: str,
+    refresh: tuple[httpx2.AsyncClient, str] | None = None,
     owner: str,
     repo: str,
     head: str,
@@ -724,7 +724,7 @@ async def _record_pr_telemetry(
                 exc_info=True,
             )
     try:
-        details = await _fetch_pr_details(client, token, owner, repo, pr_number)
+        details = await _fetch_pr_details(*refresh, owner, repo, pr_number) if refresh else pr
         pr_head = details.get("head") or pr.get("head")
         if isinstance(pr_head, dict) and isinstance(pr_head.get("ref"), str):
             record_pr_target(f"{owner}/{repo}", pr_head["ref"])
@@ -1074,7 +1074,8 @@ async def _open_pull_request(
     retitle_thread: bool = True,
     state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    handoff = RunConfig.from_runtime().slack_pr_handoff
+    cfg = RunConfig.from_runtime()
+    handoff = cfg.slack_pr_handoff
     if handoff is not None and not handoff.allows(owner=owner, repo=repo, head=head, base=base):
         return _failure_payload(
             code="pr_handoff_target_mismatch",
@@ -1094,7 +1095,12 @@ async def _open_pull_request(
         )
     ask_channel = await GitHubCredentialScope.is_public_listening_channel()
     try:
-        token, kind = await _resolve_pr_author_token()
+        if (case := await AdvisoryTriage.for_fix_pr(cfg)) is not None:
+            case.require_fix_pr_target(f"{owner}/{repo}", head, base)
+            token = await get_github_app_installation_token(repositories=[repo])
+            kind = "bot"
+        else:
+            token, kind = await _resolve_pr_author_token()
     except PRRequesterRequired:
         if not await PrHandoff.offer(owner=owner, repo=repo, head=head, base=base):
             raise
@@ -1204,8 +1210,7 @@ async def _open_pull_request(
             pr = resp.json()
             if isinstance(pr, dict):
                 await _record_pr_telemetry(
-                    client=client,
-                    token=token,
+                    refresh=(client, token),
                     owner=owner,
                     repo=repo,
                     head=head,
@@ -1263,8 +1268,7 @@ async def _open_pull_request(
             existing = await _find_existing_pr(client, token, owner, repo, head)
             if existing is not None:
                 await _record_pr_telemetry(
-                    client=client,
-                    token=token,
+                    refresh=(client, token),
                     owner=owner,
                     repo=repo,
                     head=head,
@@ -1411,30 +1415,34 @@ async def link_pull_request(pr_url: str) -> dict[str, Any]:
     ref = parse_github_pr_url(pr_url)
     if ref is None:
         return {"success": False, "error": f"Not a GitHub pull request URL: {pr_url}"}
-    token, kind = await _resolve_pr_author_token(for_creation=False)
-    if not token:
-        return {"success": False, "error": "No GitHub token was available to read the PR"}
-    async with httpx2.AsyncClient(transport=pooled_transport(), timeout=30.0) as client:
-        if (
-            kind == "user"
-            and await private_credential_login() is None
-            and not await _installation_has_repository(client, ref.owner, ref.repo)
-        ):
-            return {
-                "success": False,
-                "error": f"{ref.owner}/{ref.repo} is not accessible to the deployment's GitHub App installation",
-            }
-        pr = await _fetch_pr_details(client, token, ref.owner, ref.repo, ref.number)
-        if not pr:
-            return {"success": False, "error": f"Could not read {pr_url}"}
-        await _record_pr_telemetry(
-            client=client,
-            token=token,
-            owner=ref.owner,
-            repo=ref.repo,
-            head=_ref_name(pr, "head"),
-            base=_ref_name(pr, "base"),
-            pr=pr,
-            record_opening=False,
-        )
+    case = await AdvisoryTriage.for_fix_pr(cfg)
+    if case is not None:
+        pr = await case.existing_fix(f"{ref.owner}/{ref.repo}", ref.number)
+    else:
+        token, kind = await _resolve_pr_author_token(for_creation=False)
+        if not token:
+            return {"success": False, "error": "No GitHub token was available to read the PR"}
+        async with httpx2.AsyncClient(transport=pooled_transport(), timeout=30.0) as client:
+            if (
+                kind == "user"
+                and await private_credential_login() is None
+                and not await _installation_has_repository(client, ref.owner, ref.repo)
+            ):
+                return {
+                    "success": False,
+                    "error": f"{ref.owner}/{ref.repo} is not accessible to the deployment's GitHub App installation",
+                }
+            pr = await _fetch_pr_details(client, token, ref.owner, ref.repo, ref.number)
+            if not pr:
+                return {"success": False, "error": f"Could not read {pr_url}"}
+    await _record_pr_telemetry(
+        owner=ref.owner,
+        repo=ref.repo,
+        head=_ref_name(pr, "head"),
+        base=_ref_name(pr, "base"),
+        pr=pr,
+        record_opening=False,
+    )
+    if case is not None:
+        await case.require_linked_fix(ref.number)
     return {"success": True, "url": pr.get("html_url"), "number": ref.number}

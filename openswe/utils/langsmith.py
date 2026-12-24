@@ -244,6 +244,24 @@ async def trace_project_id(project_name: str | None) -> str | None:
     return await default_trace_project_id()
 
 
+async def run_trace_project_id(thread_id: str, run_id: str) -> str | None:
+    """The id of the project ``run_id`` traced into, or None when MDA can't return the run."""
+    from openswe.threads.runtimes import RUNTIMES
+    from openswe.trace_metadata import TRACE_PROJECT_KEY
+
+    try:
+        # The Studio read client of the thread's own deployment sees channel-owned threads too.
+        runtime = await RUNTIMES.mda_runtime_of(thread_id)
+        run = await runtime.run(thread_id, run_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not read a run's tracing project", exc_info=True)
+        return None
+    if run is None:
+        return None
+    project = run.metadata.get(TRACE_PROJECT_KEY)
+    return await trace_project_id(project if isinstance(project, str) else None)
+
+
 async def _compose_langsmith_project_url(project_name: str | None = None) -> str | None:
     """URL base of a LangSmith project, or None when tracing isn't configured.
 
@@ -301,15 +319,13 @@ async def _resolve_project_agent_id(project_id: str) -> str | None:
 async def get_langsmith_trace_url(
     thread_id: str,
     project_name: str | None = None,
-    *,
-    runtime: Literal["local", "mda"] | None = None,
 ) -> str | None:
     """Build the LangSmith thread URL for a given thread ID, or None if tracing
     isn't configured. This is a best-effort convenience link, not an error path."""
     from openswe.threads.store import THREADS
 
     project_url = await _compose_langsmith_project_url(
-        project_name or await THREADS.trace_project(thread_id, reuse=True, runtime=runtime)
+        project_name or await THREADS.trace_project(thread_id, reuse=True)
     )
     return f"{project_url}/t/{thread_id}" if project_url else None
 
@@ -529,7 +545,7 @@ async def get_langsmith_thread_cost(
         if (started := _parse_langsmith_time(lookup_start)) is not None:
             lookup_start = started - _SEND_ROOT_LEAD
         lookup_start = lookup_start or await _project_lookup_start(project_id)
-        matched_roots: dict[str, datetime] = {}
+        matched_traces: dict[str, datetime] = {}
         for field in ("invocation_id", "prepare_run_id"):
             roots = client.runs.query(
                 project_ids=[project_id],
@@ -543,17 +559,49 @@ async def get_langsmith_thread_cost(
                 end_time = _parse_langsmith_time(_langsmith_value(run, "end_time"))
                 if root_id and end_time is not None:
                     key = str(root_id)
-                    matched_roots[key] = max(end_time, matched_roots.get(key, end_time))
-            if matched_roots:
+                    matched_traces[key] = max(end_time, matched_traces.get(key, end_time))
+            if matched_traces:
                 break
-        if not matched_roots:
+        # An async worker's run nests in its coordinator's trace and has no root of its own;
+        # thread stats scoped to that trace still price only the worker thread's calls.
+        nested = not matched_traces and run_only
+        if nested:
+            runs = client.runs.query(
+                project_ids=[project_id],
+                filter=_langsmith_metadata_filter("invocation_id", invocation_id),
+                selects=["TRACE_ID", "END_TIME"],
+                min_start_time=lookup_start,
+            )
+            async for run in runs:
+                trace_id = _langsmith_value(run, "trace_id")
+                end_time = _parse_langsmith_time(_langsmith_value(run, "end_time"))
+                if trace_id and end_time is not None:
+                    key = str(trace_id)
+                    matched_traces[key] = max(end_time, matched_traces.get(key, end_time))
+        if not matched_traces:
             return None
+        if nested:
+            trace_roots = client.runs.query(
+                project_ids=[project_id],
+                is_root=True,
+                filter=_langsmith_trace_filter(list(matched_traces)),
+                selects=["ID", "THREAD_ID"],
+                min_start_time=await _project_lookup_start(project_id),
+            )
+            foreign_roots = set()
+            async for root in trace_roots:
+                root_id = _langsmith_value(root, "id")
+                root_thread = _langsmith_value(root, "thread_id")
+                if root_id and root_thread and str(root_thread) != thread_id:
+                    foreign_roots.add(str(root_id))
+            if not matched_traces.keys() <= foreign_roots:
+                return None
         stats_kwargs: dict[str, Any] = {
             "session_id": project_id,
             "selects": ["TOTAL_COST", "LAST_END_TIME"],
         }
         if run_only:
-            stats_kwargs["filter"] = _langsmith_trace_filter(list(matched_roots))
+            stats_kwargs["filter"] = _langsmith_trace_filter(list(matched_traces))
         stats = await client.threads.stats(thread_id, **stats_kwargs)
     except LangSmithNotFoundError as exc:
         raise LangSmithCostUnavailable("LangSmith thread stats are unsupported") from exc
@@ -586,18 +634,19 @@ async def get_langsmith_thread_cost(
     raw_cost = _langsmith_value(stats, "total_cost")
     if isinstance(raw_cost, bool):
         return None
+    target_end_time = max(matched_traces.values())
+    last_end_time = _parse_langsmith_time(_langsmith_value(stats, "last_end_time"))
+    if nested and raw_cost is not None:
+        # Thread stats read the end time from roots, which a nested run's thread lacks.
+        last_end_time = last_end_time or target_end_time
+    if last_end_time is None or last_end_time < target_end_time:
+        return None
     try:
-        total_cost = float(raw_cost)
+        # LangSmith leaves the cost empty when the run made no priced model call.
+        total_cost = 0.0 if raw_cost is None else float(raw_cost)
     except TypeError, ValueError:
         return None
-    last_end_time = _parse_langsmith_time(_langsmith_value(stats, "last_end_time"))
-    target_end_time = max(matched_roots.values())
-    if (
-        not math.isfinite(total_cost)
-        or total_cost < 0
-        or last_end_time is None
-        or last_end_time < target_end_time
-    ):
+    if not math.isfinite(total_cost) or total_cost < 0:
         return None
     return LangSmithThreadCost(
         total_cost=total_cost,
@@ -798,6 +847,7 @@ async def create_langsmith_feedback(
     key: str,
     *,
     session_id: str | None = None,
+    thread_id: str | None = None,
     score: float | None = None,
     value: dict[str, list[str]] | None = None,
     comment: str | None = None,
@@ -807,11 +857,15 @@ async def create_langsmith_feedback(
     """Create or update deterministic feedback on all configured LangSmith tenants.
 
     ``identity`` replaces ``key`` in the feedback's ID, so one key can hold several rows.
+    Without ``session_id``, the project is read from the run on ``thread_id``, since
+    LangSmith finds a run by its id alone only for a few hours after it ran.
     """
     configs = _build_langsmith_feedback_clients()
     if not configs:
         logger.warning("No LangSmith API key configured, skipping feedback")
         return False
+    if session_id is None and thread_id:
+        session_id = await run_trace_project_id(thread_id, run_id)
 
     feedback_id = _feedback_id(run_id, identity or key)
     any_success = False

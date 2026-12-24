@@ -55,7 +55,7 @@ from langchain_core.tools import tool as as_tool
 from langchain_quickjs._ptc import is_valid_ptc_tool_name, to_camel_case
 from langsmith.sandbox import SandboxRetryableConnectionError
 from pydantic import JsonValue, TypeAdapter
-from runtime_api.model_catalog import DISABLED_MODEL_IDS
+from runtime_api.model_catalog import DISABLED_MODEL_IDS, INACTIVE_DEFAULT_MODEL_IDS, NEON_MODEL_ID
 from runtime_api.models import DEFAULT_LLM_MAX_TOKENS, make_model, provider_model_kwargs
 
 from openswe.agent_api.tokens import AGENT_TURN_KEY, AgentTurnSettings
@@ -85,7 +85,7 @@ from openswe.dashboard.options import (
     model_supports_images,
 )
 from openswe.dashboard.profiles import PROFILES
-from openswe.dashboard.settings import Settings, get_settings
+from openswe.dashboard.settings import Settings, fallback_settings, get_settings
 from openswe.dashboard.settings_cache import cached_settings
 from openswe.github.token import resolve_github_token
 from openswe.input_messages import (
@@ -147,6 +147,7 @@ from openswe.sandboxes.lifecycle import (
     take_stale_boot,
 )
 from openswe.sandboxes.paths import resolve_sandbox_work_dir
+from openswe.sandboxes.personal_access import personal_thread
 from openswe.sandboxes.providers.langsmith import TimeoutLangSmithSandbox, service_identity_jwks_url
 from openswe.sandboxes.retry import SANDBOX_ATTACH_MAX_ELAPSED, retry_transient_sandbox_errors
 from openswe.sandboxes.state import get_or_create_sandbox_backend_proxy, get_sandbox_metadata
@@ -282,6 +283,10 @@ from openswe.tools.manage_review_repos import manage_review_repos
 from openswe.tools.manage_review_shadow import manage_review_shadow
 from openswe.tools.manage_sandbox_github_budget import manage_sandbox_github_budget
 from openswe.tools.merge_queue import (
+    merge_queue_advisory_notify,
+    merge_queue_advisory_quarantine,
+    merge_queue_advisory_report,
+    merge_queue_advisory_status,
     merge_queue_cancel_validation,
     merge_queue_dequeue,
     merge_queue_escalate_watchdog,
@@ -290,11 +295,13 @@ from openswe.tools.merge_queue import (
     merge_queue_quarantine_test,
     merge_queue_recover,
     merge_queue_recovery_status,
+    merge_queue_repair_progress,
     merge_queue_resume,
 )
 from openswe.tools.page_commands import PageTools
 from openswe.tools.propose_pr_review import propose_pr_review
 from openswe.tools.propose_review_comment import propose_review_comment
+from openswe.tools.record_dictation_transcript import record_dictation_transcript
 from openswe.tools.slack_bots import allow_slack_bot, list_slack_bots, remove_slack_bot
 from openswe.tools.snapshotctl import (
     publish_execution_image,
@@ -308,6 +315,7 @@ from openswe.tools.task_threads import (
     task_status,
 )
 from openswe.tools.upgrade_app_installs import upgrade_app_installs
+from openswe.trace_metadata import RunOrigin
 from openswe.users import User
 from openswe.utils import ttl_cache
 from openswe.utils.authorship import (
@@ -482,10 +490,20 @@ async def _thread_participant(
     elif slack_user_id:
         timezone = await get_slack_user_timezone(slack_user_id)
     if not login:
-        instructions = await _resolve_user_custom_instructions(f"user:{user.id}") if user else None
+        profile, instructions = (
+            await asyncio.gather(
+                load_profile(f"user:{user.id}"),
+                _resolve_user_custom_instructions(f"user:{user.id}"),
+            )
+            if user
+            else (None, None)
+        )
         return ThreadParticipant(
             identity=replace(
-                identity, display_name=user.display_name, commit_name="", commit_email=""
+                identity,
+                display_name=user.display_name or identity.display_name,
+                commit_name="",
+                commit_email="",
             )
             if user
             else identity,
@@ -495,6 +513,7 @@ async def _thread_participant(
             email=user.email if user else "",
             timezone=timezone,
             linked=user is not None,
+            draft_prs=profile_draft_prs(profile),
             slack_user_id=slack_user_id,
         )
     identity = replace(identity, github_login=login)
@@ -658,6 +677,7 @@ def _is_subagent_excluded_tool(name: str) -> bool:
         "submit_review_assessment_feedback",
         # The review page reads it from the parent's transcript.
         "add_review_comment",
+        "record_dictation_transcript",
         "get_thread",
         "list_threads",
         "listen_events",
@@ -723,6 +743,13 @@ ADMIN_TOOLS = (
 )
 
 
+MERGE_QUEUE_ADVISORY_TOOLS: Final = (
+    merge_queue_advisory_status,
+    merge_queue_advisory_quarantine,
+    merge_queue_advisory_report,
+    merge_queue_advisory_notify,
+)
+
 MERGE_QUEUE_WATCHDOG_TOOLS: Final = (
     merge_queue_cancel_validation,
     merge_queue_recovery_status,
@@ -740,6 +767,8 @@ MERGE_QUEUE_RECOVERY_TOOLS: Final = (
 AGENT_TOOLS: Final = (
     *MERGE_QUEUE_WATCHDOG_TOOLS,
     *MERGE_QUEUE_RECOVERY_TOOLS,
+    *MERGE_QUEUE_ADVISORY_TOOLS,
+    merge_queue_repair_progress,
     merge_queue_dequeue,
     merge_queue_escalate_watchdog,
     http_request,
@@ -825,6 +854,7 @@ AGENT_TOOLS: Final = (
     propose_review_comment,
     propose_pr_review,
     add_review_comment,
+    record_dictation_transcript,
     *ADMIN_TOOLS,
     local_ls,
     local_read_file,
@@ -856,6 +886,7 @@ ALWAYS_OFFERED_TOOLS: Final = (
     control_worker,
     message_task_thread,
     monitor,
+    record_dictation_transcript,
     slack_no_reply_needed,
     slack_reply,
     switch_to_performance_model,
@@ -1047,6 +1078,7 @@ _NOT_FROM_CODE = frozenset({"task"}) | frozenset(
         "add_managed_tools_server",
         "connect_managed_tools",
         "switch_to_performance_model",
+        "record_dictation_transcript",
         "record_human_input",
         "request_terminal_command",
         "control_worker",
@@ -1115,6 +1147,7 @@ _RUNTIME_TOOLS = frozenset(
         "fetch_url",
         "http_request",
         "slack_no_reply_needed",
+        "record_dictation_transcript",
         "record_human_input",
         "propose_review_comment",
         "propose_pr_review",
@@ -1223,6 +1256,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         repo_instructions: str | None,
         sandbox_id: str | None = None,
         sandbox_pending: bool = False,
+        memory_guidance: bool = True,
     ) -> None:
         cfg = RunConfig.from_config(config)
         if cfg.thread_id is None:
@@ -1232,6 +1266,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         self._thread_id = cfg.thread_id
         self._sandbox_id = sandbox_id
         self._sandbox_pending = sandbox_pending
+        self._memory_guidance = memory_guidance
         self._saved_requested_model = turn.saved_requested_model
         self._requested_models = (
             available_requested_models(fable_enabled=turn.fable_enabled)
@@ -1325,6 +1360,7 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
             "source": self._source,
             "repo": cfg.repo.model_dump() if cfg.repo else None,
             "draft_prs": self._draft_prs,
+            "memory_guidance": self._memory_guidance,
             "model": self._model_id,
             "effort": self._effort,
         }
@@ -1712,7 +1748,8 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         prompt_repo_guidance = system_prompt_now is None or system_prompt_now.repo_guidance
         # A thread's system prompt never changes once rendered, so everything after it stays
         # cached. One rendered without a repository that later works in one gets the repository
-        # workflows as an appended context block instead, and keeps them from then on.
+        # workflows as an appended context block instead, and keeps them from then on. A run
+        # MDA mounts no memory on gets a note that the prompt's memory guidance does not apply.
         appended_repo_guidance = not prompt_repo_guidance and (
             state.get("repo_guidance_appended") is True or cfg.repo is not None or external_sandbox
         )
@@ -1738,6 +1775,11 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
             recent_threads=await recent_threads,
             repo_guidance=prompt_repo_guidance or appended_repo_guidance,
             repo_guidance_context=appended_repo_guidance,
+            personal_github=bool(self._credential_login)
+            and cfg.github_linked
+            and not external_sandbox
+            and personal_thread(sandbox_meta),
+            memory_unavailable=not self._memory_guidance,
         )
         added = [*sender_messages, *turn.messages(visible_dynamic_context_hashes(state))]
         system_prompt = SystemPrompt.execution_update(
@@ -1810,14 +1852,9 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         if subject_id is None:
             return []
         if self._profile_login and not bot_id:
-            triggering_user_identity: CollaboratorIdentity | None = CollaboratorIdentity(
-                display_name=(
-                    (cfg.slack_thread.triggering_user_name if cfg.slack_thread else "")
-                    or self._profile_login
-                ),
-                commit_name=self._profile_login,
-                commit_email="",
-                github_login=self._profile_login,
+            triggering_user_identity: CollaboratorIdentity | None = CollaboratorIdentity.of_sender(
+                self._profile_login,
+                cfg.slack_thread.triggering_user_name if cfg.slack_thread else "",
             )
         else:
             triggering_user_identity = await identity if identity is not None else None
@@ -1954,13 +1991,8 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
         # Only eligible when ``turn.profile_user_id`` is present on dashboard/web/slack, where
         # the message envelope carries ``sender_id="user:<id>"``.
         subject_id = f"user:{turn.profile_user_id}"
-        sender_identity = CollaboratorIdentity(
-            display_name=(
-                (cfg.slack_thread.triggering_user_name if cfg.slack_thread else "") or profile_login
-            ),
-            commit_name=profile_login,
-            commit_email="",
-            github_login=profile_login,
+        sender_identity = CollaboratorIdentity.of_sender(
+            profile_login, cfg.slack_thread.triggering_user_name if cfg.slack_thread else ""
         )
         # Queued runs wait behind an active run that may consume owed inbox items first;
         # leave ``inbox`` unset so MDA reads the inbox at execution time.
@@ -2051,6 +2083,10 @@ class PrepareAgentRunMiddleware(BasePrepareRunMiddleware):
             recent_threads=recent_threads,
             repo_guidance=True,
             repo_guidance_context=False,
+            personal_github=bool(turn.credential_login)
+            and cfg.github_linked
+            and bound.get("sandbox_owner") != "external"
+            and personal_thread(bound),
         )
         added = [*sender_messages, *turn_context.messages(set())]
         update: dict[str, JsonValue] = {
@@ -2201,6 +2237,19 @@ async def record_agent_run(
                 exc_info=True,
             )
 
+    if not carried:
+        logger.info(
+            "Agent run started",
+            extra={
+                "agent_thread_id": thread_id,
+                "invocation_id": cfg.invocation_id,
+                "model_id": model_id,
+                "effort": effort,
+                "model_route": started.model_route,
+                "model_experiment": started.model_experiment,
+                "source": source,
+            },
+        )
     recording = [] if carried else [on_thread()]
     if sender is not None and model_id is not None and cfg.invocation_id:
         recording.append(in_usage(sender, model_id, cfg.invocation_id))
@@ -2261,7 +2310,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     # stay off the critical path during worker load and retry storms.
     settings: Settings | None = None
     routing_defaults: dict[str, tuple[str, str | None]]
-    (settings, profile), admin_thread, tool_access, sender = await asyncio.gather(
+    (settings, profile), admin_thread, tool_access, sender, indexed_thread = await asyncio.gather(
         _timed(
             thread_id,
             "factory.settings_defaults",
@@ -2273,16 +2322,38 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         _timed(thread_id, "factory.admin_thread", _admin_thread(config, profile_login)),
         _timed(thread_id, "factory.tool_access", resolve_access(cfg, login=profile_login)),
         User.for_login("github", profile_login) if profile_login else asyncio.sleep(0, None),
+        _timed(thread_id, "factory.indexed_thread", THREADS.get(thread_id)),
+    )
+    indexed_metadata = indexed_thread.metadata if indexed_thread is not None else None
+    indexed_settings = (
+        indexed_metadata.get(THREAD_SETTINGS_KEY) if indexed_metadata is not None else None
     )
     model_defaults = settings.default_model_pair("agent")
     routing_defaults = dict(settings.agent_routing_models)
+    active_routes = thread_settings.get("routing_models", {})
+    preserve_selection = False
+    if isinstance(indexed_settings, dict) and not cfg.model_selection_changed:
+        preserve_selection = any(
+            indexed_settings.get(key) in DISABLED_MODEL_IDS
+            or (indexed_settings.get(key) == NEON_MODEL_ID and key not in thread_settings)
+            for key in ("model_id", "subagent_model_id", "requested_model")
+        )
+        saved_routes = indexed_settings.get("routing_models")
+        for tier, (model, _) in routing_defaults.items():
+            if tier in active_routes or not isinstance(saved_routes, dict):
+                continue
+            route = saved_routes.get(tier)
+            if isinstance(route, dict) and route.get("model_id") in INACTIVE_DEFAULT_MODEL_IDS:
+                preserve_selection = True
+                if model == NEON_MODEL_ID:
+                    routing_defaults[tier] = fallback_settings().agent_routing_models[tier]
     title_defaults = settings.default_thread_title_model
     fable_enabled = settings.fable_enabled
 
     slack_ask_mode = cfg.slack_ask_mode
 
     (model_id, profile_effort), (subagent_model_id, subagent_effort) = model_defaults
-    for route, stored_route in thread_settings.get("routing_models", {}).items():
+    for route, stored_route in active_routes.items():
         if route in routing_defaults:
             routing_defaults[route] = (stored_route["model_id"], stored_route["effort"])
     title_model_id, title_effort = title_defaults
@@ -2293,8 +2364,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     # split experiment is enabled. A model a person picks (in the composer, by a command,
     # or by asking for it in a message) is
     # always run, and system automations, API clients and Slack bots keep the model they
-    # would run without routing. A person's own automation runs on Auto, as their threads
-    # do: it runs as them and is billed to them.
+    # would run without routing.
     personal_automation = (
         bool(cfg.schedule_id)
         and (
@@ -2410,8 +2480,6 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
 
     sender_profile = profile
     sender_draft_prs = None if sender_profile is None else profile_draft_prs(sender_profile)
-    indexed_thread = await _timed(thread_id, "factory.indexed_thread", THREADS.get(thread_id))
-    indexed_metadata = indexed_thread.metadata if indexed_thread is not None else None
     try:
         # Most runs continue a thread whose task exists; only a new one takes the creation lock.
         if cfg.source != "incidents_agent" and existing_task is None:
@@ -2431,9 +2499,6 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
             repo_instructions = await _resolve_repo_custom_instructions(
                 await _resolve_prompt_default_repo(cfg)
             )
-    indexed_settings = (
-        indexed_metadata.get(THREAD_SETTINGS_KEY) if indexed_metadata is not None else None
-    )
     # A person watching a run on the model they pinned, in the picker or by asking for it in
     # a message, would rather see its provider's error than be switched to another
     # provider's model; a run nobody watches falls back. A Slack turn that swaps in a vision
@@ -2455,7 +2520,7 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         indexed_settings is None
         and new_thread
         and ENV.TOOL_MODE_EXPERIMENT.get_bool(default=True)
-        and (config.get("metadata") or {}).get("human_input") is True
+        and ((config.get("metadata") or {}).get("human_input") is True or person_started)
         and cfg.source
         in {"dashboard", "web", "slack", "github", "github_issue", "linear", "claude_code"}
         and not RoutingArm.automated(cfg)
@@ -2472,6 +2537,9 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         "subagent_model_id": subagent_model_id,
         "subagent_effort": subagent_effort,
         "model_routing_enabled": adaptive_model_routing,
+        "neon_routing_enabled": any(
+            model == NEON_MODEL_ID for model, _ in routing_defaults.values()
+        ),
         "model_handoff_complete": thread_settings.get("model_handoff_complete", bool(stored_model)),
         "routing_models": {
             route: {"model_id": routed_model_id, "effort": effort}
@@ -2480,19 +2548,6 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
         "repo_instructions": repo_instructions,
         "tool_mode": tool_mode,
     }
-    preserve_selection = False
-    if isinstance(indexed_settings, dict) and not cfg.model_selection_changed:
-        routes = indexed_settings.get("routing_models")
-        preserve_selection = any(
-            indexed_settings.get(key) in DISABLED_MODEL_IDS
-            for key in ("model_id", "subagent_model_id", "requested_model")
-        ) or (
-            isinstance(routes, dict)
-            and any(
-                isinstance(route, dict) and route.get("model_id") in DISABLED_MODEL_IDS
-                for route in routes.values()
-            )
-        )
     if not preserve_selection and (
         settings_changed or {**thread_settings, **resolved_settings} != thread_settings
     ):
@@ -2565,7 +2620,20 @@ async def agent_catalog(config: RunnableConfig, surface: ToolSurface) -> None:
     watchdog_thread = (
         indexed_metadata is not None and indexed_metadata.get("merge_queue_watchdog") is True
     )
+    advisory_thread = (
+        indexed_metadata is not None and indexed_metadata.get("merge_queue_advisory") is True
+    )
+    advisory_run = advisory_thread and (cfg.started_by_id or "").startswith("merge_queue_advisory:")
+    repair_run = (
+        cfg.origin == RunOrigin.AUTOMATION
+        and cfg.source == "dashboard"
+        and indexed_metadata is not None
+        and isinstance(indexed_metadata.get("merge_queue_repair"), str)
+    )
     withheld = [
+        *(() if repair_run else (merge_queue_repair_progress,)),
+        *(() if advisory_run else MERGE_QUEUE_ADVISORY_TOOLS),
+        *((schedule_thread_wakeup,) if advisory_thread else ()),
         *(() if recovery_thread else MERGE_QUEUE_RECOVERY_TOOLS),
         *(() if recovery_thread or watchdog_thread else MERGE_QUEUE_WATCHDOG_TOOLS),
         *(() if watchdog_thread else (merge_queue_dequeue, merge_queue_escalate_watchdog)),

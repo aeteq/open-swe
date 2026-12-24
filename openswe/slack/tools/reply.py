@@ -7,12 +7,14 @@ from datetime import timedelta
 from typing import Annotated, Any, Literal
 
 import httpx2
-from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.messages import BaseMessage
 from langchain_core.messages.content import create_text_block
 from langgraph.config import get_config
-from langgraph.prebuilt import InjectedState
+from runtime_api.slack import AUTOMATIC_TURN
+from runtime_api.tool_messages import MessageView
 
 from openswe import event_claims
+from openswe.agent_api.tool_state import StateKeys
 from openswe.dashboard.options import model_supports_images
 from openswe.input_messages import input_message_timestamps
 from openswe.prompts import prompt
@@ -41,6 +43,7 @@ from openswe.slack.client import (
 )
 from openswe.slack.events import claim_slack_event
 from openswe.slack.http import SLACK_REQUEST_ERRORS, SlackClient, SlackRequestError, slack_error
+from openswe.slack.human_first import SlackHumanFirst
 from openswe.slack.markdown import markdown_blocks, markdown_to_mrkdwn
 from openswe.slack.orphan import (
     dashboard_handoff_message,
@@ -89,7 +92,10 @@ async def slack_reply(
     response_type: Literal["progress", "final"],
     options: list[str] | None = None,
     blocks: list[dict[str, Any]] | None = None,
-    state: Annotated[dict[str, Any] | None, InjectedState] = None,
+    state: Annotated[
+        dict[str, object] | None,
+        StateKeys("selected_model_id", "selected_effort", messages=MessageView.SLACK_REPLY),
+    ] = None,
     *,
     option_user_id: str | None = None,
     option_responses: dict[str, str] | None = None,
@@ -112,7 +118,8 @@ async def slack_reply(
     if not image_urls:
         return result
     cfg = RunConfig.from_config(get_config())
-    model_id = (state or {}).get("selected_model_id") or cfg.resolved_agent_model_id
+    selected = (state or {}).get("selected_model_id")
+    model_id = selected if isinstance(selected, str) and selected else cfg.resolved_agent_model_id
     if model_id and not model_supports_images(model_id):
         result["images"] = vision_not_supported_warning(model_id, len(image_urls)).strip()
         return result
@@ -209,6 +216,10 @@ async def send_slack_reply(
     )
 
     triggering_user_id = _triggering_user_id(cfg)
+    trigger = (config.get("metadata") or {}).get(AUTOMATIC_TURN)
+    listening = SlackHumanFirst.of_run(cfg) if type(trigger) is int else None
+    if listening is not None and listening.location != (channel_id, post_thread_ts):
+        listening = None
     async with slack_thread_mutation_lock(
         channel_id, thread_ts, purpose="ownership" if automation else None
     ):
@@ -219,6 +230,12 @@ async def send_slack_reply(
                 triggering_user_id = delivery.triggering_user_id
             except DeliveryRefused as exc:
                 return {"success": False, "error": str(exc)}
+        if (
+            listening is not None
+            and type(trigger) is int
+            and not await listening.can_post(trigger, run_id)
+        ):
+            return {"success": False, "error": "Robin stood down in this Slack thread"}
         if not automation and state and run_id:
             conflict = await _stale_reply_guard(state, channel_id, post_thread_ts, run_id)
             if conflict is not None:
@@ -302,6 +319,8 @@ async def send_slack_reply(
                 "message_chars": len(message),
                 "hint": _slack_reply_failure_hint(exc.code),
             }
+        if message_ts and listening is not None and type(trigger) is int:
+            await listening.posted(trigger)
         if message_ts and cfg.source == "slack" and not (str(thread_ts) == "0"):
             try:
                 await _handle_kickoff(
@@ -341,19 +360,12 @@ async def _stale_reply_guard(
     if not isinstance(messages, list):
         return None
     seen, conflicts = await SlackRun.reply_progress(channel_id, run_id)
-    for message in messages:
-        if not isinstance(message, BaseMessage):
-            continue
-        seen.update(input_message_timestamps(message.content))
-        if isinstance(message, ToolMessage):
-            try:
-                payload = json.loads(message.content) if isinstance(message.content, str) else None
-            except ValueError:
-                continue
-            if isinstance(payload, dict):
-                timestamps = payload.get("human_timestamps")
-                if isinstance(timestamps, list):
-                    seen.update(ts for ts in timestamps if isinstance(ts, str))
+    seen.update(
+        MessageView.slack_timestamps(
+            (message for message in messages if isinstance(message, BaseMessage)),
+            input_message_timestamps,
+        )
+    )
     if conflicts >= 2 or not seen:
         return None
     try:
@@ -731,6 +743,7 @@ async def _post_and_store_mapping(
             message_ts,
             run_id=run_id,
             triggering_user_id=triggering_user_id,
+            agent_thread_id=agent_thread_id,
             inherit_current_run=inherit_current_run,
         )
     return message_ts

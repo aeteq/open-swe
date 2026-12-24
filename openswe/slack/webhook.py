@@ -18,8 +18,10 @@ from fastapi import HTTPException
 from langchain_core.messages.content import create_text_block
 from pydantic import JsonValue
 from runtime_api.loop import VISIBLE_FROM
-from runtime_api.slack import SlackMessageOrigin, SlackNotice, SlackTurnPrompt
+from runtime_api.slack import AUTOMATIC_TURN, SlackMessageOrigin, SlackNotice, SlackTurnPrompt
+from runtime_api.slack_content import SlackContent
 
+from openswe.dashboard.agent_access_tokens import RobinNotAvailable
 from openswe.dashboard.langsmith_login import LangSmithLogin
 from openswe.dashboard.settings_cache import cached_settings
 from openswe.human_review.requests import HumanReviewRequest
@@ -50,6 +52,7 @@ from openswe.slack.allowed_bots import AllowedSlackBot, resolve_allowed_slack_bo
 from openswe.slack.channels import SlackChannel
 from openswe.slack.dm import DmOrigin, dm_thread_title, is_concierge_thread, is_dm_channel
 from openswe.slack.failures import SlackRequestError, report_slack_failure
+from openswe.slack.human_first import SlackHumanFirst
 from openswe.slack.parsed_message import ParsedSlackMessage
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
@@ -124,6 +127,7 @@ async def _dispatch_or_queue_slack_run(
     interrupt_active_run: bool,
     trigger_ts: str,
     concierge_message_ts: str = "",
+    automatic_ts: int = 0,
 ) -> dict[str, Any]:
     """Dispatch Slack turns using their channel's interruption policy."""
     if isinstance(run_input, list):
@@ -150,6 +154,7 @@ async def _dispatch_or_queue_slack_run(
                     }
                 ),
                 "slack_concierge_message_ts": concierge_message_ts,
+                **({AUTOMATIC_TURN: automatic_ts} if automatic_ts else {}),
             },
             client=client,
             multitask_strategy="interrupt" if interrupt_active_run else "enqueue",
@@ -593,6 +598,7 @@ async def process_slack_mention(
 class SlackRunOutcome(StrEnum):
     STARTED = "started"
     FOLDED = "folded"
+    STOOD_DOWN = "stood_down"
     FAILED = "failed"
 
 
@@ -702,7 +708,11 @@ class SlackAuthorization:
 
         if not GitHubLink.is_sign_in():
             try:
-                await LangSmithLogin().authorize_user(user)
+                await LangSmithLogin().authorize_member(user)
+            except RobinNotAvailable:
+                # Robin refused in its workspace is the same for every sender: they get no
+                # personal identity, as if unlinked, but aren't asked to sign in again.
+                return cls(slack_user_id, user, None, "unavailable")
             except HTTPException as exc:
                 if exc.status_code not in {401, 403}:
                     raise
@@ -1113,6 +1123,8 @@ async def _process_slack_mention_impl(
                 "text": text,
                 "user": user_id,
                 "attachments": attachments,
+                "files": request.files,
+                "blocks": request.blocks,
                 **(
                     {"bot_id": allowed_bot.bot_id, "bot_profile": {"name": allowed_bot.name}}
                     if allowed_bot is not None
@@ -1122,6 +1134,9 @@ async def _process_slack_mention_impl(
         )
     elif current_message is not None and attachments and not current_message.get("attachments"):
         current_message["attachments"] = attachments
+
+    if current_message is not None and request.files and not current_message.get("files"):
+        current_message["files"] = request.files
 
     context_messages = (
         sorted(thread_messages, key=lambda message: common.parse_slack_ts(message.get("ts")))
@@ -1138,7 +1153,16 @@ async def _process_slack_mention_impl(
         )[0]
     )
     source_messages = (
-        [{"ts": event_ts, "text": text, "user": user_id, "attachments": attachments}]
+        [
+            {
+                "ts": event_ts,
+                "text": text,
+                "user": user_id,
+                "attachments": attachments,
+                "files": request.files,
+                "blocks": request.blocks,
+            }
+        ]
         if message_update
         else context_messages
     )
@@ -1236,10 +1260,23 @@ async def _process_slack_mention_impl(
         and allowed_bot is None
         and not concierge_mode
     )
+    prompt_text = parsed.without(performance_model=performance_command)
+    if request.blocks or attachments:
+        blocks = request.blocks
+        if performance_command or request.context_thread_ts:
+            blocks = [block for block in blocks if block.get("type") != "rich_text"]
+        prompt_text = SlackContent.message(
+            {
+                "text": prompt_text,
+                "blocks": blocks,
+                "attachments": attachments,
+                "bot_id": request.triggering_bot_id,
+            }
+        )
     is_first_mention = not thread_record.started
     clean_text = (
         slack_utils.replace_bot_mention_with_username(
-            parsed.without(performance_model=performance_command),
+            prompt_text,
             bot_user_id,
             common.SLACK_BOT_USERNAME,
         ).strip()
@@ -1249,7 +1286,9 @@ async def _process_slack_mention_impl(
     resolved_links_section, image_urls_from_links = (
         ("", [])
         if read is not None
-        else await common.resolve_slack_links_in_context(source_messages, user_names_by_id)
+        else await common.resolve_slack_links_in_context(
+            source_messages, user_names_by_id, channel_id=channel_id
+        )
     )
 
     clean_text = _label_slack_mentions(clean_text, user_names_by_id, channel_names_by_id)
@@ -1630,15 +1669,25 @@ async def _process_slack_mention_impl(
         return SlackRunOutcome.STARTED
     if status_shown is not None:
         await asyncio.wait({status_shown})
+    automatic_ts = (
+        SlackHumanFirst.timestamp(original_message_ts)
+        if request.automatic_listening_turn and not request.explicit_request
+        else 0
+    )
+    if automatic_ts and not await SlackHumanFirst(channel_id, thread_ts).offer(
+        automatic_ts, thread_id
+    ):
+        return SlackRunOutcome.STOOD_DOWN
     try:
         run = await _dispatch_or_queue_slack_run(
             langgraph_client,
             thread_id,
             run_input,
             configurable,
-            interrupt_active_run=interrupt_active_run,
+            interrupt_active_run=interrupt_active_run and not automatic_ts,
             trigger_ts=event_ts,
             concierge_message_ts=receipt_ts,
+            automatic_ts=automatic_ts,
         )
     except Exception:
         common.logger.exception("Slack run dispatch failed", extra={"agent_thread_id": thread_id})
@@ -1662,6 +1711,7 @@ async def _process_slack_mention_impl(
         await create_langsmith_feedback(
             run_id,
             "performance_model_switch_slack",
+            thread_id=thread_id,
             score=1,
             source_info={"model_id": selected_model[0], "effort": selected_model[1]},
         )

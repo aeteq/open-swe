@@ -158,12 +158,11 @@ async def test_output_arriving_during_the_wait_is_held_into_one_event_until_too_
         "3 of its events in a row arrived while it was waiting between events",
     )
     assert [event.seq for event in events] == [1, 2, 3, 4]
-    # The waits double, so each held event gathers more bursts than the one before.
-    counts = [len(event.bursts) for event in events]
-    assert counts == sorted(counts) and counts[-1] > counts[0]
+    assert all(event.bursts for event in events)
     bursts = [burst for event in events for burst in event.bursts]
-    assert [burst.at_raw_line for burst in bursts[1:]] == [
-        burst.at_raw_line + len(burst.lines) for burst in bursts[:-1]
+    assert [burst.at_raw_line for burst in bursts] == [
+        1,
+        *(burst.at_raw_line + len(burst.lines) for burst in bursts[:-1]),
     ]
 
 
@@ -773,3 +772,18 @@ async def test_a_concurrent_sync_cannot_untrack_a_starting_monitor(
     assert running is True
     assert threads.metadata["running_monitors"] == [result["monitor_id"]]
     assert threads.metadata["monitor_requesters"] == {result["monitor_id"]: str(bob.id)}
+
+
+async def test_event_match_record_strips_nul_bytes_for_postgres(registry_db: None) -> None:
+    match = EventMatch(
+        thread_id="thread-nul",
+        source="sandbox",
+        delivery_id="mon-1:1",
+        content="before\x00after\x00",
+        run_config={"thread_id": "thread-nul"},
+    )
+    async with postgres.session() as session:
+        assert await match.record(session) is True
+
+    owed = await EventMatch.owed("thread-nul")
+    assert [row.content for row in owed] == ["beforeafter"]

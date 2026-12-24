@@ -1,6 +1,6 @@
 {
   "name": "openswe-plugin-design-qa",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Design QA: inspect the saved visual captures of your pull requests in Robin",
   "type": "module",
@@ -11,8 +11,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@langchain/macaw-components": "1.7.23",
-    "@langchain/macaw-tokens": "1.7.23",
+    "@langchain/macaw-components": "1.10.5",
+    "@langchain/macaw-tokens": "1.10.5",
     "@openswe/plugin-sdk": "file:../sdk",
     "@phosphor-icons/react": "^2.1.10",
     "@tanstack/react-query": "^5.102.8",
@@ -30,7 +30,7 @@
     "@vitejs/plugin-react": "^6.1.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
-    "vite": "^8.2.2",
+    "vite": "^8.2.6",
     "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^5.1.0"
   }

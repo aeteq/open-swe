@@ -7,32 +7,49 @@ The app itself uses only the generic app API.
 
 ## Inbox
 
-The inbox lists open pull requests with a saved before-and-after capture in the repositories you shared with the app: **Requested from you** (GitHub's `review-requested`, which includes your teams) and **My PRs**.
+The inbox lists open pull requests with a saved before-and-after capture in `langchain-ai/langchainplus`: **Requested from you** (GitHub's `review-requested`, which includes your teams) and **My PRs**.
 **People** lists anyone's open pull requests: search the people Robin knows by name or GitHub handle and pick one; the tab's path names them (`/people/<login>`), so going back returns to them.
 **Pinned** lists eligible pull requests you pinned from a card or a pull request's page, closed ones included; each card is read from GitHub.
-Pins stay in your private storage until you unpin them, even while a card is hidden; a pin in a repository you stop sharing is hidden until you share it again.
+Pins stay in your private storage until you unpin them, even while a card is hidden; older pins for other repositories stay saved but are not shown.
 All tabs, including Pinned, list a pull request only once a capture marked complete saved at least one paired scenario, before counting, sorting and pagination: one never captured, queued or capturing, waiting for its preview, or whose captures failed or were blocked without a pair stays out.
-To see why one has no capture, open it with **Open PR** or Robin's review link: its page shows the latest attempt's status and reason above the captures, with **Capture** or **Retry capture** to request one.
-A pull request's latest saved pair stays on its card after a later attempt is queued, waits for its preview, is skipped, is blocked or fails, with that attempt's badge, and **Earlier commit** when the pair is of a commit before the pull request's head.
+To see why one has no capture, open it with **Open PR** or Robin's review link: its page shows the latest attempt's status, with details available on demand, with **Capture** or **Retry capture** to request one.
+Cards and list rows keep the last saved pair, but show only attempts for the latest commit once GitHub identifies it.
+**Newer commit available** means the saved screenshots are out of date, not that a capture is queued or blocked.
+Open **Details** to compare commits or read the capture reason.
 Each tab lists 10, 15 (the default), 20, 50 or 100 pull requests a page, sorted by recent updates, highest or lowest risk, most design system issues, or newest or oldest; Design QA keeps these choices for you in its private storage.
 Pull requests with no risk score or design system check follow the rest when sorting by those.
 When a newer Design QA release is out, a banner at the top offers to update; the web UI confirms it, asking about any new permissions, and reloads Design QA on the new release.
 GitHub's search is read a page at a time: the first page's cards show as soon as it answers while the rest load, and until then the tab shows the list its last search found, kept in your private storage.
 The filter and sorts cover every pull request loaded so far.
-Every shared repository's captures load beside the search, the other tabs' first page and your pins load in the background, and each pull request's current state on GitHub is read only for a card that has a capture or a pin, on the page shown and the next one, filling in its card as it answers.
+Langchainplus captures load beside the search, the other tabs' first page and your pins load in the background, and each pull request's current state on GitHub is read only for a card that has a capture or a pin, on the page shown and the next one, filling in its card as it answers.
 The tab and page are part of the app's path (`/mine`, `/mine/2`, `/requested/3`), so going back from a pull request returns to them.
-Share more repositories from the inbox; a repository you stop sharing, or can no longer read, drops out.
+There is no repository picker in Design QA.
+Before rolling out this release, feature it with `langchain-ai/langchainplus` as its repository so Robin can grant access to people who can already read it on GitHub.
+Existing installs that already have that grant continue to work.
+The approved review step also runs captures only for langchainplus.
 It reads each repository's captures in one query rather than one per pull request, shows a capture a review saves within seconds without searching GitHub again, and searches again every five minutes and when you come back to the tab.
 
-Cards show the first paired screenshot, in the dashboard's theme when the review shot it in both, the title, who opened the pull request and the latest capture's date, with badges only for what needs attention: a later capture attempt that was blocked or failed (its reason on hover), a capture of an earlier commit than the pull request's head, a capture or review still running, the textual risk score and the design system result.
+Switch between **Cards** and **List** without changing the filter, sort, or page.
+Design QA remembers the layout with your private inbox preferences.
+Cards show the first paired screenshot in the dashboard's theme when available; compact rows omit the screenshot.
+Both layouts show the latest capture date, author (except on **My PRs**), and upfront badges for capture, risk, and design system status.
+Click a violation or warning count to open the matching findings for that run.
 Previews known to be deploying read **Preview pending**, not capture errors.
-**Open PR** takes `owner/repo#number`, a GitHub pull request URL, or a bare number when you share one repository, and opens it when you press **Open PR** or Enter; pasting only fills the field.
+**Open PR** takes `owner/repo#number`, a GitHub pull request URL, or a bare number for langchainplus, and opens it when you press **Open PR** or Enter; pasting only fills the field.
 
 Design QA counts what people do in it, by action name only (switching tabs, picking a person, opening a pull request, pinning, requesting a capture, switching theme or comparison, asking the agent, opening GitHub or Robin's PR view), with `analytics.track` in Robin's product analytics.
 
 ## Comparing
 
-Each capture's scenarios render as cards offering **2-up**, **Swipe** and **Onion Skin** over the original screenshots, with synchronized zoom and pan (**Fit**, **100%**, **200%**, **400%**; **+**, **-** and **0** on a focused pane).
+Each capture's scenarios render as cards offering **2-up**, **Swipe** and **Onion Skin** over the original screenshots, with synchronized zoom and pan.
+The toolbar groups comparison modes with zoom controls: **Fit to view**, zoom out, and zoom in.
+Fit is the minimum zoom.
+Use **+**, **-**, or **0** on a focused pane to zoom or fit.
+**Expand comparison** is at the right end of the toolbar.
+Design QA remembers your comparison mode in private app preferences.
+In the expanded view, use Left and Right to switch sides.
+Drag or press Shift + Left/Right on a focused screenshot pane to pan horizontally.
+Press Escape or click the screenshot to close.
 A pane scrolls only when its screenshot is larger than it; otherwise the wheel scrolls the page.
 A screenshot read again, as when a review writes a capture, keeps showing until its replacement decodes.
 Original screenshot colors stay independent of the app's theme; no pixel tint is painted over them.
@@ -47,15 +64,18 @@ While the dashboard stays open, Design QA stays mounted when you navigate away; 
 Capture writes still invalidate cached media and verdicts; a full reload or app update starts a new in-memory cache, while inbox snapshots and preferences remain in private app storage.
 Exactly 0.1%, incomplete captures and comparisons that cannot be measured stay visible.
 Saved capture documents are unchanged.
-A pull request's page names who opened it, and its title opens it on GitHub in a new tab, as does the **GitHub** link beside **Pin**; **Robin PR view** opens Robin's review of it.
-The **PR Description** card keeps the risk score from 1 to 5 and design system badge visible; its dropdown opens the actual PR description as sanitized Markdown, the risk reason and findings.
-Risk and design system badges open the same details; each finding includes its severity, title, file, explanation, rule and scenario name.
-The header groups **Open preview**, capture retry and the review-run selector with compact controls; screenshot zoom is capped at 400%.
-Saved highlight boxes and notes show by default, and **Hide hints** turns them off per card without resetting zoom.
-Clicking a screenshot opens its unannotated original at natural pixel size in a Macaw Dialog; the swipe divider has a compact keyboard focus grip.
-The latest capture attempt's reason shows above the captures only when it didn't capture, such as a blocked or failed attempt.
-Captures saved before reviews scored risk or checked the design system show neither.
-Replay steps, missing sides, blockers and clipping warnings stay visible on their card.
+**Open GitHub** is the primary action on a PR, and **Open preview** opens the preview when a run has one.
+The PR description stays available in a compact disclosure beside **Robin PR view**.
+Capture retry and the review-run selector sit above the evidence.
+**Before / After** leads with the saved comparisons.
+Use the story links to jump to a numbered comparison.
+Saved highlights stay visible on the screenshots by default.
+**Review hints** opens their text, and **Hide highlights** turns off the boxes without changing the saved run.
+**Agent Findings** shows the design system findings separately, including the rule, code location, recommended change, and affected comparison or highlighted area when recorded.
+Older findings may have only an explanation or a scenario link.
+Capture attempt status and comparison coverage stay in the comparison view.
+Each card keeps replay steps and capture notes below the comparison.
+**Capture Details** explains coverage gaps, including states without screenshots and surfaces the review could not reach.
 An interaction state the review recorded, such as a popover opening, plays its base and PR recordings below its screenshots.
 Production, Preview and Base links keep each scenario's route and open in a new tab.
 
@@ -71,18 +91,29 @@ When it does change them, the review step's `triage` ([`triage.md`](triage.md)) 
 The review reserves `skipped` for genuinely nonvisual changes.
 A missing preview/base is a blocked comparison, a known build in progress is **Preview pending**, and a failed build or sign-in keeps its concrete actionable error.
 Shared library components are traced to running consumers or their real Storybook stories, not dismissed because they lack an app route; unavailable evidence is never replaced by fabricated screenshots.
-When the diff changes what people see and a preview is up, the review works as a design system engineer: it reads the repository's `DESIGN.md` files, the UI guidance in its `AGENTS.md` files, its design system skills, and the docs and tokens of the component library the app uses (Macaw's from its installed package or `langchain-ai/macaw-design-system`), then checks every frontend line the diff changes against them: components, tokens, icons, states, themes, accessibility, layout patterns and copy.
-It records each departure as an error or warning finding, scores the change's risk from 1 to 5, and keeps the recap to at most four points.
-Before it opens a browser, it maps every surface the diff reaches from the code: it follows each changed component, hook, style and asset through its importers to the routes, layouts and shared chrome (headers, top bars, sidebars) that render it, notes what gates each one (feature flags, permissions, data), and puts the places the pull request's description targets first; a placement in shared chrome is shot once, on the app's home page.
-It reaches gated surfaces by picking an organization or workspace where they show, or with the app's own client-side flag override, never by changing server data, and lists each surface it couldn't reach, with the gate that hid it, under **Not captured** on the pull request's page.
-It then signs its browser in, screenshots up to fifteen of those surfaces on the base and on the preview at one viewport size, in light mode and again in dark (switching the page with `prefers-color-scheme`, or the app's own theme setting when it ignores that, and leaving dark out when a side has none), records up to three interactions whose motion matters (a popover, menu or dialog opening, a hover, a transition) on both sides with its browser's recorder, looks at each pair, and saves one capture with `save_app_document`: a document under `pulls/<number>/` with the screenshots as attachments.
+Before browsing, the reviewer and a read-only subagent independently map the original PR and full diff to affected pages, tabs and states.
+The reviewer reconciles their lists, counting shared chrome once on the home page, then registers the targets with `plan_app_comparisons`.
+The reviewer updates the run's checklist after every attempt and rechecks it against the original sources before saving.
+The platform checks registered titles, not whether the reviewers found every target in the PR.
+It tries filters, other workspaces and client-side flag overrides before `design-qa-fixture-*` resources.
+For first use it looks for a `design-qa-fixture-empty-*` organization or workspace.
+Only as a last resort does it stub that list response in both browsers, labelling the scenario `(stubbed empty response)`.
+It never changes server data.
+The first pass covers as many targets as possible in the changed theme (otherwise light), matching the viewport on base and preview.
+With 72 files, 25 targets leave 11 pairs for alternate themes and up to three recordings.
+A dark-only pair counts once, just like a light or dual-theme comparison.
+The reviewer inspects each pair and the changed UI against the repository's design foundations and relevant component, style and token references.
+It records violations and inconsistencies, scores risk from 1 to 5 and summarizes the change in at most four points.
+`save_app_document` builds the capture from the checklist and its files.
+**Capture Details** shows **Covered N of M**.
+Completion requires at least one screenshot pair and a specific reason and attempt for each unpaired target, unless 36 primary pairs have exhausted the budget.
 Before screenshots and recordings, the review removes unrelated environment- or account-dependent banners (such as deprecation countdowns, announcements, promotions and billing reminders) in its browser on both sides, including their empty layout space, and records the excluded notices and selectors in each scenario's layout warnings.
 It keeps banners the PR adds, removes or changes, their affected conditions or layout, and validation, permission or error messages relevant to the state being reviewed; it never blanket-hides all banners or ARIA alerts.
-Uncertain exclusions stay visible with a warning, not a finding or higher risk score for unrelated notice content or its page offset; any comparison they prevent is listed under **Not captured**.
+Uncertain exclusions stay visible with a warning, not a finding or higher risk score for unrelated notice content or its page offset; any comparison they prevent is listed in **Capture Details**.
 These instructions apply only to new captures after a release containing them is published and approved under **Defaults → Apps in reviews**; existing saved screenshots and pixel measurements are unchanged.
 Each screenshot waits for the page to settle: fonts, images in view and loading indicators finish, CSS and web animations freeze, and it's taken again until two takes in a row match.
 Charts and tables must reach the same intended ready state on both sides; the review identifies their actual loading and loaded selectors rather than treating network idle or stable skeleton pixels as readiness.
-The screenshot helper checks for visible loaders before every take and returns without a usable screenshot if they persist for thirty seconds; timed-out or unstable pairs are omitted and listed under **Not captured**, not compared against loaded content.
+The screenshot helper checks for visible loaders before every take and returns without a usable screenshot if they persist for thirty seconds; timed-out or unstable pairs are omitted and listed in **Capture Details**, not compared against loaded content.
 Loading states are captured only as separate matched scenarios when the PR changes loading UI; verified PR-caused loading failures remain reportable.
 Unrelated motion, such as a carousel, can be hidden on both sides and named in a warning, but never loaders, changed content or their ancestors; the review doesn't note a difference that comes only from when a page rendered.
 Once a capture is saved and marked complete, Robin's existing GitHub review publication includes an authenticated Design QA page link, even when the capture found no bugs.
@@ -93,9 +124,13 @@ For implementation PRs, Robin's canonical pre-PR instructions organize screensho
 A PR description does not claim a capture exists just because the app is installed.
 
 Previews usually deploy after the review finishes, so name the check that passes once a preview is deployed under **Preview checks**; when it passes, Robin captures against that preview.
-With a preview check named, a push's re-review leaves Design QA to that run entirely, and a review that ends while the preview check is still deploying records **Preview pending** rather than a failure; a failed or skipped deploy stays a failure you can retry.
+When the PR qualifies for automatic preview capture, Robin runs Design QA separately at high effort where supported, without reusing earlier evidence.
+Otherwise it captures inline, including on explicitly requested drafts the author excludes from automatic review.
+A deploying preview shows **Preview pending**.
+A failed or skipped deployment can be retried.
 A later run of that check on the same commit that is skipped or cancelled, as when editing or labelling the pull request starts the preview's workflow again, leaves the deploy standing.
-Robin has no Design QA code of its own: the instructions, and the capture document they describe, are [`review.md`](review.md), which the build puts in the manifest.
+The build puts [`review.md`](review.md) in the manifest.
+The app opts into Robin's shared comparison checklist, screenshot helper and save checks.
 Design QA fills in what a review leaves out: a capture's id and times come from its key and the store (`StoredCapture.read`).
 A capture still unfinished 15 minutes after its last write reads as failed.
 Robin keeps a PNG screenshot as a lossless WebP, in its PostgreSQL or, over 256 KiB, in [object storage](../../docs/INSTALLATION.md#object-storage) where it is set up.
@@ -113,9 +148,9 @@ A capture is not proof that its preview serves that commit: build verification s
 
 ## Capture recovery and release
 
-Capture and the compact refresh-icon **Retry capture** action request the globally approved app review through the host's job queue.
+**Capture**, **Capture latest** and **Retry capture** request the globally approved app review through the host's job queue.
 Retry is not offered while capture is queued/running or its current preview is known to be deploying.
-After 90 minutes without a fresh preview outcome, its state needs refreshing and manual retry is available again; automatic preview watches are bounded.
+After 90 minutes without a fresh preview or queued capture outcome, the status needs refreshing and manual retry is available again; automatic preview watches are bounded.
 A capture blocked only by a known deployment or preview propagation can explicitly request a bounded retry; the preview job starts at most three runs without needing a new webhook.
 Missing permissions, a failed build and an unsupported preview remain actionable blockers, not automatic retries.
 They require the installed app's `agent` and GitHub grants, repository access, a private open PR, and automatic reviews with a configured preview check.
@@ -126,7 +161,8 @@ It does not renew that watch indefinitely and starts at most five recovery revie
 Drafts follow the author's existing draft-review preference, falling back to the instance default.
 
 Publishing and merging are separate steps.
-Build version 0.8.0 from this directory, publish `bundle/index.html` as a new release of the existing app, update the installed app in Settings → Apps, and have an instance admin approve that same release globally under Defaults → Apps in reviews.
+Deploy Robin's backend with `review.comparisons` support and its MDA runtime with `steadyScreenshot` first.
+Then build version 0.9.0 from this directory, publish `bundle/index.html` as a new release of the existing app, update the installed app in Settings → Apps, and have an instance admin approve that same release globally under Defaults → Apps in reviews.
 Reviews follow `review.md` and `paths` from the approved release only, so the design system check, recordings and the frontend-file filter start once that release is approved, and the filter once the backend that reads `paths` is deployed; an earlier backend ignores them.
 The cheap triage starts once 0.8.0 is approved and the backend that reads `review.triage` is deployed; an earlier backend ignores it, and the inbox's saved-pair filter works on any backend.
 Dark captures start once 0.5.0 is approved, and surface mapping and **Not captured** once 0.6.0 is; 0.6.0's review instructions exceed 8,000 characters, so publish it only once the backend that accepts up to 16,000 is deployed; the **People** tab needs a web UI and backend with `people.search` and `pulls.search`'s `author`, and fails to search on an earlier one; reading the inbox's search a page at a time and **Robin PR view** need a web UI and backend with the paged search and `nav.openReview`, and an earlier web UI reads every page at once.

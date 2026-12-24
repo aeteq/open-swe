@@ -362,12 +362,14 @@ def run_id_for_logging(run: Any) -> str:
 async def resolve_slack_channel_context(
     channel_id: str, *, use_cache: bool = True
 ) -> SlackChannelContext:
-    """Fetch Slack channel context without blocking Slack-triggered runs on failure."""
+    """Fetch Slack channel context, marking failed lookups for a retry."""
     try:
         return await SlackChannel.context_for(channel_id, use_cache=use_cache)
     except Exception:  # noqa: BLE001
-        logger.exception("Failed to resolve Slack channel context")
-        return SlackChannelContext(id=channel_id)
+        logger.exception(
+            "Failed to resolve Slack channel context", extra={"slack_channel_id": channel_id}
+        )
+        return SlackChannelContext(id=channel_id, lookup_retry_after=1)
 
 
 def is_repo_allowed(repo_config: dict[str, str]) -> bool:
@@ -586,7 +588,7 @@ async def upsert_agent_thread_metadata(
             != (expected_slack.team_id, expected_slack.channel_id, expected_slack.thread_ts)
         ):
             return False
-    if existing_meta.get("source") == "incidents_agent":
+    if existing_meta.get("source") == "incidents_agent" or "user_mount_scope" in existing_meta:
         for key in ("source", "origin", "thread_category", "trigger_kind"):
             metadata.pop(key, None)
     # A thread a bot started stays one, whoever speaks in its Slack thread later.
@@ -906,7 +908,9 @@ async def get_thread_model_choice(thread_id: str) -> tuple[str, str] | None:
     return record.model_choice
 
 
-AccountLinkReason = Literal["revoked", "unlinked"]
+AccountLinkReason = Literal["revoked", "unlinked", "unavailable"]
+"""Why a person can't run: ``"unavailable"`` is Robin refused in its LangSmith workspace,
+which no sign-in fixes."""
 
 
 async def account_link_reason(login: str | None) -> AccountLinkReason | None:
@@ -954,7 +958,12 @@ async def post_account_link_prompt(
             "Dashboard settings URL unavailable (DASHBOARD_BASE_URL unset); skipping prompt"
         )
         return
-    if langsmith:
+    if reason == "unavailable":
+        text = (
+            "⚠️ Robin isn't available in your LangSmith workspace right now, so I can't act "
+            "as you. A workspace admin needs to check Robin's access; signing in again won't help."
+        )
+    elif langsmith:
         sign_in = (
             f"<{settings_url}|Sign in with LangSmith> and follow the prompts to link Slack, "
             "then tag me again."

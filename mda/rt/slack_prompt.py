@@ -6,7 +6,7 @@ input): MDA's Slack handler builds the turn, and the backend only answers what n
 its data and signs the run. The model reads the text, and the backend dedupes
 context blocks by it, so ``build_input`` writes what ``_slack_context_input`` does.
 
-Slack is read with this deployment's bot token (``mda/slack-bot-token``). A read
+Slack is read with the Slack app's bot token (``slack.installation_token()``). A read
 that fails is logged and treated as empty, as on the backend: the turn still starts.
 """
 
@@ -26,16 +26,15 @@ from langchain_core.messages.content import (
     create_image_block,
     create_text_block,
 )
+from managed_deepagents import slack
 
-# The deployment's Slack client and bot token, as MDA's own Slack channel reads Slack.
-from managed_deepagents._channels.slack.api import (  # noqa: PLC2701
-    slack_api,
-    slack_bot_token,
-)
+# The deployment's Slack client, as MDA's own Slack channel reads Slack.
+from managed_deepagents._channels.slack.api import slack_api  # noqa: PLC2701
 from managed_deepagents._channels.types import ChannelError  # noqa: PLC2701
 from runtime_api.images import ImageResizer
 from runtime_api.loop import VISIBLE_FROM
 from runtime_api.slack import SlackMessageOrigin, SlackNotice
+from runtime_api.slack_content import SlackContent
 
 from rt.images import extract_image_urls, fetch_image_block
 from rt.input_messages import (
@@ -318,7 +317,7 @@ def _list_of_dicts(value: object) -> list[dict[str, object]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _block_texts(blocks: object, *, linked: bool = False) -> list[str]:
+def _block_texts(blocks: object) -> list[str]:
     """Text of Block Kit blocks, skipping action buttons."""
     texts: list[str] = []
     for block in _list_of_dicts(blocks):
@@ -326,59 +325,33 @@ def _block_texts(blocks: object, *, linked: bool = False) -> list[str]:
         if kind == "actions":
             continue
         elements = _list_of_dicts(block.get("elements"))
-        if linked and kind == "markdown":
-            texts += _non_empty_strings([block.get("text")])
-            continue
-        if linked and kind == "rich_text":
-            sections = [
-                section
-                for element in elements
-                for section in (
-                    _list_of_dicts(element.get("elements"))
-                    if element.get("type") == "rich_text_list"
-                    else [element]
-                )
-            ]
-            texts += _non_empty_strings(
-                "".join(
-                    value
-                    for item in _list_of_dicts(section.get("elements"))
-                    if item.get("type") in ("text", "link")
-                    and isinstance(value := item.get("text"), str)
-                )
-                for section in sections
-                if section.get("type")
-                in ("rich_text_section", "rich_text_quote", "rich_text_preformatted")
-            )
-            continue
         items = [block.get("text"), *_list_of_dicts(block.get("fields")), *elements]
         texts += _non_empty_strings(item.get("text") for item in items if isinstance(item, dict))
     return texts
 
 
-def _attachment_texts(attachment: dict[str, object], *, linked: bool) -> list[str]:
+def _attachment_texts(attachment: dict[str, object]) -> list[str]:
     values = [attachment.get(key) for key in ("pretext", "title", "title_link", "text")]
     for field in _list_of_dicts(attachment.get("fields")):
         values += [field.get("title"), field.get("value")]
-    texts = _non_empty_strings(values) + _block_texts(attachment.get("blocks"), linked=linked)
+    texts = _non_empty_strings(values) + _block_texts(attachment.get("blocks"))
     return texts or _non_empty_strings([attachment.get("fallback")])
 
 
-def card_text(message: Mapping[str, object], *, linked: bool = False) -> str:
+def card_text(message: Mapping[str, object]) -> str:
     """Readable text of an app message built from blocks or attachments instead of ``text``.
 
     Another message forwarded into it and a preview of a link, which carries the URL it
     came from, are someone else's words, so they are left out.
-    Linked messages can include more block types without affecting bot-mention detection.
     """
-    texts = _block_texts(message.get("blocks"), linked=linked)
+    texts = _block_texts(message.get("blocks"))
     for attachment in _list_of_dicts(message.get("attachments")):
         if not (
             _is_forwarded_attachment(attachment)
             or attachment.get("is_app_unfurl") is True
             or attachment.get("from_url")
         ):
-            texts += _attachment_texts(attachment, linked=linked)
+            texts += _attachment_texts(attachment)
     return "\n".join(texts)[:_FORWARDED_ATTACHMENT_TEXT_MAX_CHARS]
 
 
@@ -406,10 +379,7 @@ def format_forwarded_attachments(attachments: object) -> str:
             if _is_forwarded_attachment(attachment):
                 author = attachment.get("author_name")
                 author = author.strip() if isinstance(author, str) else ""
-                content = attachment.get("text")
-                if not isinstance(content, str) or not content.strip():
-                    content = attachment.get("fallback")
-                content = content.strip() if isinstance(content, str) else ""
+                content = SlackContent.attachment(attachment).strip()
                 if len(content) > _FORWARDED_ATTACHMENT_TEXT_MAX_CHARS:
                     content = (
                         content[:_FORWARDED_ATTACHMENT_TEXT_MAX_CHARS].rstrip() + "… [truncated]"
@@ -467,12 +437,14 @@ def format_messages_for_prompt(
         forwarded = format_forwarded_attachments(message.get("attachments"))
         text = label_user_mentions(
             replace_bot_mention_with_username(
-                str(message.get("text", "")),
+                SlackContent.message(message),
                 bot_user_id=bot_user_id,
                 bot_username=bot_username,
             ),
             user_names_by_id or {},
         ).strip() or card_text(message)
+        if labels := SlackContent.files(message):
+            text = f"{text} {labels}".strip()
         text = text or ("[forwarded message]" if forwarded else "[non-text message]")
         user_id = message.get("user")
         if is_own_message(message, bot_user_id):
@@ -879,6 +851,8 @@ def build_input(
     )
     if forwarded_context:
         request_text = f"{request_text}\n{forwarded_context}"
+    if labels := SlackContent.files(current_message):
+        request_text += "\n" + labels
     if message_origin is not None and not (trigger_is_system or web_only):
         files = current_message.get("files")
         voice_ids = (
@@ -925,7 +899,7 @@ def build_input(
 async def _api(method: str, params: Mapping[str, object]) -> Mapping[str, object] | None:
     """A Slack read with the bot token; ``None``, logged, when Slack refuses or fails it."""
     try:
-        return await slack_api(await slack_bot_token(), method, params, http_method="GET")
+        return await slack_api(await slack.installation_token(), method, params, http_method="GET")
     except ChannelError as error:
         logger.warning(
             "A Slack read failed",
@@ -1098,11 +1072,10 @@ async def _linked_message(url: str, current_channel_id: str) -> SlackMessage | N
     if not isinstance(found, list) or not found or not isinstance(found[0], dict):
         return None
     message = found[0]
-    text = message.get("text")
     resolved: SlackMessage = {
         "channel_id": channel_id,
         "ts": message.get("ts", message_ts),
-        "text": (text.strip() if isinstance(text, str) else "") or card_text(message, linked=True),
+        "text": SlackContent.message(message),
         "user": message.get("user", ""),
         "files": message.get("files", []),
     }
@@ -1255,7 +1228,7 @@ async def _slack_file(url: str, token: str) -> tuple[httpx2.Response, bytes]:
 async def _slack_image_block(url: str) -> ImageContentBlock | TextContentBlock | None:
     """An image attached in Slack as a model content block, as ``rt.images`` fetches others."""
     try:
-        response, content = await _slack_file(url, await slack_bot_token())
+        response, content = await _slack_file(url, await slack.installation_token())
     except _TooLargeError:
         logger.warning("A Slack image exceeds the size limit; skipping it")
         return create_text_block(

@@ -55,7 +55,7 @@ from openswe.human_review.card import (
     snooze_button,
 )
 from openswe.human_review.coverage import Area, Coverage
-from openswe.human_review.deadlines import BROADCAST_STEP, PUBLISH_STEP
+from openswe.human_review.deadlines import BROADCAST_STEP, DIFF_IMAGE_STEP, PUBLISH_STEP
 from openswe.human_review.deadlines import schedule as _schedule
 from openswe.human_review.lifecycle import ReviewCard, ReviewPicks
 from openswe.human_review.merging import merge_pull_request
@@ -1302,7 +1302,7 @@ async def _auto_merge_hold(request: HumanReviewRequest) -> str | None:
             if thread.status == "busy":
                 return "auto-merge paused — a PR thread has an active run"
             # Not the SDK's write client: an MDA channel's own threads are readable only.
-            if await RUNTIMES.runs_on(thread.runtime).has_active_run(thread_id):
+            if await RUNTIMES.runs_on(thread.runtime, thread.metadata).has_active_run(thread_id):
                 return "auto-merge paused — a PR thread has an active run"
     except Exception:
         logger.warning(
@@ -2105,6 +2105,10 @@ async def run_deadline(
         if dm and not await card.refresh_author_dm(None):
             raise RuntimeError("Could not update the author's confirmation DM")
         return {"status": "published"}
+    if step == DIFF_IMAGE_STEP:
+        if not await ReviewCard(request).attach_diff_image():
+            raise RuntimeError("Slack has not processed the expedited card's diff image yet")
+        return {"status": "attached"}
     if step == BROADCAST_STEP:
         card = ReviewCard(request)
         await card.broadcast_configured()

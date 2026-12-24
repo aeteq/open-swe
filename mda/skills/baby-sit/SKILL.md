@@ -21,7 +21,7 @@ Always resolve the target to a canonical `https://github.com/<owner>/<repo>/pull
 
 ## Start or stop
 
-1. Read the repository's `AGENTS.md` and check the worktree before any possible code change.
+1. Read the repository's `AGENTS.md` (or its `CLAUDE.md` when it has none) and check the worktree before any possible code change.
 2. Fetch fresh PR state with `gh pr view` and the complete attached check set with `gh pr checks --json name,bucket,state,workflow,link`.
 3. On local/desktop runs, do not call `manage_baby_sit`.
    For `stop`, end the local workflow.
@@ -60,6 +60,9 @@ Always resolve the target to a canonical `https://github.com/<owner>/<repo>/pull
    - **Conflicts:** fetch the latest PR base and, for a stack, its base branch too.
      Check both, resolve conflicts on the PR branch with a normal merge commit, run focused checks and push without force.
      Stop on semantic conflicts you cannot resolve safely or a zero-diff PR.
+     If a conflict notice is ambiguous, check the exact PR head and base at removal if available, then look for an earlier PR in queue or merge-group evidence tied to the same attempt.
+     Current mergeability does not establish the historical cause.
+     If the evidence is still inconclusive, report what you checked and what is missing rather than guessing.
    - **Failing tests, builds or lint:** fix failures attributable to this PR and push.
      Use the failed candidate's evidence; do not rerun a removed merge group's jobs.
      If the candidate failed because of another PR or a shared incident, requeue only when there is evidence that the culprit is out of the candidate or the incident has cleared.
@@ -79,7 +82,11 @@ Always resolve the target to a canonical `https://github.com/<owner>/<repo>/pull
 
 ### Opt-in recovery for a conflict with another queued PR
 
-When the PR author or a verified queue operator explicitly asks to watch, update if needed, and requeue after a queue-only conflict, follow this path before normal watch startup.
+The queue controller can start automatic investigation and recovery, even when it has not yet verified the cause.
+If the notice says Robin will investigate or recover automatically, do not start a second recovery.
+The PR author or queue operator can reply directly in that notice thread asking Robin to stop recovery.
+The recovery run checks those replies on its next check and before pushing or requeueing; do not claim that an opt-out has already taken effect or can undo an action already sent to GitHub.
+When automatic recovery is not running and the PR author or a verified queue operator explicitly asks to watch, update if needed, and requeue after a queue-only conflict, follow this path before normal watch startup.
 A bare acknowledgment or watch-only request does not authorize an update or requeue.
 If the requester's identity or authority cannot be verified, ask the author to opt in rather than acting through shared credentials.
 Use a private thread with the requester's GitHub authorization if a Slack thread cannot act under their identity.

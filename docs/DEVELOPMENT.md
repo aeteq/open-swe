@@ -28,7 +28,7 @@ Follow [Create a GitHub App](INSTALLATION.md#3-create-a-github-app) in the insta
 
 - **Callback URL**: `http://localhost:2024/dashboard/api/auth/callback`.
   This is where GitHub sends the browser after "Sign in with GitHub" on your local dashboard.
-- **Webhook URL**: your MDA deployment's `<deployment-url>/channels/github/events`, which `mda deploy` sets, or leave the webhook off (untick **Active**) if you only start runs from the dashboard.
+- **Webhook URL**: your MDA deployment's `<deployment-url>/channels/github/events`, which `langsmith mda deploy` sets, or leave the webhook off (untick **Active**) if you only start runs from the dashboard.
   The deployment's GitHub channel routes each delivery and calls your backend through the tunnel from step 3 (`OPEN_SWE_BACKEND_URL`); GitHub cannot deliver to `localhost`.
 
 Use a name of your own (GitHub App names are unique), and give it a distinct mention handle (`OPEN_SWE_MENTION_TAGS`) if a shared deployment already answers to `@robin-agent` (or a legacy alias) in the same repositories.
@@ -113,11 +113,11 @@ POSTGRES_URI=""                 # local dev defaults to localhost:5433; set this
 MDA_RUNTIME_URL="http://localhost:2025"   # `make dev-mda`; the backend refuses to start without it
 REMOTE_RUNTIME_TOKEN_SECRET=""  # openssl rand -hex 32     (signs the run tokens Managed Deep Agents calls back with)
 RUN_COMPLETE_WEBHOOK_SECRET=""  # openssl rand -hex 32     (authenticates MDA's run-complete webhook)
-COMPLETION_WEBHOOK_URL="http://localhost:2024/webhooks/run-complete"  # `mda dev` calls it as each run ends
+COMPLETION_WEBHOOK_URL="http://localhost:2024/webhooks/run-complete"  # `langsmith mda dev` calls it as each run ends
 ```
 
 Without the webhook pair, a thread reads as running until the backend's reconcile job finds it, up to two minutes after its run ends.
-A localhost `COMPLETION_WEBHOOK_URL` is used only while `MDA_RUNTIME_URL` is localhost too: `mda dev` allows loopback webhooks, and a deployed MDA refuses them.
+A localhost `COMPLETION_WEBHOOK_URL` is used only while `MDA_RUNTIME_URL` is localhost too: `langsmith mda dev` allows loopback webhooks, and a deployed MDA refuses them.
 
 Every Robin thread runs its model loop on Managed Deep Agents, from the project in `mda/`.
 Locally that is `make dev-mda` on port 2025, which reads its own `mda/.env`: set `OPEN_SWE_BACKEND_URL=http://localhost:2024` there, plus `LANGSMITH_API_KEY` and the same model key as above ([mda/README.md](../mda/README.md#run-locally)).
@@ -306,10 +306,10 @@ A task started from `http://localhost:3000` is a real run on that deployment, an
 
 `pnpm run build`, `pnpm run typecheck`, and `pnpm run test` run across the workspace through Turborepo (`pnpm --filter open-swe-dashboard run <script>` scopes one); `pnpm run lint` (oxlint) and `pnpm run format` / `pnpm run format:check` (oxfmt) run once from the root over every JS and TS file.
 
-## Test a PR in preview (LangChain maintainers)
+## Pre-release testing (LangChain maintainers)
 
-The shared [preview environment](https://open-swe-preview-cc53e8fbe667565d843d0843f84ee92c.us.langgraph.app/agents) is built from LangChain's internal monorepo, where Robin is developed, so pull requests in this repository are not previewed.
-Staging follows `main` and is for post-merge testing.
+Robin is developed in LangChain's internal monorepo, so pull requests in this repository are not previewed.
+Dev and staging follow `main` and are for post-merge testing.
 For local UI iteration against a deployed backend, see [Dashboard against a deployed backend](#dashboard-against-a-deployed-backend).
 
 ## Desktop app (experimental)

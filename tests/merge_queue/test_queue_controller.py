@@ -13,6 +13,7 @@ from uuid import uuid7
 import httpx2
 import pytest
 
+from openswe.github import http as github_http
 from openswe.github.http import GitHubClient, RepoClient
 from openswe.github.merge_file import blob_oid, merge_file
 from openswe.github.metering import MeteredTransport
@@ -22,12 +23,12 @@ from openswe.merge_queue.admission import CheckSource, QueuePolicy
 from openswe.merge_queue.configuration import QueueConfiguration
 from openswe.merge_queue.controller import QueueController
 from openswe.merge_queue.diagnosis import QueueRecovery
-from openswe.merge_queue.dispatch import ConflictRemoval, ConflictRemovalResult
+from openswe.merge_queue.dispatch import ConflictRemoval, ConflictRemovalResult, DispatchEnvelope
 from openswe.merge_queue.native import NativeQueueRuntime
 from openswe.merge_queue.recovery import RecoveryDecision, RecoveryMember, RecoveryProposal
 from openswe.merge_queue.runtime import QueueJob
-from openswe.merge_queue.store import LeaseLost, MergeQueue
-from openswe.merge_queue.validation_contract import ValidationPolicy
+from openswe.merge_queue.store import LeaseLost, MergeQueue, NativeSelection
+from openswe.merge_queue.validation_contract import ValidationPolicy, ValidationRequest
 
 
 def native_response(
@@ -105,7 +106,9 @@ async def test_native_squash_proves_head_without_waiting_for_tail(monkeypatch, p
         snapshot = (
             await GitHubClient(http)
             .repo("acme", "widgets")
-            .native_queue("main", squash_timeout=0.1, proof_prefix=prefix)
+            .native_queue(
+                "main", squash_timeout=0.1 if prefix is None else None, proof_prefix=prefix
+            )
         )
     assert [[p.number for p in c.members] for c in snapshot.candidates.values()] == [[1]]
     assert len(snapshot.buildable) == 2
@@ -113,7 +116,42 @@ async def test_native_squash_proves_head_without_waiting_for_tail(monkeypatch, p
     assert (tail in attempted) is (prefix is None)
 
 
-@pytest.mark.parametrize("state", ["ready", "paused", "expired", "applying", "unrelated"])
+async def test_squash_proofs_keep_their_slot_past_the_snapshot_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_http, "_PAGE_CONCURRENCY", 1)
+    release = asyncio.Event()
+    attempts: list[str] = []
+
+    async def squash_includes(self, sha, *_args, **_kwargs):
+        attempts.append(sha)
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(RepoClient, "squash_includes", squash_includes)
+
+    async def snapshot(main: str) -> NativeQueueSnapshot:
+        transport = httpx2.MockTransport(
+            lambda _: httpx2.Response(
+                200, json={"data": {"repository": squash_response((1,), main)}}
+            )
+        )
+        async with httpx2.AsyncClient(transport=transport) as http:
+            return (
+                await GitHubClient(http)
+                .repo("acme", "widgets")
+                .native_queue("main", squash_timeout=0.1)
+            )
+
+    for main in ("a", "a", "b"):
+        assert not (await snapshot(main * 40)).candidates
+        assert len(attempts) == 1
+    release.set()
+    assert (await snapshot("b" * 40)).candidates
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("state", ["ready", "busy", "paused", "expired", "applying", "unrelated"])
 async def test_native_operator_removal_forwards_without_inspecting_candidate(monkeypatch, state):
     queue = MagicMock(
         spec=MergeQueue,
@@ -123,6 +161,9 @@ async def test_native_operator_removal_forwards_without_inspecting_candidate(mon
         mode="native",
     )
     monkeypatch.setattr(MergeQueue, "load", AsyncMock(return_value=queue))
+    if state == "busy":
+        monkeypatch.setattr("openswe.merge_queue.native._LEASE_POLL_SECONDS", 0)
+        queue.claim.side_effect = [None, None, Mock()]
     repo = Mock(spec=RepoClient)
     dispatch = Mock(remove_conflict=AsyncMock(return_value=None))
     worker = NativeQueueRuntime(queue.id, 42, Mock(), dispatcher=dispatch)
@@ -190,7 +231,7 @@ async def test_native_draft_entry_is_scheduled_for_removal(monkeypatch, stacked)
         ((2,), "MERGEABLE", "a", "a", None),
         ((1, 2), "UNKNOWN", "a", "a", None),
         ((1, 2), "MERGEABLE", "b", "a", None),
-        ((), "UNKNOWN", "b", "b", None),
+        ((), "UNKNOWN", "b", "b", "queue"),
     ],
 )
 async def test_native_unmergeable_notice_uses_dequeue_snapshot(
@@ -232,13 +273,17 @@ async def test_native_unmergeable_notice_uses_dequeue_snapshot(
         queue_id=queue.id,
         routing_id=queue.bound_routing_id,
         conflict=request,
-        conflict_source="queue",
+        queue_predecessors=(3,),
     )
 
     await worker._reconcile(queue, repo, payload)
 
     notify.assert_awaited_once_with(
-        request, result, enqueue_event_id=None, conflict_source=expected
+        request,
+        result,
+        enqueue_event_id=None,
+        conflict_source=expected,
+        queue_predecessors=((1,) if numbers else (3,)) if expected == "queue" else (),
     )
 
 
@@ -270,7 +315,10 @@ async def test_native_review_probes_do_not_block_later_entries(
         entries[1]["squash_disproven"] = True
     entries[1]["pullRequest"]["mergeable"] = "UNKNOWN"
     if head == "stack":
-        entries[1]["pullRequest"].update(baseRefName="lower-pr", stack={"baseRefName": "main"})
+        entries[1]["pullRequest"].update(
+            baseRefName="lower-pr", stack={"number": 99, "baseRefName": "main"}
+        )
+        entries[1]["enqueuedAt"] = datetime.now(UTC).isoformat()
     elif head == "fork":
         entries[1]["pullRequest"]["headRepository"] = {"nameWithOwner": "contributor/widgets"}
     entries[-1]["pullRequest"]["mergeable"] = "CONFLICTING"
@@ -288,7 +336,10 @@ async def test_native_review_probes_do_not_block_later_entries(
         [(1, "unresolved_threads")] if unresolved or more else []
     ) + [(2, blocked), (3, "conflict")]
     for call, request in zip(schedule.await_args_list, requests, strict=True):
-        if request.reason == "unmergeable":
+        if request.reason == "unmergeable" and head == "stack":
+            assert request.enqueued_at + timedelta(minutes=3) == call.kwargs["due_at"]
+            assert call.kwargs["due_at"] < request.expires_at
+        elif request.reason == "unmergeable":
             assert call.kwargs["due_at"] <= datetime.now(UTC) < request.expires_at
         elif request.reason == "stale_head":
             assert datetime.now(UTC) < call.kwargs["due_at"] < request.expires_at
@@ -483,40 +534,83 @@ async def test_controller_rejects_changed_trusted_inputs(
             assert isinstance(repo, RepoClient) and repo.full_name == "acme/widgets"
 
 
-class TestNativeDeferral:
-    @pytest.mark.parametrize("shared_unmerged", [False, True])
-    @pytest.mark.parametrize("multiple", [False, True])
-    async def test_deferral_refuses_shared_unmerged_ancestry(self, shared_unmerged, multiple):
-        snapshot = NativeQueueSnapshot.model_validate(native_response())
-        assert snapshot.queue is not None
-        members = tuple(
-            RecoveryMember(entry_id=e.id, number=e.pull.number, head_sha=e.pull.head_sha)
-            for e in snapshot.queue.entries.nodes
-        )
-        decision = RecoveryDecision(
-            proposal=RecoveryProposal(
-                request_key=uuid7(),
-                batch_id=uuid7(),
-                attempt_id=uuid7(),
-                candidate_sha=list(snapshot.candidates)[-1],
-                action="defer",
-                member=members[1],
-                additional_members=(members[2],) if multiple else (),
-                reason="PR introduces the regression",
-            ),
-            members=members,
-            thread_id="thread",
-            generation=None,
-            status="pending",
-        )
-        repo = AsyncMock(spec=RepoClient)
-        repo.merge_base.side_effect = ["b" * 40, snapshot.main_sha] if shared_unmerged else None
-        repo.merge_base.return_value = snapshot.main_sha
-        if shared_unmerged:
-            with pytest.raises(ValueError, match="share unmerged"):
-                await decision.check_dependencies(repo, snapshot)
-        else:
-            await decision.check_dependencies(repo, snapshot)
+async def test_deferral_leaves_stacked_tail_for_validation():
+    response = native_response((1, 2))
+    response["mergeQueue"]["entries"]["nodes"][1]["pullRequest"].update(
+        baseRefName="pr-1", stack={"baseRefName": "main"}
+    )
+    snapshot = NativeQueueSnapshot.model_validate(response)
+    after = NativeQueueSnapshot.model_validate(native_response((2,)))
+    candidate = next(iter(snapshot.candidates.values()))
+    member = RecoveryMember(entry_id="entry-1", number=1, head_sha=f"{1:040x}")
+    contract = ValidationRequest(
+        repository="acme/widgets",
+        batch_id=uuid7(),
+        attempt_id=uuid7(),
+        candidate_sha=candidate.head_sha,
+        workflow_sha=snapshot.main_sha,
+        dispatch_actor_id=123,
+    )
+    proposal = RecoveryProposal(
+        request_key=uuid7(),
+        batch_id=contract.batch_id,
+        attempt_id=contract.attempt_id,
+        candidate_sha=contract.candidate_sha,
+        action="defer",
+        member=member,
+        reason="PR introduces the regression",
+    )
+    decision = RecoveryDecision(
+        proposal=proposal, members=(member,), thread_id="thread", generation=None, status="pending"
+    )
+    deadline = datetime.now(UTC) + timedelta(minutes=5)
+    queue = MagicMock(spec=MergeQueue, target_branch="main")
+    queue.pending_native_recovery.return_value = decision
+    queue.history.return_value = Mock(
+        batch=Mock(
+            base_sha=snapshot.main_sha,
+            state="active",
+            deadline=deadline,
+            policy={"trust": "trust", "policy": {"checks": {}}, "timeout_seconds": 30},
+            candidate=NativeSelection(entries=(snapshot.buildable[0],)).model_dump(),
+        ),
+        attempts=[Mock(id=contract.attempt_id, deadline=deadline)],
+        evidence=[
+            Mock(
+                attempt_id=contract.attempt_id,
+                key="native-request",
+                reference=contract.model_dump(),
+            )
+        ],
+    )
+    repo = Mock(spec=RepoClient)
+    repo.native_queue.side_effect = [snapshot, after]
+    repo.merge_base.return_value = member.head_sha
+    dispatch = Mock(defer=AsyncMock())
+    worker = NativeQueueRuntime(
+        uuid7(),
+        42,
+        Mock(),
+        config=Mock(native_trust="trust", allow_main_advance=False),
+        dispatcher=dispatch,
+    )
+    worker._timeout = AsyncMock(return_value=30)
+    lease = Mock()
+
+    assert await worker._recover(queue, repo, snapshot, lease)
+
+    repo.merge_base.assert_not_awaited()
+    dispatch.defer.assert_awaited_once_with(
+        DispatchEnvelope(contract=contract, expires_at=deadline),
+        proposal.request_key,
+        member,
+        additional_members=(),
+        expires_at=deadline,
+        acceptance=None,
+    )
+    queue.settle_native_deferral.assert_awaited_once_with(
+        decision, after, lease, main_advance_from=None
+    )
 
 
 def squash_response(numbers: tuple[int, ...] = (1, 2), main: str = "a" * 40) -> dict[str, object]:
@@ -731,6 +825,52 @@ async def test_native_stacked_squash_uses_the_queued_parent_pr_head(fault: str |
     assert snapshot.buildable[1].squash_disproven is (fault == "stale_candidate")
 
 
+@pytest.mark.parametrize("fault", [None, "missing_parent_changes", "old_candidate"])
+async def test_stacked_squash_after_parent_leaves_queue(fault: str | None) -> None:
+    response = squash_response((102, 103))
+    child, _ = response["mergeQueue"]["entries"]["nodes"]
+    child["pullRequest"].update(
+        baseRefName="parent", baseRefOid=f"{101:040x}", stack={"baseRefName": "main"}
+    )
+    main = "a" * 40
+    head = child["pullRequest"]["headRefOid"]
+    squash = child["headCommit"]["oid"]
+    if fault == "old_candidate":
+        child["baseCommit"]["oid"] = "c" * 40
+        child["headCommit"]["parents"]["nodes"] = [{"oid": "c" * 40}]
+    parent_change = {"parent.py": ("parent", 0o100644)}
+    child_change = {"child.py": ("child", 0o100644)}
+    main_change = {"main.py": ("main", 0o100644)}
+    trees = tree_repo(
+        {
+            "b" * 40: {"": {}},
+            main: {"": main_change},
+            head: {"": parent_change | child_change},
+            squash: {"": main_change | child_change | ({} if fault else parent_change)},
+        }
+    )
+    compares: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/graphql" and "mergeQueue" in json.loads(request.content)["query"]:
+            return httpx2.Response(200, json={"data": {"repository": response}})
+        if "/compare/" in request.url.path:
+            compares.append(request.url.path.rsplit("/", 1)[-1])
+        return trees.handler(request)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond), headers={"Authorization": f"Bearer orphan-{fault}"}
+    ) as http:
+        snapshot = (
+            await GitHubClient(http).repo("acme", "widgets").native_queue("main", proof_prefix=1)
+        )
+
+    assert compares == ([] if fault == "old_candidate" else [f"{main}...{head}"])
+    selection = NativeSelection(entries=snapshot.buildable[:1])
+    assert (selection.candidate(snapshot) is not None) is (fault is None)
+    assert snapshot.buildable[0].squash_disproven is (fault == "missing_parent_changes")
+
+
 @pytest.mark.parametrize("fault", [None, "lost_main", "stale_head", "deep"])
 async def test_squash_proofs_walk_the_whole_tree(
     fault: str | None, monkeypatch: pytest.MonkeyPatch
@@ -759,6 +899,37 @@ async def test_squash_proofs_walk_the_whole_tree(
     async with httpx2.AsyncClient(transport=tree_repo(trees)) as http:
         repo = GitHubClient(http).repo("acme", "widgets")
         assert await repo.squash_includes("c" * 40, "a" * 40, "d" * 40) is (fault is None)
+
+
+async def test_squash_proofs_after_main_moves_reread_only_the_new_commits() -> None:
+    file = 0o100644
+
+    def revision(main: str, pr: str) -> dict[str, dict[str, tuple[str, int]]]:
+        return {"": {"main.py": (main, file), "pr.py": (pr, file)}}
+
+    trees = {
+        "b" * 40: revision("old", "old"),
+        "d" * 40: revision("old", "pr"),
+        "a" * 40: revision("main", "old"),
+        "c" * 40: revision("main", "pr"),
+        "e" * 40: revision("main2", "old"),
+        "f" * 40: revision("main2", "pr"),
+    }
+    listed: list[str] = []
+    transport = tree_repo(trees)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/graphql":
+            variables = json.loads(request.content)["variables"]
+            listed.extend(v.split(":")[0] for k, v in variables.items() if k.startswith("e"))
+        return await transport.handle_async_request(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http:
+        repo = GitHubClient(http).repo("acme", "widgets")
+        assert await repo.squash_includes("c" * 40, "a" * 40, "d" * 40)
+        listed.clear()
+        assert await repo.squash_includes("f" * 40, "e" * 40, "d" * 40)
+    assert sorted(listed) == ["e" * 40, "f" * 40]
 
 
 @pytest.mark.parametrize("change", ["added", "emptied"])
@@ -792,10 +963,12 @@ async def test_squash_proofs_merge_directories_one_side_lacks(change: str, corre
         assert await repo.squash_includes("c" * 40, "a" * 40, "d" * 40) is correct
 
 
-async def test_an_unanswerable_squash_proof_holds_only_its_own_entry() -> None:
-
+@pytest.mark.parametrize("unavailable_tree", [False, True])
+async def test_an_unanswerable_squash_proof_holds_only_its_own_entry(
+    unavailable_tree: bool,
+) -> None:
     response = squash_response()
-    squashes = [entry["headCommit"]["oid"] for entry in response["mergeQueue"]["entries"]["nodes"]]
+    failed = True
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/graphql":
@@ -803,18 +976,38 @@ async def test_an_unanswerable_squash_proof_holds_only_its_own_entry() -> None:
             if "mergeQueue" in payload["query"]:
                 return httpx2.Response(200, json={"data": {"repository": response}})
             expressions = [v for k, v in payload["variables"].items() if k.startswith("e")]
-            if any(e.startswith(squashes[1]) for e in expressions):
+            second = response["mergeQueue"]["entries"]["nodes"][1]
+            head = second["pullRequest"]["headRefOid"]
+            squash = second["headCommit"]["oid"]
+            if failed and not unavailable_tree and f"{head}:" in expressions:
                 return httpx2.Response(502)
-            trees = {f"t{i}": None for i in range(len(expressions))}
+            trees = {}
+            for i, expression in enumerate(expressions):
+                revision = expression.split(":")[0]
+                entries = (
+                    [{"name": "pr.py", "oid": "edit", "mode": 0o100644}]
+                    if revision in (head, squash)
+                    else []
+                )
+                trees[f"t{i}"] = (
+                    None
+                    if failed and revision == head
+                    else {"__typename": "Tree", "entries": entries}
+                )
             return httpx2.Response(200, json={"data": {"repository": trees}})
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "b" * 40}, "files": []})
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http:
-        snapshot = await GitHubClient(http).repo("acme", "widgets").native_queue("main")
+        repo = GitHubClient(http).repo("acme", "widgets")
+        snapshot = await repo.native_queue("main")
+        assert [[p.number for p in c.members] for c in snapshot.candidates.values()] == [[1]]
+        assert snapshot.queue is not None
+        assert not any(entry.squash_disproven for entry in snapshot.queue.entries.nodes)
 
-    assert [[p.number for p in c.members] for c in snapshot.candidates.values()] == [[1]]
-    assert snapshot.queue is not None
-    assert not any(entry.squash_disproven for entry in snapshot.queue.entries.nodes)
+        failed = False
+        response = squash_response(main="e" * 40)
+        rebuilt = await repo.native_queue("main")
+        assert [[p.number for p in c.members] for c in rebuilt.candidates.values()] == [[1], [1, 2]]
 
 
 async def test_squash_proofs_are_reused_only_by_the_same_credential() -> None:
@@ -824,7 +1017,11 @@ async def test_squash_proofs_are_reused_only_by_the_same_credential() -> None:
         seen.append(request.headers["Authorization"])
         if request.url.path == "/graphql":
             names = json.loads(request.content)["variables"]
-            trees = {f"t{n[1:]}": None for n in names if n.startswith("e")}
+            trees = {
+                f"t{n[1:]}": {"__typename": "Tree", "entries": []}
+                for n in names
+                if n.startswith("e")
+            }
             return httpx2.Response(200, json={"data": {"repository": trees}})
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "f" * 40}, "files": []})
 
@@ -877,7 +1074,11 @@ async def test_only_lease_holder_warms_proofs_and_reconciles_a_fresh_snapshot(
                     if warmup_fails:
                         return httpx2.Response(200, json={"errors": [{"message": "unavailable"}]})
                 return snapshot
-            trees = {f"t{k[1:]}": None for k in data["variables"] if k.startswith("e")}
+            trees = {
+                f"t{k[1:]}": {"__typename": "Tree", "entries": []}
+                for k in data["variables"]
+                if k.startswith("e")
+            }
             return httpx2.Response(200, json={"data": {"repository": trees}})
         proof_reads += 1
         return httpx2.Response(200, json={"merge_base_commit": {"sha": "f" * 40}, "files": []})
@@ -954,11 +1155,41 @@ async def test_native_queue_accepts_merge_and_squash_methods(method: str, accept
             await runtime._timeout(repo)
 
 
-async def test_merge_file_matches_git_and_refuses_conflicts() -> None:
+async def test_merge_file_matches_git_and_refuses_conflicts(monkeypatch) -> None:
+    import subprocess
+
     base = b"a\nb\nc\nd\ne\nf\n"
     ours, theirs = b"A\nb\nc\nd\ne\nf\n", b"a\nb\nc\nd\ne\nF\n"
 
     assert await merge_file(base, ours, theirs) == b"A\nb\nc\nd\ne\nF\n"
+    run, crashes = subprocess.run, iter([True])
+
+    def crash_once(
+        args: list[str],
+        *,
+        stdin: int | None = None,
+        stdout: int | None = None,
+        stderr: int | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[bytes]:
+        cmd = ["sh", "-c", "kill -SEGV $$"] if next(crashes, False) else args
+        return run(
+            cmd,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+            check=check,
+        )
+
+    monkeypatch.setattr(subprocess, "run", crash_once)
+    assert await merge_file(base, ours, theirs) == b"A\nb\nc\nd\ne\nF\n"
+    monkeypatch.undo()
     assert await merge_file(base, ours, b"X\nb\nc\nd\ne\nf\n") is None
     assert await merge_file(b"\0a", b"\0b", b"\0c") is None
     assert blob_oid(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"

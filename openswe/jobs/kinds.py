@@ -6,13 +6,13 @@ before it starts the worker.
 
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID
 
 from pydantic import JsonValue
 
-from openswe import event_claims
+from openswe import event_claims, memory_maintenance
 from openswe.agent_api.report_receipts import PURGE_JOB as REPORT_RECEIPT_PURGE
 from openswe.agent_api.report_receipts import PURGE_SCHEDULE as REPORT_RECEIPT_SCHEDULE
 from openswe.agent_api.report_receipts import purge_report_receipts
@@ -25,9 +25,10 @@ from openswe.analytics.shared_spend import SAMPLE_JOB as GATEWAY_SPEND_SAMPLE
 from openswe.analytics.shared_spend import SAMPLE_SCHEDULE as GATEWAY_SPEND_SCHEDULE
 from openswe.analytics.shared_spend import SharedKeySpend
 from openswe.announcements.delivery import ANNOUNCEMENT_TASK, deliver_announcement
-from openswe.baby_sit import WATCH_JOB_KIND, evaluate_watch
+from openswe.baby_sit import WATCH_JOB_KIND, MergeReady, evaluate_watch
 from openswe.background_tasks import CRON_KIND as BACKGROUND_TASKS
 from openswe.background_tasks import monitor_background_tasks
+from openswe.completion import complete_unannounced_runs
 from openswe.event_claims import PURGE_JOB as EVENT_CLAIM_PURGE
 from openswe.event_claims import PURGE_SCHEDULE as EVENT_CLAIM_SCHEDULE
 from openswe.github.app import get_github_app_installation_token
@@ -57,6 +58,10 @@ from openswe.jobs.worker import WORKER, JobWorker
 from openswe.mcp.cards import CONSENT_JOB as MANAGED_TOOLS_CONSENT
 from openswe.mcp.cards import RESUME_JOB as MANAGED_TOOLS_CARD_RESUME
 from openswe.mcp.cards import ConnectCard, ConsentWait
+from openswe.merge_queue.advisory import JOB as MERGE_QUEUE_ADVISORY
+from openswe.merge_queue.advisory import POLL_JOB as MERGE_QUEUE_ADVISORY_POLL
+from openswe.merge_queue.advisory import WATCH_JOB as MERGE_QUEUE_ADVISORY_WATCH
+from openswe.merge_queue.advisory import AdvisoryCaseRef, AdvisoryTriage, AdvisoryWatch
 from openswe.merge_queue.controller import start_queue
 from openswe.merge_queue.diagnosis import JOB as MERGE_QUEUE_RECOVERY
 from openswe.merge_queue.diagnosis import REPAIR_JOB as MERGE_QUEUE_CONFLICT_REPAIR
@@ -86,6 +91,7 @@ from openswe.routing.channel_rules import JOIN_JOB as CHANNEL_RULE_JOIN
 from openswe.routing.channel_rules import KICKOFF_JOB as CHANNEL_RULE_KICKOFF
 from openswe.routing.channel_rules import RuleChannel
 from openswe.sandboxes.thread_sandbox import ThreadSandbox
+from openswe.slack.client import GitHubPrRef
 
 __all__ = ["WORKER"]
 from openswe.execution_images import EXECUTION_IMAGES
@@ -112,6 +118,7 @@ from openswe.slack.tools.search import PURGE_SCHEDULE as SLACK_SEARCH_GRANT_SCHE
 from openswe.slack.tools.search import SlackSearchGrant
 from openswe.tasks.messages import RETRY_JOB_KIND as TASK_MESSAGE_DELIVERY
 from openswe.tasks.messages import TaskMessage
+from openswe.threads import index as thread_index
 from openswe.threads.index_import import import_agent_server_threads
 from openswe.threads.stalls import fail_stalled_runs
 from openswe.threads.status import RECONCILE_JOB as THREAD_STATUS_RECONCILE
@@ -132,6 +139,9 @@ SEGMENT_WORKER.register(SEGMENT_JOB)(SegmentDelivery.deliver)
 WORKER.register(MERGE_QUEUE_RECONCILE)(reconcile_queue)
 WORKER.register(MERGE_QUEUE_RECOVERY)(QueueRecovery.run)
 WORKER.register(MERGE_QUEUE_CONFLICT_REPAIR)(QueueRecovery.run_conflict_repair)
+WORKER.register(MERGE_QUEUE_ADVISORY)(AdvisoryTriage.run)
+WORKER.register(MERGE_QUEUE_ADVISORY_POLL)(AdvisoryCaseRef.poll)
+WORKER.register(MERGE_QUEUE_ADVISORY_WATCH)(AdvisoryWatch.run)
 WORKER.register(REQUIRED_CHECK_REFRESH)(refresh_required_checks)
 WORKER.register(GITHUB_QUOTA_SAMPLE)(InstallationQuota.sample)
 WORKER.register(GATEWAY_SPEND_SAMPLE)(SharedKeySpend.sample)
@@ -202,6 +212,29 @@ async def _monitors(job: Job) -> bool:
     if not polling:
         await job.stop()
     return polling
+
+
+@_sandbox_work("merge_ready_watch")
+async def _merge_ready(job: Job) -> str:
+    owner, repo = _text(job, "owner"), _text(job, "repo")
+    number, user_id, installation = (
+        job.payload["number"],
+        _text(job, "user_id"),
+        job.payload["installation"],
+    )
+    if (
+        not owner
+        or not repo
+        or not isinstance(number, int)
+        or not user_id
+        or not isinstance(installation, int)
+    ):
+        return "ignored"
+    return await MergeReady.start(
+        GitHubPrRef(owner, repo, number, f"https://github.com/{owner}/{repo}/pull/{number}"),
+        UUID(user_id),
+        installation,
+    )
 
 
 @_sandbox_work(WATCH_JOB_KIND)
@@ -315,9 +348,14 @@ async def _reconcile(_job: Job) -> object:
 
 @_sandbox_work(THREAD_STATUS_RECONCILE)
 async def _thread_status_reconcile(_job: Job) -> object:
+    # Read first: a run that ends while the reconcile marks its thread idle is completed.
+    busy = await thread_index.busy_since(datetime.now(UTC))
+    settled = await reconcile_busy_threads()
+    failed = await fail_stalled_runs()
     return {
-        "threads_settled": await reconcile_busy_threads(),
-        "stalled_runs_failed": await fail_stalled_runs(),
+        "threads_settled": settled,
+        "stalled_runs_failed": failed,
+        "unannounced_runs_completed": await complete_unannounced_runs(busy),
     }
 
 
@@ -350,6 +388,9 @@ async def _review_check_timeout(job: Job) -> None:
 @WORKER.register(SLACK_CHANNEL_DIRECTORY)
 async def _slack_channel_directory(_job: Job) -> None:
     await sync_directory()
+
+
+WORKER.register(memory_maintenance.JOB)(memory_maintenance.run)
 
 
 @WORKER.register(REPORT_RECEIPT_PURGE)
@@ -411,6 +452,9 @@ async def start_jobs() -> None:
         import_agent_server_threads,
         start_queue,
         lambda: queue.schedule(PreviewReady.RECOVER, cron="17 * * * *", key=PreviewReady.RECOVER),
+        lambda: queue.schedule(
+            memory_maintenance.JOB, cron=memory_maintenance.SCHEDULE, key=memory_maintenance.JOB
+        ),
         ensure_directory_sync,
         lambda: queue.schedule(
             THREAD_STATUS_RECONCILE, cron=RECONCILE_SCHEDULE, key=THREAD_STATUS_RECONCILE

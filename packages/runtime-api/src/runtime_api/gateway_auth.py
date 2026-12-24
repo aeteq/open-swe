@@ -1,18 +1,20 @@
 """Gateway calls that ask for their credential on every request.
 
 A run's model calls go through the LangSmith LLM Gateway as whoever the run acts for:
-a person's LangSmith OAuth token, or the deployment's LangSmith API key for system
-work. The gateway takes either as ``Authorization: Bearer``. OAuth access tokens
-last minutes, far shorter than a run, so each SDK here asks for the token again
-before every request instead of holding a key.
+an agent access token naming a person, a person's LangSmith OAuth token, or the
+deployment's LangSmith API key for system work. The gateway takes a key or OAuth token
+as ``Authorization: Bearer``, and an agent access token in its own header with nothing
+beside it. Either token lasts minutes, far shorter than a run, so each SDK here asks for
+the credential again before every request instead of holding a key.
 
 The provider SDKs wired by ``GatewayBearer`` stay the caller's dependencies.
 """
 
+import json
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass
-from typing import Self
+from typing import Final, Self
 
 import anthropic
 import httpx
@@ -21,10 +23,13 @@ import openai
 from fireworks import AsyncFireworks
 from fireworks import DefaultAsyncHttpxClient as FireworksAsyncHttpxClient
 
+from runtime_api.agent_access_tokens import AGENT_ACCESS_TOKEN_HEADER, AgentAccessToken
+from runtime_api.model_errors import ModelFailureCause, model_failure_reply
 from runtime_api.models import GATEWAY_MODEL_ROUTE_HEADER, GatewayModelRoute
 
-type GatewayToken = Callable[[], Awaitable[str]]
-"""The bearer credential for one gateway request, asked for again before each one."""
+type GatewayToken = Callable[[], Awaitable[str | AgentAccessToken]]
+"""The credential for one gateway request, asked for again before each one: a bearer,
+or an agent access token."""
 
 # SDK constructors insist on a key; the bearer auth replaces it on every request.
 PLACEHOLDER_API_KEY = "langsmith-gateway"
@@ -35,12 +40,44 @@ _VERTEX_MISSING_SECRET_MESSAGES = (
 )
 
 
+GATEWAY_METADATA_HEADER: Final = "x-langsmith-gateway-metadata"
+PROVIDER_NAMES: Final = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "google": "Google",
+    "gemini": "Google",
+    "vertex": "Google Vertex",
+    "fireworks": "Fireworks",
+    "baseten": "Baseten",
+    "xai": "xAI",
+}
+
+
+def _gateway_metadata(error: BaseException) -> Mapping[str, object]:
+    """The gateway's own account of ``error``'s request, from its response header."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    raw = headers.get(GATEWAY_METADATA_HEADER) if headers is not None else None
+    try:
+        metadata = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return {}
+    return metadata if isinstance(metadata, Mapping) else {}
+
+
+def _text_field(metadata: Mapping[str, object], name: str) -> str | None:
+    value = metadata.get(name)
+    return value if isinstance(value, str) else None
+
+
 @dataclass(frozen=True)
 class GatewayFailure:
     """A credential or access rejection, independent of the provider SDK."""
 
     status: int
     message: str
+    outcome: str | None = None
+    error_source: str | None = None
+    provider: str | None = None
 
     @classmethod
     def of(cls, error: BaseException) -> GatewayFailure | None:
@@ -62,7 +99,14 @@ class GatewayFailure:
                     or (status == 424 and "workspace secret" in message and "missing" in message)
                     or (status == 503 and "credential validation failed" in message)
                 ):
-                    return cls(status, message)
+                    metadata = _gateway_metadata(error)
+                    return cls(
+                        status,
+                        message,
+                        outcome=_text_field(metadata, "outcome"),
+                        error_source=_text_field(metadata, "error_source"),
+                        provider=_text_field(metadata, "provider"),
+                    )
             cause = error.__cause__ or error.__context__
             if cause is None:
                 break
@@ -70,39 +114,35 @@ class GatewayFailure:
         return None
 
     @property
-    def access_message(self) -> str:
-        """Describe remediation without echoing provider bodies or credential material."""
+    def cause(self) -> ModelFailureCause:
+        """Why the call failed, as the agent's reply names it."""
         if self.status == 402:
             if "blocked by gateway policies" in self.message:
-                return (
-                    "The model gateway blocked this request because a spending limit was reached. "
-                    "Ask a LangSmith organization admin to review the gateway's cost policies "
-                    "and usage before retrying. Sending the same request again will not "
-                    "resolve the limit."
-                )
-            return (
-                "The model gateway blocked this request under a billing or usage policy. "
-                "Ask a LangSmith organization admin to review gateway policies and billing before retrying."
-            )
+                return "spend_limit_reached"
+            return "billing_policy_blocked"
         if self.status == 403:
-            return (
-                "The model gateway denied access to this model. Ask a LangSmith organization "
-                "admin to review gateway access policies and the workspace's provider permissions."
-            )
+            return "model_access_denied"
         if self.status == 424:
-            secret = re.search(
-                r"\b(?:(?:OPENAI|ANTHROPIC|GOOGLE|GEMINI|FIREWORKS|BASETEN|XAI)_API_KEY|VERTEX_SERVICE_ACCOUNT_JSON)\b",
-                self.message.upper(),
-            )
-            name = f" ({secret.group()})" if secret else ""
-            return (
-                f"The model gateway is missing a required workspace provider secret{name}. "
-                "Ask a LangSmith workspace admin to add it in workspace secrets before retrying."
-            )
-        return (
-            "The model gateway could not validate the credentials for this model. "
-            "Ask a LangSmith workspace admin to check the workspace's provider API key "
-            "and gateway credentials. If your LangSmith login expired, sign in to Robin again."
+            return "provider_key_missing"
+        if self.status == 401 and (
+            self.outcome == "upstream_error" or self.error_source == "upstream"
+        ):
+            return "provider_key_invalid"
+        if self.status == 401 and self.error_source == "request":
+            return "agent_credential_rejected"
+        return "credential_rejected"
+
+    @property
+    def access_message(self) -> str:
+        """Describe remediation without echoing provider bodies or credential material."""
+        key_name = re.search(
+            r"\b(?:(?:OPENAI|ANTHROPIC|GOOGLE|GEMINI|FIREWORKS|BASETEN|XAI)_API_KEY|VERTEX_SERVICE_ACCOUNT_JSON)\b",
+            self.message.upper(),
+        )
+        return model_failure_reply(
+            self.cause,
+            provider=PROVIDER_NAMES.get((self.provider or "").lower()),
+            key_name=key_name.group() if key_name else None,
         )
 
 
@@ -131,7 +171,11 @@ class GatewayBearer:
         token = await self.token()
         for name in _PROVIDER_KEY_HEADERS:
             headers.pop(name, None)
-        headers["Authorization"] = f"Bearer {token}"
+        if isinstance(token, AgentAccessToken):
+            token.apply(headers)
+        else:
+            headers.pop(AGENT_ACCESS_TOKEN_HEADER, None)
+            headers["Authorization"] = f"Bearer {token}"
         headers[GATEWAY_MODEL_ROUTE_HEADER] = (
             await self.route() if self.route is not None else "default"
         )

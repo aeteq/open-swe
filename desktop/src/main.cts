@@ -16,6 +16,7 @@ const {
   powerMonitor,
   session,
   shell,
+  systemPreferences,
   webContents,
   WebContentsView,
 } = require("electron");
@@ -45,6 +46,7 @@ const { DesktopEnvironments } = require("./desktop-environments.cjs");
 const { CloseConfirmation } = require("./close-confirmation.cjs");
 const { LifecycleLog } = require("./lifecycle-log.cjs");
 const { LangSmithAccessCache } = require("./langsmith-access.cjs");
+const { GrantFile, LangSmithSignIn } = require("./langsmith-sign-in.cjs");
 const {
   APP_ORIGIN,
   APP_URL,
@@ -129,11 +131,36 @@ protocol.registerSchemesAsPrivileged([
 let backendUrl = null;
 
 const langsmithAccess = new LangSmithAccessCache();
+const langsmithSignIn = new LangSmithSignIn(
+  new GrantFile(path.join(app.getPath("userData"), "langsmith-sign-in.json")),
+);
 
-/** The LangSmith access the current backend grants the signed-in session, if any. */
+/** The public LangSmith application `backend` has the app sign in with, if any. */
+async function langsmithSignInConfig(backend: string) {
+  return LangSmithSignIn.parseConfig(
+    await desktopEnvironments.response(backend).catch(() => null),
+  );
+}
+
+/**
+ * The LangSmith access the current backend grants the signed-in person, if any.
+ *
+ * A backend with a public LangSmith application has the app sign in to LangSmith
+ * itself. Its Robin session cookie, from before, is dropped here without asking
+ * the backend to sign out, which would revoke the LangSmith grant the backend
+ * keeps for the person's background work.
+ */
 async function currentLangSmithAccess() {
   const backend = backendUrl;
   if (!backend) return null;
+  if (langsmithSignIn.signedIn(backend)) {
+    const access = await langsmithSignIn.currentAccess(backend);
+    return backend === backendUrl ? access : null;
+  }
+  if (await langsmithSignInConfig(backend)) {
+    await forgetRobinSession(backend);
+    return null;
+  }
   const [cookie] = await session.defaultSession.cookies.get({
     url: backend,
     name: SESSION_COOKIE_NAME,
@@ -141,6 +168,33 @@ async function currentLangSmithAccess() {
   if (!cookie || backend !== backendUrl) return null;
   const access = await langsmithAccess.forSession(backend, cookie.value);
   return backend === backendUrl ? access : null;
+}
+
+/** The headers that carry the person's LangSmith sign-in to `backend`; null on Robin's session. */
+async function langsmithSignInHeaders(
+  backend: string,
+): Promise<Record<string, string> | null> {
+  if (!langsmithSignIn.signedIn(backend)) return null;
+  try {
+    return (await langsmithSignIn.currentAccess(backend))?.headers ?? {};
+  } catch (error) {
+    // LangSmith could not refresh the sign-in; the backend answers this request as anonymous.
+    console.warn("Could not refresh the LangSmith sign-in", error);
+    return {};
+  }
+}
+
+async function forgetRobinSession(backend: string) {
+  langsmithAccess.clear();
+  for (const cookie of await session.defaultSession.cookies.get({
+    url: backend,
+    name: SESSION_COOKIE_NAME,
+  })) {
+    await session.defaultSession.cookies.remove(
+      new URL(cookie.path || "/", backend).toString(),
+      cookie.name,
+    );
+  }
 }
 
 // The backend the app started on; `backendUrl` differs only while switched to
@@ -321,6 +375,16 @@ let loginFlow = null;
 const connectFlows = new Map();
 let quitting = false;
 let localAccessBridge = null;
+
+/** Stop local work and forget folder approvals, as when the person signs out. */
+async function closeLocalAccess() {
+  const previous = localAccessBridge;
+  localAccessBridge = null;
+  await previous
+    ?.close()
+    .catch((error) => console.warn("Could not close local access", error));
+}
+
 // Local actions waiting on the person, decided only in the desktop's own panel.
 const approvalQueue = new ApprovalQueue(() => {
   approvalPanel.sync();
@@ -642,7 +706,17 @@ function configureDesktopIpc() {
   ipcMain.handle("desktop:open-thread-window", (event, href: unknown) => {
     appTabIpc.requireSelectedTab(event);
     const target = appTabIpc.threadTarget(href);
-    for (const key of ["panes", "widths", "expanded", "draft", "draftFocused"])
+    for (const key of [
+      "panes",
+      "surfaces",
+      "layout",
+      "widths",
+      "focus",
+      "expanded",
+      "draft",
+      "draftFocused",
+      "draftOf",
+    ])
       target.searchParams.delete(key);
     createWindow(target.href);
   });
@@ -934,15 +1008,7 @@ async function shareBackendSession() {
     (_event, cookie, cause, removed) => {
       if (!isBackendSessionCookie(cookie)) return;
       if (removed && cause === "overwrite") return;
-      if (removed && localAccessBridge) {
-        const previous = localAccessBridge;
-        localAccessBridge = null;
-        void previous
-          .close()
-          .catch((error) =>
-            console.warn("Could not close local access", error),
-          );
-      }
+      if (removed) void closeLocalAccess();
       try {
         if (removed) unshareSession(configPath(), backendUrl, cookie.value);
         else shareSession(configPath(), backendUrl, cookie.value);
@@ -1043,10 +1109,49 @@ function environmentMenuItem() {
   };
 }
 
-function iconPath() {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, "icon.png")
-    : path.resolve(__dirname, "../../ui/public/logo-mark.png");
+class DesktopIcon {
+  static readonly holidayExpiresAt = Date.parse("2027-01-01T00:00:00-05:00");
+
+  static path(holiday = Date.now() < DesktopIcon.holidayExpiresAt) {
+    if (app.isPackaged) {
+      return path.join(
+        process.resourcesPath,
+        holiday ? "holiday-icon.png" : "icon.png",
+      );
+    }
+    return path.resolve(
+      __dirname,
+      holiday
+        ? "../resources/holiday-icon.png"
+        : "../../ui/public/logo-mark.png",
+    );
+  }
+
+  static applyHolidayIcon() {
+    if (Date.now() >= DesktopIcon.holidayExpiresAt) return;
+    app.dock?.setIcon(DesktopIcon.path(true));
+
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      clearTimeout(timer);
+      const remaining = DesktopIcon.holidayExpiresAt - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(refresh, Math.min(remaining, 2_147_483_647));
+        return;
+      }
+
+      powerMonitor.off("resume", refresh);
+      if (app.dock) {
+        app.dock.setIcon(null);
+      } else {
+        for (const window of BaseWindow.getAllWindows()) {
+          window.setIcon(DesktopIcon.path(false));
+        }
+      }
+    };
+    powerMonitor.on("resume", refresh);
+    refresh();
+  }
 }
 
 function errorPage(error) {
@@ -1092,6 +1197,8 @@ function escapeHtml(value) {
 async function proxyBackendRequest(
   request: Request & { initiatorOrigin?: string },
 ) {
+  // The person can switch environments while this request awaits.
+  const backend = backendUrl;
   const source = new URL(request.url);
   const headers = new Headers(request.headers);
   if (isCredentialRequestUrl(request.url)) {
@@ -1115,7 +1222,7 @@ async function proxyBackendRequest(
     return new Response("Method not allowed", { status: 405 });
   headers.delete("host");
   headers.set("accept-encoding", "identity");
-  const targetUrl = backendRequestUrl(backendUrl, request.url);
+  const targetUrl = backendRequestUrl(backend, request.url);
   if (credentials === "anonymous") {
     headers.delete("cookie");
     return fetch(targetUrl, {
@@ -1125,14 +1232,32 @@ async function proxyBackendRequest(
     });
   }
   headers.set("origin", APP_ORIGIN);
-  const cookies = await session.defaultSession.cookies.get({ url: targetUrl });
-  if (cookies.length) {
-    headers.set(
-      "cookie",
-      cookies.map(({ name, value }) => `${name}=${value}`).join("; "),
-    );
-  } else {
+  const signInHeaders = await langsmithSignInHeaders(backend);
+  if (signInHeaders) {
+    if (
+      request.method === "POST" &&
+      source.pathname.replace(/\/$/, "") === "/dashboard/api/auth/logout"
+    ) {
+      // Local work stops while the sign-in can still deregister the bridge.
+      await closeLocalAccess();
+      await langsmithSignIn.signOut(backend);
+      return new Response(null, { status: 204 });
+    }
     headers.delete("cookie");
+    for (const [name, value] of Object.entries(signInHeaders))
+      headers.set(name, value);
+  } else {
+    const cookies = await session.defaultSession.cookies.get({
+      url: targetUrl,
+    });
+    if (cookies.length) {
+      headers.set(
+        "cookie",
+        cookies.map(({ name, value }) => `${name}=${value}`).join("; "),
+      );
+    } else {
+      headers.delete("cookie");
+    }
   }
 
   const body = ["GET", "HEAD"].includes(request.method)
@@ -1443,6 +1568,12 @@ async function startExternalLogin(navigationUrl: string, tab: Tab) {
   loginFlow?.cancel();
   loginFlow = null;
 
+  const config = await langsmithSignInConfig(loginBackend);
+  if (config) {
+    await startLangSmithSignIn(loginBackend, config, { tab, url: sourceUrl });
+    return;
+  }
+
   let flow;
   try {
     flow = await beginLogin();
@@ -1469,6 +1600,61 @@ async function startExternalLogin(navigationUrl: string, tab: Tab) {
   } catch (error) {
     dialog.showErrorBox(`${appRuntime.name} sign-in failed`, error.message);
   }
+}
+
+/**
+ * Sign in to LangSmith with the backend's public application: LangSmith sends the
+ * person's browser back to a loopback listener, and the app redeems the code itself.
+ */
+async function startLangSmithSignIn(
+  loginBackend: string,
+  config,
+  initiator: { tab: Tab; url: string },
+) {
+  let flow;
+  try {
+    flow = await beginLogin({ requireState: true });
+  } catch (error) {
+    dialog.showErrorBox(
+      `${appRuntime.name} sign-in failed`,
+      `Could not open a local sign-in listener: ${error.message}`,
+    );
+    return;
+  }
+  loginFlow = flow;
+  const redirectUri = `http://127.0.0.1:${flow.port}/callback`;
+  try {
+    void shell.openExternal(
+      await langsmithSignIn.authorizationUrl(config, {
+        challenge: flow.challenge,
+        state: flow.state,
+        redirectUri,
+      }),
+    );
+  } catch (error) {
+    flow.cancel();
+    loginFlow = null;
+    dialog.showErrorBox(`${appRuntime.name} sign-in failed`, error.message);
+    return;
+  }
+
+  const code = await flow.code;
+  if (loginFlow !== flow) return;
+  loginFlow = null;
+  if (!code || backendUrl !== loginBackend) return;
+
+  try {
+    await langsmithSignIn.complete(loginBackend, config, {
+      code,
+      verifier: flow.verifier,
+      redirectUri,
+    });
+    await forgetRobinSession(loginBackend);
+  } catch (error) {
+    dialog.showErrorBox(`${appRuntime.name} sign-in failed`, error.message);
+    return;
+  }
+  if (backendUrl === loginBackend) showSignedInApp(initiator);
 }
 
 /**
@@ -1617,10 +1803,18 @@ async function startConnectFlow(
   }
 }
 
-/** Call the backend as the app: its own origin, and the session it holds. */
+/** Call the backend as the app: its own origin, and the sign-in or session it holds. */
 async function backendFetch(url, init: any = {}) {
   const headers = new Headers(init.headers);
   headers.set("origin", APP_ORIGIN);
+  const signInHeaders = backendUrl
+    ? await langsmithSignInHeaders(backendUrl)
+    : null;
+  if (signInHeaders) {
+    for (const [name, value] of Object.entries(signInHeaders))
+      headers.set(name, value);
+    return fetch(url, { ...init, headers });
+  }
   const cookies = await session.defaultSession.cookies.get({ url });
   if (cookies.length) {
     headers.set(
@@ -1669,7 +1863,11 @@ async function completeExternalLogin(
   }
   langsmithAccess.clear();
   if (exchanged) return;
+  showSignedInApp(initiator);
+}
 
+/** Reload the tabs that were waiting on sign-in and bring the app to the front. */
+function showSignedInApp(initiator?: { tab: Tab; url: string }) {
   const tab = initiator?.tab;
   const source =
     tab &&
@@ -1686,7 +1884,7 @@ async function completeExternalLogin(
       if (
         url &&
         isAppUrl(url.href) &&
-        (url.pathname.replace(/\/$/, "") === "/login" ||
+        (AppTabs.isLoginPage(url.pathname) ||
           (view === tab &&
             url.href === initiator?.url &&
             /^\/(agents|my-settings)\/connections\/?$/.test(
@@ -1987,7 +2185,7 @@ function createWindow(initialUrl = APP_URL) {
     minWidth: 480,
     minHeight: 600,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111216" : "#ffffff",
-    icon: iconPath(),
+    icon: DesktopIcon.path(),
     show: false,
     ...(process.platform === "darwin"
       ? {
@@ -2135,7 +2333,7 @@ function createSetupWindow() {
     minWidth: 480,
     minHeight: 420,
     backgroundColor: "#ffffff",
-    icon: iconPath(),
+    icon: DesktopIcon.path(),
     show: false,
     webPreferences: {
       contextIsolation: true,
@@ -2199,17 +2397,24 @@ function configureFraming() {
 function configurePermissions() {
   session.defaultSession.setPermissionRequestHandler(
     (requester, permission, callback, details) => {
-      callback(
-        isTrustedPermissionRequest(
-          permission,
-          details.requestingUrl || requester.getURL(),
-        ),
+      const trusted = isTrustedPermissionRequest(
+        permission,
+        details.requestingUrl || requester.getURL(),
+        details,
       );
+      // macOS hands a page silent audio until the app itself asks for the microphone.
+      if (!trusted || permission !== "media" || process.platform !== "darwin") {
+        callback(trusted);
+        return;
+      }
+      systemPreferences
+        .askForMediaAccess("microphone")
+        .then(callback, () => callback(false));
     },
   );
   session.defaultSession.setPermissionCheckHandler(
-    (_webContents, permission, requestingOrigin) =>
-      isTrustedPermissionRequest(permission, requestingOrigin),
+    (_webContents, permission, requestingOrigin, details) =>
+      isTrustedPermissionRequest(permission, requestingOrigin, details),
   );
 }
 
@@ -2291,6 +2496,7 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName(appRuntime.name);
     lifecycleLog.record("ready");
+    DesktopIcon.applyHolidayIcon();
     powerMonitor.on("shutdown", () => lifecycleLog.record("system-shutdown"));
     migrateStoredConfig();
     try {

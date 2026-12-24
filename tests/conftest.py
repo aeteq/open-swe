@@ -25,9 +25,20 @@ from openswe.dashboard.github_link import GitHubLink
 from openswe.dashboard.langsmith_login import LangSmithAccessToken, LangSmithLogin
 from openswe.dashboard.principal import DashboardPrincipal
 from openswe.github.changed_files import CHANGED_FILES
+from openswe.github.http import KEPT_SQUASH_OBJECTS
 from openswe.sandboxes.state import SANDBOX_BACKENDS, SANDBOX_CONNECTIONS
 from openswe.slack.allowed_bots import AllowedSlackBot
-from openswe.threads import access, diffs, handlers, index, listing, proxy, runs, summary
+from openswe.threads import (
+    access,
+    diffs,
+    handlers,
+    index,
+    listing,
+    proxy,
+    runs,
+    side_chat,
+    summary,
+)
 from openswe.threads.index import IndexedThread
 from openswe.threads.store import CommandReply, ThreadStore
 from openswe.tools import access as tool_access
@@ -69,7 +80,16 @@ def user_config(request: pytest.FixtureRequest) -> UserConfigIsolation:
     return request.config.stash[_USER_CONFIG]
 
 
-_THREAD_MODULES: tuple[ModuleType, ...] = (access, diffs, handlers, listing, proxy, runs, summary)
+_THREAD_MODULES: tuple[ModuleType, ...] = (
+    access,
+    diffs,
+    handlers,
+    listing,
+    proxy,
+    runs,
+    side_chat,
+    summary,
+)
 _MAX_PARAM_ID_CHARS = 40
 
 
@@ -130,6 +150,7 @@ class ThreadStoreOverClient(ThreadStore):
         title: str,
         metadata: Mapping[str, Any],
         if_exists: Any = "do_nothing",
+        poorwill: bool = False,
     ) -> IndexedThread:
         client = proxy.langgraph_client()
         created = await client.threads.create(
@@ -605,6 +626,7 @@ async def _reset_ttl_cache(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Non
         # The SDK caches what it reads of LANGSMITH_TRACING, which tests set.
         langsmith_utils.get_env_var.cache_clear()
         await CHANGED_FILES.clear()
+        KEPT_SQUASH_OBJECTS.clear()
         langsmith_api_keys.LANGSMITH_API_KEYS.clear()
         authentication.LANGSMITH_REQUEST_IDENTITIES.clear()
         langsmith_login.LANGSMITH_USER_GROUPS.clear()

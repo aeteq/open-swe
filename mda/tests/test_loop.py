@@ -15,6 +15,9 @@ from langchain_core.messages import (
     ToolMessage,
     messages_from_dict,
 )
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from managed_deepagents._memory_instructions import _memory_update
 from pydantic import BaseModel, JsonValue
 from rt.backend import BackendCallError, OpenSweBackend, Run, RunContext
 from rt.loop import RunLoop
@@ -46,6 +49,7 @@ from runtime_api.model_errors import MODEL_FAILURE_REPLY_KEY
 from runtime_api.models import DEFAULT_MODEL_ID, DEFAULT_ROUTING_PERFORMANCE_MODEL, chosen_model
 from runtime_api.provenance import Provenance
 from runtime_api.reports import REPORTS, Reports, ReportsTaken
+from runtime_api.route_questions import TaskDecision
 
 _MAIN = ModelSpec(model_id=DEFAULT_ROUTING_PERFORMANCE_MODEL[0], kwargs={})
 _FALLBACK = ModelSpec(model_id=DEFAULT_MODEL_ID, kwargs={})
@@ -281,7 +285,10 @@ async def test_a_run_context_summarized_away_is_sent_again(
     backend, _ = _backend(monkeypatch, {}, LoopRules())
     loop = RunLoop(backend)
     history = [
-        HumanMessage(content="Review this PR", id="human-1"),
+        HumanMessage(
+            content='<dynamic-context kind="run" id="code-tools">Old tools</dynamic-context>',
+            id="code-tools:1",
+        ),
         HumanMessage(content="# Run context\nhead_sha: old", id="run-context:1"),
         HumanMessage(content="# Run context\nhead_sha: new", id="run-context:2"),
         HumanMessage(content='<dynamic-context kind="run" id="source">Slack</dynamic-context>'),
@@ -363,6 +370,10 @@ async def test_a_requested_model_is_chosen_here_as_the_backend_would(
     assert first.call is not None and first.call.model == requested
     assert second.call is not None and second.call.model == requested
     assert first.update == {"model_route": "default"}
+    # Its subagents follow it too.
+    monkeypatch.setattr("rt.run_tools.build_model", lambda spec, **_: spec)
+    tools = RunTools(Catalog(models=_MODELS), MagicMock(), MagicMock(), MagicMock())
+    assert tools.subagent_model_for(backend.run) == requested
     # The dashboard shows the model the person asked for next to the route.
     assert events[-1] == {
         "type": "model_routed",
@@ -425,7 +436,8 @@ async def test_a_new_threads_route_is_classified_while_the_run_prepares(
     rules = LoopRules(
         routing=RoutingRules(
             mode="auto", route_model_ids={"fast": _FAST.model_id}, route_efforts={"fast": "low"}
-        )
+        ),
+        model_experiment="router",
     )
     backend, calls = _backend(
         monkeypatch,
@@ -480,13 +492,94 @@ async def test_a_new_threads_route_is_classified_while_the_run_prepares(
     assert {"model_route": "fast"} in traced
     assert {"jev_task_type": "lookup", "jev_investigate": "no"} in traced
     started = next(body for name, body in calls if name == "run_started")
-    assert (started["model_route"], started["model_id"], started["effort"]) == (
-        "fast",
-        _FAST.model_id,
-        "low",
-    )
+    assert (
+        started["model_route"],
+        started["model_experiment"],
+        started["model_id"],
+        started["effort"],
+    ) == ("fast", "router", _FAST.model_id, "low")
     assert models[-1] == _FAST.model_id
     assert [name for name, _ in calls] == ["prepare", "run_started", "run_ended"]
+
+
+@pytest.mark.parametrize(
+    ("source", "task", "outcome", "expected"),
+    [
+        ("catalog", "lookup", "accepted", "lookup"),
+        ("prepare", "lookup", "accepted", "lookup"),
+        ("catalog", "ops", "low_confidence", None),
+        ("prepare", "ops", "low_confidence", None),
+        ("live", "ops", "low_confidence", None),
+        ("live", "no_task", "accepted", None),
+        ("legacy", "ops", "accepted", None),
+    ],
+)
+async def test_only_a_new_threads_first_accepted_task_labels_its_traces(
+    monkeypatch: pytest.MonkeyPatch, source: str, task: str, outcome: str, expected: str | None
+) -> None:
+    decision = TaskDecision(
+        "fast", True, answers={"task_type": task}, outcomes={"task_type": outcome}
+    )
+    routing = RoutingRules(mode="auto", route_model_ids={"fast": _FAST.model_id})
+    checkpointer = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "thread"}}
+    traced: dict[str, JsonValue] = {}
+    follow_up = TaskDecision(
+        "fast", True, answers={"task_type": "bugfix"}, outcomes={"task_type": "accepted"}
+    )
+
+    async def classify(_self: RouteClassifier, messages: list[BaseMessage]) -> Route:
+        live = decision if source in ("live", "legacy") and len(messages) == 1 else follow_up
+        return Route("fast", answers=live.answers, decision=live)
+
+    monkeypatch.setattr(RouteClassifier, "classify", classify)
+    monkeypatch.setattr(TurnTrace, "update", lambda self, metadata: traced.update(metadata))
+    monkeypatch.setattr(
+        "rt.middleware.build_model", lambda spec: FakeListChatModel(responses=["ok"])
+    )
+
+    async def turn(
+        invocation: str, rules: RoutingRules, prepared: Prepared, **state: object
+    ) -> None:
+        backend, _ = _backend(
+            monkeypatch,
+            {"prepare": prepared, "run_started": Done(), "run_ended": Done()},
+            LoopRules(routing=rules),
+        )
+        backend.run.invocation_id = invocation
+        graph = create_agent(
+            model=FakeListChatModel(responses=["unused"]),
+            middleware=[BackendRunMiddleware(backend)],
+            checkpointer=checkpointer,
+        )
+        traced.clear()
+        await graph.ainvoke({"messages": [("user", invocation)], **state}, config)
+        assert backend.run.route_kept and backend.run.route == "fast"
+
+    # Switching back to Auto clears the kept route, but not the thread's original task.
+    reroute = Prepared(update={"model_route": None})
+    opening = (
+        routing.model_copy(update=decision.preclassified()) if source == "catalog" else routing
+    )
+    prepared = (
+        reroute.model_copy(update=decision.preclassified()) if source == "prepare" else reroute
+    )
+    if source == "legacy":
+        await turn(
+            "Deploy it",
+            opening,
+            prepared,
+            open_swe_prepared_for="earlier",
+            open_swe_state={"model_route": "balanced"},
+        )
+    else:
+        await turn("Deploy it", opening, prepared)
+    assert traced["jev_task_type"] == task
+    assert traced.get("thread_task_type") == expected
+
+    await turn("Fix the bug", routing, reroute)
+    assert traced["jev_task_type"] == "bugfix"
+    assert traced.get("thread_task_type") == (None if source == "legacy" else expected or "bugfix")
 
 
 async def test_a_thread_with_a_kept_route_is_not_classified_again(
@@ -516,15 +609,15 @@ async def test_a_thread_with_a_kept_route_is_not_classified_again(
     # The run's subagents follow the route it took.
     assert backend.run.route == "balanced"
 
-    after_plan = await loop.before_model(
+    after_tool = await loop.before_model(
         _state(
             followup,
-            ToolMessage(content="Plan saved", name="write_todos", tool_call_id="plan-next"),
+            ToolMessage(content="ok", name="execute", tool_call_id="call-next"),
             **held,
         )
     )
-    assert after_plan.call is not None and after_plan.call.model == _FALLBACK
-    assert after_plan.update == {"model_route": "balanced"}
+    assert after_tool.call is not None and after_tool.call.model == _FALLBACK
+    assert after_tool.update == {"model_route": "balanced"}
 
 
 async def test_a_thread_that_kept_default_before_routing_is_classified(
@@ -658,11 +751,14 @@ def test_a_subagent_call_takes_the_runs_route(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr("rt.run_tools.build_model", lambda spec, **_: spec.model_id)
     tools = RunTools(Catalog(models=_MODELS), MagicMock(), MagicMock(), MagicMock())
 
-    assert tools.subagent_model_for("fast") == _FAST.model_id
-    assert tools.subagent_model_for("default") == _MAIN.model_id
-    assert tools.subagent_model_for(None) == _MAIN.model_id
+    def run(route: str | None) -> MagicMock:
+        return MagicMock(route=route, requested_model=None)
+
+    assert tools.subagent_model_for(run("fast")) == _FAST.model_id
+    assert tools.subagent_model_for(run("default")) == _MAIN.model_id
+    assert tools.subagent_model_for(run(None)) == _MAIN.model_id
     # A route the catalog has no model for keeps the run's subagent model.
-    assert tools.subagent_model_for("performance") == _MAIN.model_id
+    assert tools.subagent_model_for(run("performance")) == _MAIN.model_id
 
 
 @pytest.mark.parametrize(
@@ -712,6 +808,9 @@ async def test_an_answer_that_owes_a_slack_reply_is_asked_again_then_posted_for_
     # Already at the model call that first sees it, before any tool reads where replies go.
     calling = AIMessage(content="", tool_calls=[{"name": "x", "args": {}, "id": "c"}], id="ai-2")
     early = loop.moved_to_web(_state(asked, answer, steered, calling, reply_surface="slack"))
+    noticed = loop.moved_to_web(
+        _state(asked, answer, steered, _memory_update(), calling, reply_surface="slack")
+    )
 
     assert nudged.jump_to == "model"
     assert nudged.update == {"reply_nudges": 1}
@@ -723,6 +822,7 @@ async def test_an_answer_that_owes_a_slack_reply_is_asked_again_then_posted_for_
     assert on_the_web == PhaseResult()
     assert moved == PhaseResult(update={"reply_surface": "web", "reply_nudges": 0})
     assert early == {"reply_surface": "web", "reply_nudges": 0}
+    assert noticed == early
     assert loop.moved_to_web(_state(asked, answer, reply_surface="slack")) is None
 
 
@@ -779,6 +879,20 @@ async def test_a_reply_this_turn_satisfies_the_run_even_after_a_nudge(
     answered = await loop.after_model(state)
 
     assert (answered.jump_to is None) is satisfied
+
+
+async def test_no_reply_closes_only_the_current_slack_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend, _ = _backend(monkeypatch, {}, LoopRules(reply=_REPLY))
+    loop = RunLoop(backend)
+    call = AIMessage("", tool_calls=[{"id": "close", "name": _REPLY.no_reply_tool, "args": {}}])
+    closed = ToolMessage('{"success": true, "turn_closed": true}', tool_call_id="close")
+    owed = ToolMessage('{"success": true, "completion_reply_required": true}', tool_call_id="card")
+
+    assert (await loop.before_model(_state(call, closed, reply_surface="slack"))).jump_to == "end"
+    assert (await loop.before_model(_state(owed, call, closed, reply_surface="slack"))).call
+    assert (
+        await loop.before_model(_state(call, closed, HumanMessage("Next"), reply_surface="slack"))
+    ).call
 
 
 async def test_a_wakeup_tool_lets_a_slack_turn_yield(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -902,7 +1016,12 @@ async def test_reports_carry_what_they_report_never_the_conversation(
     from langchain_core.messages import ToolCall, UsageMetadata
     from langchain_core.tools import tool
     from rt.middleware import ReportRepliesMiddleware, RuntimeToolsMiddleware
-    from runtime_api.loop import ModelResult
+    from runtime_api.loop import (
+        MODEL_EXPERIMENT_KEY,
+        MODEL_ROUTE_KEPT_KEY,
+        MODEL_ROUTE_KEY,
+        ModelResult,
+    )
 
     backend, calls = _backend(
         monkeypatch,
@@ -911,9 +1030,12 @@ async def test_reports_carry_what_they_report_never_the_conversation(
             "tool_started": Done(),
             "tool_result": Done(),
         },
+        LoopRules(model_experiment="router"),
     )
     monkeypatch.setattr(GenericFakeChatModel, "bind_tools", lambda self, *args, **kwargs: self)
     backend.run.invocation_id = "invocation-1"
+    # A route Jev was unsure of holds for the run alone, so the thread's state never has it.
+    backend.run.route, backend.run.route_kept = "performance", False
 
     @tool
     async def look() -> str:
@@ -949,9 +1071,20 @@ async def test_reports_carry_what_they_report_never_the_conversation(
         for message in result["messages"]
         if isinstance(message, AIMessage)
     ] == ["invocation-1", "invocation-1"]
+    # Its usage counts them by the run's route, even one the thread doesn't keep, and arm.
+    assert [
+        (
+            message.response_metadata.get(MODEL_ROUTE_KEY),
+            message.response_metadata.get(MODEL_ROUTE_KEPT_KEY),
+            message.response_metadata.get(MODEL_EXPERIMENT_KEY),
+        )
+        for message in result["messages"]
+        if isinstance(message, AIMessage)
+    ] == [("performance", False, "router"), ("performance", False, "router")]
 
     assert all("messages" not in body and "state" not in body for _, body in calls)
     replies = [ModelResult.model_validate(body) for name, body in calls if name == "model_result"]
+    assert [r.model_route for r in replies] == ["performance", "performance"]
     # Only what the model had not answered yet: the person's message, then nothing new.
     assert [[human.id for human in messages_from_dict(r.humans)] for r in replies] == [
         ["human-1"],

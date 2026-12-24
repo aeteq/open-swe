@@ -12,6 +12,7 @@ from collections.abc import Iterable
 
 import httpx2
 from deepagents.backends.protocol import SandboxBackendProtocol
+from runtime_api.agent_docs import AGENT_DOC_FILENAMES
 
 from openswe.utils.http_pool import pooled_transport
 
@@ -21,10 +22,6 @@ logger = logging.getLogger(__name__)
 # conventions doc; anything larger is probably accidental and would bloat
 # every reviewer prompt.
 _MAX_AGENTS_MD_BYTES = 64 * 1024
-
-# Filenames tried in order of preference. AGENTS.md is the cross-tool standard;
-# CLAUDE.md is the legacy Anthropic-specific filename still used by many repos.
-_AGENT_DOC_FILENAMES = ("AGENTS.md", "CLAUDE.md")
 
 
 def applicable_agents_md_paths(changed_files: Iterable[str]) -> list[str]:
@@ -55,11 +52,11 @@ async def fetch_agents_md(
 ) -> str | None:
     """Fetch ``AGENTS.md`` (or ``CLAUDE.md`` fallback) at ``ref`` from ``owner/repo``.
 
-    Returns the raw file contents of the first matching file, or ``None`` if no
-    file is found, a fetch fails, or the file exceeds the size cap. Only a 404
+    Returns the raw file contents of the first matching file, ``""`` if no file is
+    found or it exceeds the size cap, and ``None`` if a fetch fails. Only a 404
     (file absent) triggers fallback to the next filename; any other condition
-    (oversize, HTTP error, unexpected status) returns ``None`` immediately so
-    the reviewer does not enforce stale rules from a secondary file.
+    (oversize, HTTP error, unexpected status) stops there so the reviewer does
+    not enforce stale rules from a secondary file.
     """
     if not owner or not repo or not ref:
         return None
@@ -72,7 +69,7 @@ async def fetch_agents_md(
         headers["Authorization"] = f"Bearer {token}"
 
     async with httpx2.AsyncClient(transport=pooled_transport(), timeout=timeout) as client:
-        for filename in _AGENT_DOC_FILENAMES:
+        for filename in AGENT_DOC_FILENAMES:
             url = f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}"
             try:
                 response = await client.get(url, headers=headers, params={"ref": ref})
@@ -103,7 +100,7 @@ async def fetch_agents_md(
                     ref,
                     _MAX_AGENTS_MD_BYTES,
                 )
-                return None
+                return ""
 
             logger.info(
                 "Loaded %s (%d chars) from %s/%s@%s",
@@ -115,7 +112,7 @@ async def fetch_agents_md(
             )
             return content
 
-    return None
+    return ""
 
 
 _READ_SCOPED_DOCS = """
@@ -149,14 +146,17 @@ async def fetch_scoped_agents_md(
     repo_dir: str,
     ref: str,
     changed_files: Iterable[str],
-) -> dict[str, str]:
-    """Read applicable scoped instructions from the clone's trusted base tree."""
+) -> dict[str, str] | None:
+    """Read applicable scoped instructions from the clone's trusted base tree.
+
+    ``None`` when they could not be read, which differs from none applying (``{}``).
+    """
     if not ref:
-        return {}
+        return None
     directories = [posixpath.dirname(path) for path in applicable_agents_md_paths(changed_files)]
     if not directories:
         return {}
-    paths = [posixpath.join(d, name) for d in directories for name in _AGENT_DOC_FILENAMES]
+    paths = [posixpath.join(d, name) for d in directories for name in AGENT_DOC_FILENAMES]
     batches: list[list[str]] = []
     batch: list[str] = []
     batch_bytes = 0
@@ -185,7 +185,7 @@ async def fetch_scoped_agents_md(
                     "Failed to read scoped agent docs",
                     extra={"ref": ref, "output": response.output},
                 )
-                return {}
+                return None
             parsed = json.loads(response.output)
             if not isinstance(parsed, dict) or not all(
                 isinstance(path, str) and (content is None or isinstance(content, str))
@@ -195,10 +195,10 @@ async def fetch_scoped_agents_md(
             files.update(parsed)
         except Exception:
             logger.exception("Failed to load scoped agent docs", extra={"ref": ref})
-            return {}
+            return None
     result: dict[str, str] = {}
     for directory in directories:
-        for name in _AGENT_DOC_FILENAMES:
+        for name in AGENT_DOC_FILENAMES:
             path = posixpath.join(directory, name)
             if path not in files:
                 continue

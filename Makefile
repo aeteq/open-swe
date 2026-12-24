@@ -1,4 +1,4 @@
-.PHONY: all format format-check lint typecheck mda-typecheck mda-test test tests integration_tests help run dev dev-mda mda-cli dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
+.PHONY: all format format-check lint typecheck mda-typecheck mda-test robin-slack-test test tests prompt-budget integration_tests help run dev dev-mda mda-cli dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
 
 # Default target executed when no arguments are given to make.
 all: help
@@ -18,6 +18,11 @@ dev: $(if $(POSTGRES_URI),,postgres)
 		echo 'Port 2024 is already in use (a stale container or another backend?):' >&2; \
 		lsof -nP -iTCP:2024 -sTCP:LISTEN >&2; exit 1; fi
 	uv run --extra dev langgraph dev --no-browser --port 2024 --n-jobs-per-worker 10
+
+# `langsmith mda`, built from this checkout (../scripts/langsmith-mda): what every local
+# mda command here runs. The runtime it compiles is the SDK mda/ installs editable.
+# Relative to mda/, where the recipes run it, so a checkout path with spaces works.
+LANGSMITH_MDA := ../../scripts/langsmith-mda
 
 # The Managed Deep Agents runtime `make dev` sends every agent run to (mda/README.md).
 dev-mda: export MDA_LANGGRAPH_API_VERSION = $(shell cat mda/langgraph-api-version 2>/dev/null)
@@ -140,7 +145,11 @@ integration_tests:
 
 PYTHON_FILES=.
 
+# These locks record the vendored SDK's pyproject.toml, so an edit there fails this until they are relocked.
 lint:
+	uv lock --check
+	uv lock --project mda --check
+	uv lock --project templates/robin-slack --check
 	uv run ruff check $(PYTHON_FILES)
 	uv run ruff format $(PYTHON_FILES) --diff
 
@@ -162,6 +171,10 @@ mda-typecheck:
 
 mda-test:
 	cd mda && uv run --locked --group test pytest $(PYTEST_ARGS)
+
+# templates/robin-slack plays mda/'s graph from its own project, with no Robin backend.
+robin-slack-test:
+	cd templates/robin-slack && uv run --locked --group test pytest $(PYTEST_ARGS)
 
 ######################
 # HELP

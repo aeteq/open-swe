@@ -22,7 +22,8 @@ from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, Field, JsonValue
 
-from runtime_api.catalog import InboxSpec, ModelSpec
+from runtime_api.agent_access_tokens import ActingFor
+from runtime_api.catalog import InboxSpec, ModelExperiment, ModelSpec, RouteName
 from runtime_api.endpoint import LOOP_CALL_SECONDS, Endpoint
 from runtime_api.operations import RunRequest
 
@@ -40,6 +41,22 @@ class ModelFallback(TypedDict):
     answered: str
 
 
+# Where an agent's reply says its model differs from the one that wrote the conversation's
+# previous reply, and why.
+MODEL_SWITCH_KEY: Final = "open_swe_model_switch"
+ModelSwitchReason = Literal["provider_fallback", "image_input", "requested", "routed", "other"]
+
+
+class ModelSwitch(TypedDict):
+    """The catalog id of the model the conversation's previous reply came from, and why this
+    reply's differs: a provider fallback on either reply, the vision model for an image, a
+    model the person asked for, the classifier's route, or anything else, such as changed
+    defaults."""
+
+    previous: str
+    reason: ModelSwitchReason
+
+
 # Where an agent's reply says when its model call first streamed, in epoch ms: its
 # opening (the first chunk, sent as the provider opens its message), and its first text.
 # A call that streamed nothing gave both as it returned. The run-complete webhook times a
@@ -47,6 +64,12 @@ class ModelFallback(TypedDict):
 FIRST_OUTPUT_AT_KEY: Final = "open_swe_first_output_at_ms"
 FIRST_TEXT_AT_KEY: Final = "open_swe_first_text_at_ms"
 REPLY_MODEL_ID_KEY: Final = "open_swe_reply_model_id"
+# Where an agent's reply says which route its run's model calls took, and whether the
+# thread keeps it: False when Jev was unsure, so the route holds for this run alone.
+MODEL_ROUTE_KEY: Final = "open_swe_model_route"
+MODEL_ROUTE_KEPT_KEY: Final = "open_swe_model_route_kept"
+# Where an agent's reply says which arm of the model experiment its run is on.
+MODEL_EXPERIMENT_KEY: Final = "open_swe_model_experiment"
 MODEL_SELECTION_KEY: Final = "open_swe_model_selection"
 # Where an agent's reply says which attempt of its run made it, when not the first: Agent
 # Server starts a run again when a deploy drains it or its worker is lost, so a first
@@ -107,6 +130,7 @@ class Prepare(RunCall):
     # The runtime is still opening the sandbox, and reports it once it is open
     # (``BIND_SANDBOX``): preparing binds the thread to none and reaches none.
     bind_later: bool = False
+    memory_guidance: bool = True
 
 
 class PhaseResult(BaseModel):
@@ -134,16 +158,31 @@ class SandboxBound(BaseModel):
     unreachable: str | None = None
 
 
+class GatewayPerson(BaseModel):
+    """The person a run's model calls name in the agent access token the runtime mints
+    for them with its own deployment key: their LangSmith user, the workspace the usage
+    lands in, and the automation that started the run, when one did."""
+
+    ls_user_id: str
+    workspace_id: str
+    cron_id: str | None = None
+
+    def acting_for(self) -> ActingFor:
+        return ActingFor(self.ls_user_id, self.workspace_id, self.cron_id)
+
+
 class GatewayCredential(BaseModel):
     """What the run's model calls authenticate to the LLM gateway with.
 
-    A run a person started calls models as them, on their LangSmith login; any other
-    run uses the deployment's own LangSmith key, which never leaves its environment.
+    A run a person started calls models as them: named in an agent access token the
+    runtime mints (``person``), or on their LangSmith login (``token``). Any other run
+    uses the deployment's own LangSmith key, which never leaves its environment.
     """
 
     # The person's LangSmith OAuth access token; None for a run the deployment's key serves.
     # A plain string kept out of reprs: a SecretStr would serialize masked over the wire.
     token: str | None = Field(default=None, repr=False)
+    person: GatewayPerson | None = None
     # Why the run cannot call models as the person it acts for, which they are told.
     unavailable: str | None = None
 
@@ -152,7 +191,7 @@ class GatewayCredential(BaseModel):
         """Which credential this is, for logs: never the token itself."""
         if self.unavailable is not None:
             return "unavailable"
-        return "person" if self.token is not None else "deployment"
+        return "person" if self.token is not None or self.person is not None else "deployment"
 
 
 class RunSender(BaseModel):
@@ -176,6 +215,7 @@ class Prepared(PhaseResult):
     preclassified_route: str | None = None
     preclassified_persist: bool = True
     preclassified_answers: dict[str, str] = {}
+    preclassified_task_type_outcome: str | None = None
     # Current execution instructions section when pre-prepared, to detect admin edits against
     # the checkpoint's ``rendered_execution_prompt``.
     execution_prompt: str | None = None
@@ -251,10 +291,11 @@ class RunStarted(Report):
 
     # The human messages since the conversation's last reply; the latest asked for the turn.
     humans: list[dict[str, JsonValue]] = []
-    # The model, effort and route preparation chose.
+    # The model, effort and route preparation chose, and the model experiment's arm.
     model_id: str | None = None
     effort: str | None = None
-    model_route: str | None = None
+    model_route: RouteName | None = None
+    model_experiment: ModelExperiment | None = None
     # Whom the turn is attributed to, as preparing it found.
     sender: RunSender | None = None
 

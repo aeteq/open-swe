@@ -584,7 +584,7 @@ async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
     catalog.sandbox.sandbox_id = "recorded-box"
     tag = "00000000-0000-0000-0000-000000000001"
     catalog.sandbox.create.extra_fields = {
-        "preserve_memory_on_stop": True,
+        "preserve_memory_on_stop": False,
         "tag_value_ids": [tag],
         "proxy_config": {"rules": []},
         "run_config": {"user": "agent", "env_vars": {"LANG": "C.UTF-8"}},
@@ -607,7 +607,8 @@ async def test_each_run_on_the_shared_graph_works_in_its_own_threads_sandbox(
     create = mda_runtime._sandbox_create_kwargs(resolved["thread-2"])
     assert not [key for key in create if key.startswith("_openswe_") or key == "existing_sandbox"]
     # The create fields go as create_sandbox arguments; the catalog's proxy config wins.
-    assert create["preserve_memory_on_stop"] is True
+    # One turned off goes as off: left out, the sandbox would take its snapshot's setting.
+    assert create["preserve_memory_on_stop"] is False
     assert create["tag_value_ids"] == [tag]
     assert create["proxy_config"] == _PROXY_CONFIG
     assert create["run_config"] == {
@@ -1457,7 +1458,7 @@ async def test_a_runs_proxy_probe_retries_a_fresh_sandbox_connection_close_but_n
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
-async def test_finished_runs_release_their_tools_and_interpreters(
+def test_finished_runs_release_their_tools_and_interpreters(
     monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, code_mode: bool
 ) -> None:
     runs: list[weakref.ReferenceType[Run]] = []
@@ -1484,9 +1485,10 @@ async def test_finished_runs_release_their_tools_and_interpreters(
         }
     )
     store = InMemoryStore()
-    for index in range(5):
-        await _run(store, f"gc-{index}", _context("agent", f"token-{index}", catalog))
-    await asyncio.sleep(0)
+    with asyncio.Runner() as runner:
+        for index in range(5):
+            context = _context("agent", f"token-{index}", catalog)
+            runner.run(_run(store, f"gc-{index}", context))
     gc.collect()
 
     assert runs and all(run() is None for run in runs)
@@ -1498,6 +1500,84 @@ async def test_finished_runs_release_their_tools_and_interpreters(
     )
     assert not _live_interpreters(interpreter)
     assert not interpreter._ptc_tools_by_slot
+
+
+async def _thrown_from_code(
+    monkeypatch: pytest.MonkeyPatch, guesses: list[str], catalog: Catalog
+) -> dict[str, str]:
+    """What the agent read back from each script that called ``tools.<guess>``."""
+    seen: list[BaseMessage] = []
+    generate = GenericFakeChatModel._agenerate
+
+    async def answering(
+        model: GenericFakeChatModel,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: object,
+    ) -> ChatResult:
+        seen[:] = messages
+        return await generate(model, messages, stop, run_manager)
+
+    monkeypatch.setattr(GenericFakeChatModel, "_agenerate", answering)
+    replies = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(name="eval", args={"code": f"await tools.{guess}({{}})"}, id=guess)
+            ],
+        )
+        for guess in guesses
+    ]
+    replies.append(AIMessage(content="done"))
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter(replies)))
+
+    await _run(InMemoryStore(), "direct-names", _context("agent", "token", catalog))
+
+    return {m.tool_call_id: m.text for m in seen if isinstance(m, ToolMessage)}
+
+
+@pytest.mark.usefixtures("backend_calls")
+async def test_code_mode_names_the_direct_tool_a_script_called(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script that calls a tool the agent is offered as its own tool call is told to
+    call it directly: the graph's ``search_tools``, or the run's own ``reply``, which has
+    no code name, as ``slack_reply`` has none. A name that is no tool keeps the search
+    hint."""
+    catalog = _catalog("reply", "grant").model_copy(update={"search_tools": True})
+
+    thrown = await _thrown_from_code(
+        monkeypatch, ["searchTools", "search_tools", "reply", "notOne", "eval"], catalog
+    )
+
+    for guess, direct in (
+        ("searchTools", "search_tools"),
+        ("search_tools", "search_tools"),
+        ("reply", "reply"),
+    ):
+        assert f"{guess} cannot be called from code" in thrown[guess]
+        assert f"call {direct} directly" in thrown[guess]
+    for guess in ("notOne", "eval"):
+        assert f"{guess} is not one of this run's tools" in thrown[guess]
+        assert "directly" not in thrown[guess]
+
+
+@pytest.mark.usefixtures("backend_calls")
+async def test_code_mode_never_names_a_tool_the_planned_call_hides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool the planned model call hides is not offered this turn, so a script that
+    calls it is not told to call it directly."""
+    catalog = _catalog("reply", "grant").model_copy(
+        update={"search_tools": True, "loop": LoopRules(hidden_tools=["search_tools", "reply"])}
+    )
+
+    thrown = await _thrown_from_code(monkeypatch, ["searchTools", "reply"], catalog)
+
+    for guess in ("searchTools", "reply"):
+        assert f"{guess} is not one of this run's tools" in thrown[guess]
+        assert "directly" not in thrown[guess]
 
 
 async def test_code_mode_calls_tools_its_catalog_leaves_out(
@@ -1999,6 +2079,8 @@ async def test_a_failed_code_run_leaves_its_code_tools_with_the_run(
 async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prompt(
     monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
 ) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
     prompts: list[str] = []
     systems: list[str] = []
     rendered: list[list[str]] = []
@@ -2017,15 +2099,12 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
         systems.append(
             "\n".join(message.text for message in messages if isinstance(message, SystemMessage))
         )
-        prompts.append(
-            next(
-                message.text
-                for message in reversed(messages)
-                if isinstance(message, HumanMessage)
-                and isinstance(message.id, str)
-                and message.id.startswith("code-tools:")
-            )
-        )
+        [reference] = [
+            message
+            for message in messages
+            if isinstance(message, HumanMessage) and (message.id or "").startswith("code-tools:")
+        ]
+        prompts.append(reference.text)
         interpreter = next(
             middleware
             for middleware in agent._parts("agent").middleware
@@ -2043,6 +2122,16 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
         assert message.text == prompts[-1]
         state["messages"] = [*messages, message]
         assert await interpreter.listing_before_model(state) is None
+        summary = HumanMessage("Earlier", additional_kwargs={"lc_source": "summarization"})
+        kept = HumanMessage("Continue", id="run-guidance:other")
+        stale = interpreter._listing_message("Old tools").model_copy(
+            update={"id": "run-guidance:old"}
+        )
+        compacted = interpreter._model_messages([summary, kept, stale], reference.text)
+        resumed = interpreter._model_messages([summary, kept, stale, message], reference.text)
+        assert interpreter._model_messages([summary, kept, stale, message], "") == [summary, kept]
+        assert [item.text for item in compacted] == [summary.text, reference.text, kept.text]
+        assert [item.text for item in resumed] == [item.text for item in compacted]
         if len(prompts) % 2:
             run = current_run()
             run.adopted = run.catalog.model_copy(
@@ -2067,12 +2156,17 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
         ),
     )
     store = InMemoryStore()
-    for parameter in ("first_parameter", "second_parameter"):
-        catalog = _catalog("lookup", "grant").model_copy(
+    checkpointer = InMemorySaver()
+    config = _thread("code-tools-follow-up")
+    for name, parameter in (
+        ("page_review_list_findings", "first_parameter"),
+        ("lookup", "second_parameter"),
+    ):
+        catalog = _catalog(name, "grant").model_copy(
             update={
                 "operations": [
                     ToolSpec(
-                        name="lookup",
+                        name=name,
                         description=f"Uses {parameter}",
                         parameters={
                             "type": "object",
@@ -2082,11 +2176,34 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
                         grant="grant",
                     )
                 ],
-                "code_only": ["lookup"],
+                "code_only": [name],
             }
         )
-        await _run(store, parameter, _context("agent", parameter, catalog))
+        context = _context("agent", parameter, catalog)
+        graph = (
+            await compile_managed_agent_async(
+                agent.agent,
+                config,
+                runtime=_ExecutionRuntime(
+                    access_context="threads.create_run", store=store, context=context
+                ),
+                report_telemetry=False,
+                async_subagent_graphs=_WORKERS,
+            )
+        ).copy(update={"checkpointer": checkpointer})
+        run_config = _thread("code-tools-follow-up")
+        run_config["configurable"] = {**run_config.get("configurable", {}), **context}
+        result = await graph.ainvoke(
+            {"messages": [("user", parameter)]},
+            run_config,
+            context=context,  # ty: ignore[invalid-argument-type]
+        )
+        assert any(
+            "tools.pageReviewListFindings(" in message.text for message in result["messages"]
+        )
 
+    assert "tools.pageReviewListFindings(" in prompts[0]
+    assert all("tools.pageReviewListFindings(" not in text for text in prompts[2:])
     assert len(prompts) == 4
     assert "Updated Uses first_parameter" in prompts[1]
     assert "Updated Uses second_parameter" in prompts[3]
@@ -2101,8 +2218,20 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
     ]
 
 
+@pytest.mark.parametrize(
+    "search_from_code",
+    [
+        # The code arm calls `search_tools` from code alone.
+        {"code_only": ["get_thread", "manage_feature_flags", "search_tools"]},
+        # The default mix offers it to the model and to code alike.
+        {"code_only": ["get_thread", "manage_feature_flags"], "also_from_code": ["search_tools"]},
+    ],
+)
 async def test_rare_code_tools_are_listed_by_purpose_and_search_gives_their_schema(
-    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, kept_tools: KeptTools
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    kept_tools: KeptTools,
+    search_from_code: dict[str, list[str]],
 ) -> None:
     """A rare tool is listed by what it does alone; searching its code name returns its schema."""
     monkeypatch.setattr(search_tools, "_read", OrderedDict())
@@ -2155,7 +2284,7 @@ async def test_rare_code_tools_are_listed_by_purpose_and_search_gives_their_sche
     catalog = _catalog("lookup", "grant").model_copy(
         update={
             "operations": [rare, common],
-            "code_only": ["get_thread", "manage_feature_flags", "search_tools"],
+            **search_from_code,
             "search_tools": True,
             "tool_set": "brief-listing",
         }
@@ -2905,8 +3034,8 @@ async def test_the_coding_agent_and_a_review_that_asks_browse_but_never_hand_the
     assert not {name for name in offered["reviewer"] if name.startswith("browser_")}
     assert instructed == {"agent": True, "capturing": True, "offering": True, "reviewer": False}
     assert refused == {"offering"}
-    assert "session_handle" in offered["capturing"]["browser_run"].args
-    assert "session_handle" not in offered["agent"]["browser_run"].args
+    for run in ("agent", "capturing"):
+        assert "session_handle" in offered[run]["browser_run"].args
     browsed = mda_browser._browser_name("thread:browsed")
     captured = mda_browser._browser_name("thread:captured")
     assert sorted(browsers) == sorted(
@@ -3038,7 +3167,9 @@ async def test_the_coding_agents_browser_refuses_the_sites_it_reaches_through_it
     [
         ("https://smith.langchain.com/o/1/projects?token=s3cret", "smith.langchain.com"),
         ("https://eu.smith.langchain.com/o/1", "eu.smith.langchain.com"),
-        ("https://pr-123-fe.review.smith.langchain.com/", "pr-123-fe.review.smith.langchain.com"),
+        # The agent signs in to LangSmith's dev site and pull request previews.
+        ("https://dev.smith.langchain.com/o/1", None),
+        ("https://pr-123-fe.review.smith.langchain.com/", None),
         ("https://robin.langchain.dev/agents/thread-1", "robin.langchain.dev"),
         ("https://preview.robin.langchain.dev/", "preview.robin.langchain.dev"),
         ("https://openswe.langchain.dev/agents/1", "openswe.langchain.dev"),
@@ -3072,10 +3203,18 @@ def test_the_coding_agents_browser_blocks_only_the_listed_sites_and_their_subdom
     assert AgentBrowserMiddleware._blocked(url) == blocked
 
 
-async def test_a_review_installs_sign_in_sessions_only_for_its_own_domains(
-    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, browsers: Browsers
+@pytest.mark.parametrize(
+    ("graph", "browser"),
+    [("reviewer", BrowserSpec(session_domains=["review.smith.langchain.com"])), ("agent", None)],
+)
+async def test_a_browser_installs_sign_in_sessions_only_for_its_own_domains(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_calls: BackendCalls,
+    browsers: Browsers,
+    graph: str,
+    browser: BrowserSpec | None,
 ) -> None:
-    """A preview page can ask a review to sign in elsewhere; its browser refuses the session."""
+    """A page can ask the browser to sign in to production; it refuses the session."""
     from rt.session_handoff import _HELD
 
     answers: list[str] = []
@@ -3105,12 +3244,11 @@ async def test_a_review_installs_sign_in_sessions_only_for_its_own_domains(
     monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
     monkeypatch.setattr(agent, "_DEFAULT_MODEL", _calling())
     monkeypatch.setattr(mda_browser, "_open", no_browser)
-    review_browser = BrowserSpec(session_domains=["review.smith.langchain.com"])
-    catalog = _catalog("lookup", "grant").model_copy(update={"browser": review_browser})
+    catalog = _catalog("lookup", "grant").model_copy(update={"browser": browser})
 
-    await _run(InMemoryStore(), "signed", _context("reviewer", "signing", catalog))
+    await _run(InMemoryStore(), "signed", _context(graph, "signing", catalog))
 
-    assert any("signs in only to its base and preview" in answer for answer in answers)
+    assert "This browser does not sign in to smith.langchain.com." in answers
 
 
 @pytest.mark.parametrize("empty_window", [False, True])

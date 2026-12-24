@@ -125,8 +125,14 @@ class _Runtimes:
         self.mda = _Threads()
         self.mda_runtime = mda_runtime
 
-    def runs_on(self, runtime: Runtime) -> _Threads:
+    def runs_on(self, runtime: Runtime, _metadata: object) -> _Threads:
         return self.mda if runtime == "mda" else self.local
+
+    def mda_runtime_for(self, _metadata: object) -> runtimes.MdaRuntime:
+        return self.mda_runtime
+
+    def mda_for(self, _metadata: object) -> _Threads:
+        return self.mda
 
 
 class _Harness:
@@ -157,7 +163,7 @@ class _Harness:
                 headers={"content-location": f"/threads/{THREAD}/runs/remote-run"},
             )
 
-        mda_runtime = runtimes.MdaRuntime("http://mda.test")
+        mda_runtime = runtimes.MdaRuntime("http://mda.test", sandbox=False)
         monkeypatch.setattr(
             runtimes.MdaRuntime,
             "http",
@@ -1082,8 +1088,10 @@ async def test_stopping_every_run_on_a_channel_thread_acts_as_its_conversation(
         "POST", "/runs/cancel", {"thread_id": THREAD, "run_ids": ["run-1"]}
     )
 
-    assert status == 200
-    assert [forwarded for forwarded, _ in harness.forwarded] == ["/runs/cancel"]
+    assert status == 204
+    assert [forwarded for forwarded, _ in harness.forwarded] == [
+        f"/threads/{THREAD}/runs/run-1/cancel"
+    ]
     assert harness.acted_as == [AS_THE_CONVERSATION]
 
 
@@ -1487,3 +1495,27 @@ async def test_the_backend_still_starts_pr_feedback_on_a_pr_thread_it_owns(
         f"/threads/{pr_thread}/runs"
     ]
     react.assert_awaited_once()
+
+
+def test_start_request_message_id_skips_trailing_system_reminder() -> None:
+    from openswe.input_messages import build_input_messages
+    from openswe.utils.dashboard_handoff import DictationMetadata, dashboard_input_context
+
+    messages = build_input_messages(
+        "Use staging",
+        dashboard_input_context(
+            "user:u1",
+            None,
+            dictation=DictationMetadata(duration_ms=2_100, peaks="10,40,80", ipa="/tɛst/"),
+        ),
+    )
+    messages[-1]["id"] = "human-msg-1"
+    messages.append(
+        build_input_messages(
+            "Call record_dictation_transcript first.",
+            {"sender_id": "system:reminder", "surface": "automation", "kind": "system"},
+            injected_dynamic_context_hashes={"system:reminder"},
+        )[0]
+    )
+    request = StartRequest(input={"messages": messages})
+    assert request.message_id == "human-msg-1"

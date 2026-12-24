@@ -1522,10 +1522,18 @@ def native_snapshot(
     age: int = 90,
     built: int | None = None,
     stale: int | None = None,
+    stacks: tuple[tuple[int, ...], ...] = (),
 ) -> NativeQueueSnapshot:
     from tests.merge_queue.test_queue_controller import native_response
 
     response = native_response(numbers, main)
+    pulls = {
+        entry["pullRequest"]["number"]: entry["pullRequest"]
+        for entry in response["mergeQueue"]["entries"]["nodes"]
+    }
+    for stack in stacks:
+        for number in stack:
+            pulls[number]["stack"] = {"number": 1000 + stack[0], "baseRefName": "main"}
     for position, entry in enumerate(response["mergeQueue"]["entries"]["nodes"]):
         entry["enqueuedAt"] = (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
         if built is not None and position >= built:
@@ -1892,6 +1900,75 @@ async def test_native_partial_batches_obey_collection_without_expiring_backlog(
         native_snapshot((1,), age=age), 600, lease, policy=policy, trust="trusted-policy"
     )
     assert (work is not None) == selected
+
+
+@pytest.mark.parametrize(
+    ("numbers", "stacks", "built", "age", "expected"),
+    [
+        ((1, 2, 3, 4), (), None, 90, [1, 2, 3]),
+        ((1, 2, 3, 4), ((2, 3),), None, 90, [1, 2, 3]),
+        ((1, 2, 3, 4), ((3, 4),), None, 90, [1, 2]),
+        ((1, 2, 3, 4), ((3, 4),), 3, 90, [1, 2]),
+        ((1, 2, 3, 4), ((1, 2, 3, 4),), None, 90, [1, 2, 3, 4]),
+        ((1, 2), ((1, 2),), None, 90, [1, 2]),
+        ((1, 2), ((1, 2),), 1, 200, None),
+        ((1, 2, 3, 4, 5), ((2, 3, 4, 5),), None, 90, [1]),
+        ((1, 2, 3, 4, 5), ((1, 2, 3, 4, 5),), 4, 200, None),
+    ],
+)
+async def test_native_batch_never_ends_partway_through_a_queued_stack(
+    queue, numbers, stacks, built, age, expected
+):
+    policy, lease, _ = await enable_native_validation(queue)
+    snapshot = native_snapshot(numbers, age=age, built=built, stacks=stacks)
+    work = await queue.prepare_native_validation(
+        snapshot, 600, lease, policy=policy, trust="trusted-policy"
+    )
+    if expected is None:
+        assert work is None
+        return
+    assert work is not None
+    selection = NativeSelection.model_validate(work.batch.candidate)
+    assert [entry.pull.number for entry in selection.entries] == expected
+    assert work.request.candidate_sha == list(snapshot.candidates)[len(expected) - 1]
+
+
+async def test_native_batch_is_replaced_once_a_stack_continues_behind_it(queue):
+    policy, lease, _ = await enable_native_validation(queue)
+    work = await queue.prepare_native_validation(
+        native_snapshot((1, 2, 3, 4)), 600, lease, policy=policy, trust="trusted-policy"
+    )
+    assert work is not None
+    stacked = native_snapshot((1, 2, 3, 4), stacks=((3, 4),))
+    for _ in range(2):
+        replaced = await queue.prepare_native_validation(
+            stacked, 600, lease, policy=policy, trust="trusted-policy"
+        )
+    assert (await queue.history(work.batch.id)).batch.state == "invalidated"
+    assert replaced is not None
+    selection = NativeSelection.model_validate(replaced.batch.candidate)
+    assert [entry.pull.number for entry in selection.entries] == [1, 2]
+    kept = await queue.prepare_native_validation(
+        stacked, 600, lease, policy=policy, trust="trusted-policy"
+    )
+    assert kept is not None and kept.batch.id == replaced.batch.id
+
+
+@pytest.mark.parametrize(
+    ("numbers", "stacks", "cap", "expected"),
+    [
+        ((1, 2, 3, 4), (), 3, [1, 2]),
+        ((1, 2, 3, 4), (), 1, [1]),
+        ((1, 2, 3, 4), ((2, 3),), 3, [1]),
+        ((1, 2, 3), ((1, 2),), 3, [1, 2]),
+        ((1, 2, 3), ((1, 2),), 1, None),
+        ((1, 2), ((1, 2),), 3, None),
+    ],
+)
+def test_native_split_never_ends_partway_through_a_queued_stack(numbers, stacks, cap, expected):
+    snapshot = native_snapshot(numbers, stacks=stacks)
+    half = NativeSelection(entries=snapshot.buildable).split(snapshot, cap)
+    assert (half and [entry.pull.number for entry in half.entries]) == expected
 
 
 @pytest.mark.parametrize(
@@ -3659,7 +3736,7 @@ class TestNativeRecovery:
             "review_threads_changed",
             "head_changed_during_checks",
             "tail_rebuilt_during_checks",
-            "tail_arrival_during_checks",
+            "tail_arrival_before_deferral",
             "lost_response",
             "publication_timeout",
             "rejected",
@@ -3730,13 +3807,14 @@ class TestNativeRecovery:
             tail = data["queue"]["entries"]["nodes"][-1]
             tail.update(state="QUEUED", base_sha=None, head_sha=None, parents=(), parent_count=0)
             current = NativeQueueSnapshot.model_validate(data)
-        elif outcome == "tail_arrival_during_checks":
+        elif outcome == "tail_arrival_before_deferral":
             data = snapshot.model_dump()
             arrival = native_snapshot((1, 2, 3, 4, 5, 6, 7)).model_dump()
             entries = data["queue"]["entries"]
             entries["nodes"] += (arrival["queue"]["entries"]["nodes"][-1],)
             entries["total_count"] += 1
             current = NativeQueueSnapshot.model_validate(data)
+            after = native_snapshot((1, 3, 4, 5, 6, 7), main=snapshot.main_sha)
         if outcome == "advanced_before":
             current = native_snapshot((1, 2, 3, 4, 5, 6), main="d" * 40)
         repo.native_queue = AsyncMock(
@@ -3830,7 +3908,7 @@ class TestNativeRecovery:
             return
 
         observed = snapshot
-        if outcome in {"advanced_before", "tail_arrival_during_checks"}:
+        if outcome == "advanced_before":
             assert await runner._recover(queue, repo, snapshot, lease)
             assert (await queue.history(work.batch.id)).decisions[0].plan["status"] == "pending"
             assert not (await queue.snapshot(limit=1))[0]
@@ -4065,6 +4143,8 @@ class TestNativeRecovery:
             assert status == "applied"
             runner.config = Mock(
                 spec=QueueConfiguration,
+                repository=work.request.repository,
+                mode="native",
                 native_trust="trusted-policy",
                 policy=policy,
                 sync_workflow_policy=False,
@@ -4469,7 +4549,7 @@ async def test_operator_controls_preserve_active_batch_and_reject_stale_changes(
         "stale_head",
     ],
 )
-async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
+async def test_conflict_job_retries_contention_and_respects_pause(queue, state, monkeypatch):
     from openswe.jobs import queue as jobs
     from tests.merge_queue.test_queue_controller import native_response
 
@@ -4531,21 +4611,24 @@ async def test_conflict_job_retries_contention_and_respects_pause(queue, state):
     await worker._schedule_conflict(queue, snapshot, lease)
     assert (await jobs.get(key)).payload == job.payload
     assert (await jobs.get(key)).due_at == job.due_at
-    with pytest.raises(LeaseLost):
-        await worker.reconcile(payload)
+    monkeypatch.setattr("openswe.merge_queue.native._LEASE_POLL_SECONDS", 0.01)
+    if reason == "conflict":
+        gateway.remove_conflict.side_effect = [TimeoutError, ConflictRemovalResult(removed=None)]
+    waiting = asyncio.create_task(worker.reconcile(payload))
+    await asyncio.sleep(0.2)
+    assert not waiting.done()
     gateway.remove_conflict.assert_not_called()
     await queue.release(lease)
     if reason == "conflict":
-        gateway.remove_conflict.side_effect = [TimeoutError, ConflictRemovalResult(removed=None)]
         with pytest.raises(TimeoutError):
-            await worker.reconcile(payload)
+            await waiting
         await queue.set_paused(True, actor=operator.id)
         retry = QueueJob.model_validate((await jobs.get(key)).payload)
         assert retry.enqueue_event_id == "exact-enqueue"
         await worker.reconcile(retry)
         assert gateway.remove_conflict.call_args.args[0].receipt_only
         return
-    await worker.reconcile(payload)
+    await waiting
     gateway.remove_conflict.assert_awaited_once_with(payload.conflict)
     await queue.set_paused(True, actor=operator.id)
     await worker.reconcile(payload)

@@ -55,6 +55,7 @@ _TOOL_MODULES = {
     "read_settings": ".settings",
     "patch_settings": ".settings",
     "read_usage": ".usage",
+    "record_dictation_transcript": ".record_dictation_transcript",
     "record_human_input": ".record_human_input",
     "report_platform_issue": ".report_platform_issue",
     "upload_session": ".upload_session",
@@ -157,6 +158,7 @@ __all__ = [
     "read_settings",
     "patch_settings",
     "read_usage",
+    "record_dictation_transcript",
     "record_human_input",
     "report_platform_issue",
     "upload_session",
@@ -293,6 +295,7 @@ if TYPE_CHECKING:
     from openswe.tools.read_only_sql import read_only_sql
     from openswe.tools.read_user_settings import read_user_settings
     from openswe.tools.recheck_pr_approval import recheck_pr_approval
+    from openswe.tools.record_dictation_transcript import record_dictation_transcript
     from openswe.tools.record_human_input import record_human_input
     from openswe.tools.repair_data import execute_database_sql, write_database_rows
     from openswe.tools.reply_to_finding_thread import reply_to_finding_thread

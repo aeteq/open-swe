@@ -28,6 +28,7 @@ from openswe.merge_queue.dispatch import (
 from openswe.merge_queue.models import Batch, Lease
 from openswe.merge_queue.runtime import JOB_KIND, ConflictSource, QueueJob
 from openswe.merge_queue.store import (
+    NATIVE_BUILD_GRACE,
     LeaseLost,
     MergeQueue,
     NativeSelection,
@@ -44,6 +45,7 @@ from openswe.merge_queue.validation_contract import WORKFLOW
 logger = logging.getLogger(__name__)
 _SQUASH_WARMUP_SECONDS = 60
 _RECONCILE_LEASE = timedelta(seconds=60)
+_LEASE_POLL_SECONDS = 1.0
 
 
 class NativeRules(BaseModel):
@@ -539,7 +541,6 @@ class NativeQueueRuntime:
             policy = QueuePolicy.model_validate(history.batch.policy["policy"])
             if await self._timeout(repo, policy) != history.batch.policy.get("timeout_seconds"):
                 raise ValueError("Native queue deadline changed")
-            await decision.check_dependencies(repo, snapshot)
             attempt = next(
                 attempt
                 for attempt in history.attempts
@@ -569,7 +570,7 @@ class NativeQueueRuntime:
                 or current.repository != snapshot.repository
                 or current.branch != snapshot.branch
             ):
-                raise ValueError("Queue identity changed during dependency checks")
+                raise ValueError("Queue identity changed before deferral")
             if current.main_sha != snapshot.main_sha:
                 logger.info(
                     "Main advanced during deferral checks", extra={"queue_id": str(queue.id)}
@@ -577,26 +578,7 @@ class NativeQueueRuntime:
                 return True
             cutoff = snapshot.buildable[len(candidate.members) - 1].position
             if self._deferral_prefix(current, cutoff) != self._deferral_prefix(snapshot, cutoff):
-                raise ValueError(
-                    "Queue prefix changed during dependency checks; operator review required"
-                )
-            targets = {member.entry_id for member in await decision.proposal.targets()}
-            checked_heads = {
-                entry.pull.head_sha
-                for entry in snapshot.queue.entries.nodes
-                if entry.id not in targets
-            }
-            unchecked_heads = {
-                entry.pull.head_sha
-                for entry in current.queue.entries.nodes
-                if entry.id not in targets
-            } - checked_heads
-            if unchecked_heads:
-                logger.info(
-                    "New PR heads need deferral dependency checks",
-                    extra={"queue_id": str(queue.id), "unchecked_heads": len(unchecked_heads)},
-                )
-                return True
+                raise ValueError("Queue prefix changed before deferral; operator review required")
             await queue.renew(lease, timedelta(seconds=60))
             await queue.start_native_deferral(decision, current, lease)
             member = decision.proposal.member
@@ -729,6 +711,15 @@ class NativeQueueRuntime:
                 reason = "unresolved_threads"
             else:
                 continue
+            # GitHub can mark a just-queued stack PR unmergeable before it builds, and removing
+            # one ejects the PRs stacked above it, so its removal waits out the build grace.
+            due = (
+                max(now, entry.enqueued_at + NATIVE_BUILD_GRACE)
+                if reason == "unmergeable" and pull.stack_number is not None
+                else now
+                if reason in {"conflict", "unmergeable"}
+                else now + timedelta(minutes=1)
+            )
             request = ConflictRemoval(
                 repository_id=snapshot.repository_id,
                 entry_id=entry.id,
@@ -740,6 +731,7 @@ class NativeQueueRuntime:
                 reason=reason,
                 candidate_sha=entry.head_sha if reason == "unproven_squash" else None,
             )
+            _, predecessors = self._conflict_context(snapshot, request)
             key = (
                 f"merge-queue-{reason}:{queue.id}:{entry.id}:{pull.head_sha}:{entry.head_sha}"
                 if reason == "unproven_squash"
@@ -755,10 +747,9 @@ class NativeQueueRuntime:
                         routing_id=queue.bound_routing_id,
                         conflict=request,
                         enqueue_event_id=pull.enqueue_event_id,
+                        queue_predecessors=predecessors,
                     ).model_dump(mode="json"),
-                    due_at=now
-                    if reason in {"conflict", "unmergeable"}
-                    else now + timedelta(minutes=1),
+                    due_at=due,
                     key=key,
                     replace=False,
                 )
@@ -787,11 +778,11 @@ class NativeQueueRuntime:
             )
 
     @staticmethod
-    def _conflict_source(
+    def _conflict_context(
         snapshot: NativeQueueSnapshot, request: ConflictRemoval
-    ) -> ConflictSource | None:
+    ) -> tuple[ConflictSource | None, tuple[int, ...]]:
         if request.reason not in {"conflict", "unmergeable"} or snapshot.queue is None:
-            return None
+            return None, ()
         entries = snapshot.queue.entries.nodes
         for entry in entries:
             pull = entry.pull
@@ -806,30 +797,36 @@ class NativeQueueRuntime:
             ):
                 continue
             if pull.mergeable == "CONFLICTING":
-                return "main"
+                return "main", ()
+            earlier = tuple(prior for prior in entries if prior.position < entry.position)
             if (
                 entry.state == "UNMERGEABLE"
                 and pull.mergeable == "MERGEABLE"
-                and any(
-                    prior.position < entry.position
-                    and prior.head_sha
-                    and prior.state != "UNMERGEABLE"
-                    for prior in entries
-                )
+                and any(prior.head_sha and prior.state != "UNMERGEABLE" for prior in earlier)
             ):
-                return "queue"
-        return None
+                return "queue", tuple(prior.pull.number for prior in earlier)
+        return None, ()
 
     async def _reconcile(self, queue: MergeQueue, repo: RepoClient, payload: QueueJob) -> None:
         warmup = payload.conflict is None
         ttl = timedelta(seconds=_SQUASH_WARMUP_SECONDS + 15) if warmup else _RECONCILE_LEASE
         lease = await queue.claim(uuid7(), ttl, config=self.config)
+        # Reconcile passes hold the lease almost continuously, so a removal waits for a gap
+        # instead of spending its few backoff attempts before it expires.
+        while (
+            lease is None
+            and payload.conflict is not None
+            and datetime.now(UTC) < payload.conflict.expires_at
+        ):
+            await asyncio.sleep(_LEASE_POLL_SECONDS)
+            lease = await queue.claim(uuid7(), ttl, config=self.config)
         if lease is None:
             if payload.conflict is not None or payload.retry_on_busy:
                 raise LeaseLost("Queue work is waiting for the queue lease")
             return
         result: ConflictRemovalResult | None = None
         conflict_source: ConflictSource | None = None
+        predecessors: tuple[int, ...] = ()
         recovery = None
         try:
             if warmup:
@@ -854,7 +851,17 @@ class NativeQueueRuntime:
                         )
                         if snapshot.repository_id != self.repository_id:
                             raise ValueError("Native queue repository identity changed")
-                        conflict_source = self._conflict_source(snapshot, payload.conflict)
+                        conflict_source, predecessors = self._conflict_context(
+                            snapshot, payload.conflict
+                        )
+                        if payload.queue_predecessors and (
+                            snapshot.queue is None
+                            or not any(
+                                entry.id == payload.conflict.entry_id
+                                for entry in snapshot.queue.entries.nodes
+                            )
+                        ):
+                            conflict_source, predecessors = "queue", payload.queue_predecessors
                     request = payload.conflict.model_copy(
                         update={
                             "receipt_only": queue.paused
@@ -945,4 +952,5 @@ class NativeQueueRuntime:
                         result,
                         enqueue_event_id=payload.enqueue_event_id,
                         conflict_source=conflict_source,
+                        queue_predecessors=predecessors,
                     )

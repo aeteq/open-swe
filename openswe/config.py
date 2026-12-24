@@ -210,6 +210,19 @@ ENV.var(
     secret=True,
 )
 ENV.var(
+    "MDA_POORWILL_RUNTIME_URL",
+    "A second deployment of the same MDA app (mda/), a sandbox deployment on poorwill, in "
+    "the same workspace and with the same MDA_SERVICE_SECRET. Set: a person who turns on "
+    "poorwill_runtime in their dashboard preferences gets their new dashboard threads "
+    "there, and each such thread stays on it; every other thread stays on MDA_RUNTIME_URL.",
+)
+ENV.var(
+    "MDA_POORWILL_RUNTIME_API_KEY",
+    "LangSmith key the backend uses to call MDA_POORWILL_RUNTIME_URL; defaults to "
+    "MDA_RUNTIME_API_KEY, then LANGSMITH_API_KEY.",
+    secret=True,
+)
+ENV.var(
     "MDA_WORKSPACE_ID",
     "LangSmith workspace of the deployment at MDA_RUNTIME_URL (its LANGSMITH_WORKSPACE_ID, or "
     "else its LANGSMITH_TENANT_ID), which its channels resolve people's Agent Auth principals "
@@ -231,12 +244,34 @@ ENV.var(
     "overridden organization skills repository as read-only outside production.",
 )
 ENV.var(
+    "ROBIN_MEMORY_HUB_REPO",
+    "Context Hub repository of the deployment at MDA_RUNTIME_URL, which keeps Robin's shared "
+    "memory under memories/agent/ (the deployment's name, such as open-swe-mda-prod), in "
+    "MDA_WORKSPACE_ID, read and written with MDA_RUNTIME_API_KEY. Unset: memory maintenance "
+    "does nothing.",
+)
+ENV.var(
+    "ROBIN_MEMORY_MAINTENANCE",
+    "What the daily memory maintenance job does with Robin's shared /memories/agent/ files "
+    "in ROBIN_MEMORY_HUB_REPO: `off` (the default) nothing, `propose` reports validated changes "
+    "without saving, `edit` commits them.",
+)
+ENV.var(
     "MDA_DEPLOYMENT_ID",
     "LangSmith deployment id of the deployment at MDA_RUNTIME_URL (its "
     "LANGSMITH_HOST_PROJECT_ID, shown as Deployment ID in the Deploy MDA workflow summary). "
     "Set: the backend reads the Slack bot token MDA's Slack channel keeps in Agent Auth "
     "(mda/slack-bot-token) in "
     "MDA_WORKSPACE_ID, with MDA_RUNTIME_API_KEY. Unset: it reads SLACK_BOT_TOKEN.",
+)
+ENV.var(
+    "OPEN_SWE_SLACK_TRANSPORT",
+    "How the Slack app's events reach the MDA deployment at MDA_DEPLOYMENT_ID, as its own "
+    "OPEN_SWE_SLACK_TRANSPORT says: trigger_server (the default), where the Slack channel keeps "
+    "the bot token as mda/slack-bot-token, or channel_service, where Agent Auth keeps it on the "
+    "deployment's Slack app installation, which only the deployment reads, and the backend "
+    "reads SLACK_BOT_TOKEN.",
+    validate=lambda var: var.get("trigger_server") in {"trigger_server", "channel_service"},
 )
 ENV.var(
     "MDA_LANGSMITH_PROJECT",
@@ -269,9 +304,10 @@ ENV.var(
 )
 ENV.var(
     "TOOL_MODE_EXPERIMENT",
-    "Whether new human-started agent threads split 50/50 between calling tools from code "
-    "(`eval`) and calling them directly, tagged `tool_mode` on their traces. Defaults to true; "
-    "false leaves new threads on the default tool interface. Threads already split keep theirs.",
+    "Whether new human-started agent threads split 50/50 between the default tool interface "
+    "and calling every tool directly, with no `eval`, tagged `tool_mode` on their traces. "
+    "Defaults to true; false leaves new threads on the default tool interface. Threads already "
+    "split keep theirs.",
     default="true",
 )
 ENV.var(
@@ -303,8 +339,10 @@ ENV.var(
 )
 ENV.var(
     "LANGCHAIN_API_KEY",
-    "Legacy SDK alias.",
-    deprecated="Robin reads LANGSMITH_API_KEY; this legacy alias is ignored.",
+    "Legacy SDK alias; LangGraph Platform injects the deployment's own key here, which "
+    "ROBIN_AGENT_AUTH_API_KEY defaults to.",
+    deprecated="Robin reads LANGSMITH_API_KEY for the SDK; only ROBIN_AGENT_AUTH_API_KEY "
+    "falls back to this legacy alias.",
     replaced_by="LANGSMITH_API_KEY",
 )
 ENV.var(
@@ -534,6 +572,12 @@ ENV.var(
     secret=True,
 )
 ENV.var(
+    "LANGSMITH_DESKTOP_OAUTH_CLIENT_ID",
+    "Public LangSmith OAuth client (PKCE, no secret, loopback redirect) the desktop app signs in "
+    "to LangSmith with itself; LangSmith seeds `robin` for this in every database. Unset keeps "
+    "the desktop on Robin's own session.",
+)
+ENV.var(
     "LMT_KIT_ID",
     "LangSmith Managed Tools kit a private thread loads as the MCP connection lmt, called with "
     "its owner's LangSmith sign-in, alongside each MCP server the owner added for themselves. "
@@ -554,6 +598,24 @@ ENV.var(
     "LMT_TENANT_ID",
     "Optional LangSmith workspace to pin Managed Tools to. Unset uses the workspace each "
     "person chose when connecting LangSmith.",
+)
+ENV.var(
+    "ROBIN_AGENT_ACCESS_TOKENS",
+    "Name people to LangSmith with agent access tokens Agent Auth mints for this "
+    "deployment (ROBIN_AGENT_AUTH_API_KEY) instead of their stored LangSmith login. Needs a "
+    "deployment LangSmith lets act for the members of Robin's workspace. Off by default.",
+)
+ENV.var(
+    "ROBIN_AGENT_AUTH_API_KEY",
+    "This deployment's own LangSmith key, which Agent Auth takes as its proof when minting "
+    "agent access tokens. Defaults to the key LangGraph Platform injects as LANGCHAIN_API_KEY.",
+    aliases=("LANGCHAIN_API_KEY",),
+    secret=True,
+)
+ENV.var(
+    "LANGSMITH_AGENT_ACCESS_TOKEN_GATEWAY_AUDIENCE",
+    "Audience of the agent access tokens Robin sends the LLM Gateway: the gateway endpoint "
+    "Agent Auth issues them for. Defaults to LANGSMITH_GATEWAY_BASE_URL.",
 )
 ENV.var("RUN_COMPLETE_WEBHOOK_SECRET", "Token authenticating /webhooks/run-complete.", secret=True)
 ENV.var("COMPLETION_WEBHOOK_URL", "Where LangGraph posts run-completion webhooks.")
@@ -596,7 +658,7 @@ ENV.var("ANALYTICS_PR_MATURITY_DAYS", "PR cohort maturity period.", default="14"
 ENV.var("ANALYTICS_MIN_COHORT_SIZE", "Minimum aggregate cohort size.", default="5")
 ENV.var(
     "POSTGRES_SLOW_QUERY_MS",
-    "Log application queries at or above this duration in milliseconds; 0 disables.",
+    "Log application queries and write-capable transaction scopes at or above this duration in milliseconds; 0 disables.",
     default="1000",
 )
 ENV.var(
@@ -605,11 +667,22 @@ ENV.var(
     "0 pings every checkout.",
     default="5",
 )
-ENV.var("ANALYTICS_POOL_SIZE", "PostgreSQL connection pool size per process.", default="20")
+ENV.var("ANALYTICS_POOL_SIZE", "PostgreSQL connection pool size per process.", default="5")
 ENV.var(
-    "ANALYTICS_POOL_OVERFLOW", "PostgreSQL connections allowed beyond the pool size.", default="20"
+    "ANALYTICS_POOL_OVERFLOW", "PostgreSQL connections allowed beyond the pool size.", default="35"
 )
 ENV.var("ANALYTICS_POOL_TIMEOUT_SECONDS", "PostgreSQL pool checkout timeout.", default="5")
+ENV.var(
+    "POSTGRES_POOL_RECYCLE_SECONDS",
+    "Recycle pooled PostgreSQL connections after this many seconds so backends release RSS; "
+    "-1 disables.",
+    default="600",
+)
+ENV.var(
+    "POSTGRES_STATEMENT_CACHE_SIZE",
+    "Prepared statements cached per asyncpg connection; 0 disables.",
+    default="25",
+)
 ENV.var("ANALYTICS_HEALTH_TIMEOUT_SECONDS", "Analytics readiness timeout.", default="3")
 ENV.var("ANALYTICS_OUTBOX_MAX_ATTEMPTS", "Delivery attempts before dead-lettering.", default="10")
 ENV.var("ANALYTICS_RAW_EVENT_MONTHS", "Online raw-event retention.", default="25")

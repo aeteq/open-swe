@@ -2,22 +2,25 @@
 
 The agent offers a card in a private thread for the LMT services the owner asked to use
 and has not connected, or for a personal MCP server it proposes adding, which Robin
-registers only once the owner confirms it on the card. Each connect button opens Robin, which mints LMT's single-use consent
-link only for the card's owner, waits for that consent to finish, and queues one
+registers only once the owner confirms it on the card. Each connect button opens Robin's
+Connections page, which mints LMT's single-use consent link only for the card's owner, waits for that consent to finish, and queues one
 follow-up run once the card's services work. The job queue does the waiting, one long
 poll per job, so a restarted or replaced backend only delays the follow-up run.
 """
 
 import logging
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 from uuid import UUID
 
-from pydantic import BaseModel, Field, JsonValue
+from fastapi import HTTPException
+from pydantic import BaseModel, Field, JsonValue, PrivateAttr
 from sqlalchemy import ForeignKey, Text, select
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.orm import Mapped, mapped_column
 
+from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
+from openswe.dashboard.principal import LangSmithCaller
 from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.dispatch import dispatch_agent_run, follow_up_configurable
@@ -25,8 +28,10 @@ from openswe.event_claims import claim, release
 from openswe.input_messages import InputMessageContext, SystemIdentity
 from openswe.jobs import queue
 from openswe.jobs.queue import Job
+from openswe.mcp.choices import McpChoices
 from openswe.mcp.managed import (
     ConsentLink,
+    ConsentStatus,
     ManagedServer,
     ManagedToolsError,
     NewServer,
@@ -37,9 +42,11 @@ from openswe.slack.blocks import Block, actions, block_payload, button, context,
 from openswe.slack.channels import SlackChannel
 from openswe.slack.client import format_slack_web_link_footer, update_slack_message
 from openswe.source_context import SourceContext
+from openswe.threads.plan_api import fetch_thread_metadata
+from openswe.threads.summary import thread_is_owner
 from openswe.users.models import User
 from openswe.users.records import UnknownUser, user_id_for_login
-from openswe.utils.dashboard_links import dashboard_api_base_url, dashboard_thread_url
+from openswe.utils.dashboard_links import DashboardLinks, dashboard_thread_url
 from openswe.utils.json_types import thread_metadata
 from openswe.utils.thread_ops import langgraph_client
 
@@ -56,12 +63,24 @@ _CONTEXT: InputMessageContext = {
     "surface": "automation",
     "kind": "system",
 }
+_CHOICE_SENDER: SystemIdentity = {
+    "id": "system:mcp-choice",
+    "display_name": "MCP choice",
+    "platform": "open-swe",
+}
+_CHOICE_CONTEXT: InputMessageContext = {
+    "sender_id": _CHOICE_SENDER["id"],
+    "surface": "automation",
+    "kind": "system",
+}
 CONSENT_JOB = "managed_tools_consent"
 RESUME_JOB = "managed_tools_card_resume"
 # Consent links expire after ten minutes; stop waiting shortly after.
 _CONSENT_DEADLINE = timedelta(minutes=11)
 # LangSmith's long poll sometimes returns early; never ask it again sooner than this.
 _CONSENT_POLL_FLOOR = timedelta(seconds=1)
+# How often a service's state is read while consent is pending, with no long poll.
+_SERVER_POLL_INTERVAL = timedelta(seconds=5)
 _REFRESH_RETRY = timedelta(seconds=5)
 
 
@@ -110,6 +129,16 @@ class ConsentWait(BaseModel):
     async def run(cls, job: Job) -> None:
         await cls.model_validate(job.payload).poll()
 
+    async def _status(self, tools: PersonalTools) -> tuple[ConsentStatus, timedelta]:
+        """Where the consent stands, and how long to wait before asking again. With agent
+        access tokens, which Agent Auth's consent sessions don't take, consent shows as the
+        service working for the person in managed tools, read every few seconds; otherwise
+        LangSmith long polls the session."""
+        if PERSON_TOKENS.enabled() and self.server_id is not None:
+            server = await tools.server(self.server_id, fresh=True)
+            return ("completed" if server.usable else "pending"), _SERVER_POLL_INTERVAL
+        return await tools.consent_status(self.auth_id), _CONSENT_POLL_FLOOR
+
     async def poll(self) -> None:
         login = self.login
         if login.startswith("user:"):
@@ -121,10 +150,10 @@ class ConsentWait(BaseModel):
             login = user.github_login or login
         tools = PersonalTools(login)
         if not self.consented:
-            status = await tools.consent_status(self.auth_id)
+            status, wait = await self._status(tools)
             if status == "pending":
                 if datetime.now(UTC) < self.until:
-                    await self.schedule(datetime.now(UTC) + _CONSENT_POLL_FLOOR)
+                    await self.schedule(datetime.now(UTC) + wait)
                 else:
                     logger.info("Stopped waiting for managed tools consent")
                 return
@@ -147,9 +176,12 @@ class ConsentWait(BaseModel):
             await card.resume_if_ready()
 
 
-async def connect_service(login: str, server_id: str) -> ConsentLink | None:
-    """A consent link for one of a person's services outside any thread."""
-    link = await PersonalTools(login).connect_link(server_id)
+async def connect_service(
+    login: str, server_id: str, caller: LangSmithCaller | None = None
+) -> ConsentLink | None:
+    """A consent link for one of a person's services outside any thread, minted with
+    ``caller``'s LangSmith credential when a dashboard request carried one."""
+    link = await PersonalTools(login, caller).connect_link(server_id)
     if link is not None and link.auth_id:
         await ConsentWait.start(login, link.auth_id, server_id)
     return link
@@ -184,10 +216,14 @@ class ConnectCard(BaseModel):
     slack_footer: str | None = None
     proposed: NewServer | None = None
     """A personal server the agent proposed, registered only when the owner confirms."""
+    _caller: LangSmithCaller | None = PrivateAttr(default=None)
 
     @classmethod
-    async def load(cls, thread_id: str, card_id: str, login: str) -> ConnectCard | None:
-        """The card if the agent offered it to ``login``, else ``None``."""
+    async def load(
+        cls, thread_id: str, card_id: str, login: str, caller: LangSmithCaller | None = None
+    ) -> ConnectCard | None:
+        """The card if the agent offered it to ``login``, else ``None``. A card loaded for a
+        dashboard request calls LangSmith with ``caller``, the request's own credential."""
         async with postgres.session() as session:
             row = await session.scalar(
                 select(ConnectCardRow).where(
@@ -198,7 +234,7 @@ class ConnectCard(BaseModel):
             )
         if row is None:
             return None
-        return cls(
+        card = cls(
             thread_id=row.thread_id,
             card_id=row.card_id,
             login=login.strip().lower(),
@@ -210,6 +246,8 @@ class ConnectCard(BaseModel):
                 NewServer.model_validate(row.proposed_server) if row.proposed_server else None
             ),
         )
+        card._caller = caller
+        return card
 
     def slack_blocks(self, offered: list[ManagedServer]) -> list[Block]:
         connected = [server for server in offered if server.usable]
@@ -230,8 +268,7 @@ class ConnectCard(BaseModel):
             *status,
             section(
                 "Connect these services to use them with your own accounts. Each button opens "
-                "the service's consent or API key page for your account only; sign in to Robin "
-                f"in your browser first. {then}"
+                f"the service's consent or API key page for your account only. {then}"
             ),
             actions(
                 *(
@@ -247,7 +284,7 @@ class ConnectCard(BaseModel):
 
     @property
     def tools(self) -> PersonalTools:
-        return PersonalTools(self.login)
+        return PersonalTools(self.login, self._caller)
 
     async def save(self) -> None:
         async with postgres.session() as session:
@@ -274,10 +311,20 @@ class ConnectCard(BaseModel):
             )
 
     def button_url(self, server_id: str) -> str:
-        """Where a Slack button sends the person: Open SWE, never LMT's link itself."""
-        path = f"/dashboard/api/my-managed-tools/connect/{quote(server_id, safe='')}"
-        query = urlencode({"thread_id": self.thread_id, "card": self.card_id})
-        return f"{dashboard_api_base_url()}{path}?{query}"
+        """Where a Slack button sends the person: Robin, never LMT's link itself."""
+        return self.connections_url(server_id, self.thread_id, self.card_id)
+
+    @staticmethod
+    def connections_url(server_id: str, thread_id: str | None, card_id: str | None) -> str:
+        """Robin's Connections page, connecting ``server_id`` for whoever is signed in there.
+
+        The page asks the API with the browser's own sign-in, such as LangSmith's for Robin
+        mounted in LangSmith, which a link straight to the API can't carry.
+        """
+        query = {"connect": server_id}
+        if thread_id and card_id:
+            query |= {"thread_id": thread_id, "card": card_id}
+        return f"{DashboardLinks.base_url()}/my-settings/connections?{urlencode(query)}"
 
     async def connect(self, server_id: str) -> ConsentLink | None:
         """Mint a consent link for one of the card's services and resume the thread once
@@ -394,4 +441,58 @@ class ConnectCard(BaseModel):
             metadata={},
             multitask_strategy="enqueue",
             source_context=SourceContext.from_metadata(metadata),
+        )
+
+
+class ChoiceRefused(Exception):
+    """Why an answer to an MCP server's question changes nothing, told only to who answered."""
+
+
+class ChoiceAnswer(BaseModel):
+    """The choice a thread's owner made on a card, which the thread's next run uses."""
+
+    thread_id: str
+    metadata: dict[str, JsonValue]
+    tool: str
+    title: str
+
+    @classmethod
+    async def record(
+        cls, thread_id: str, fingerprint: str, value: str, *, login: str, user_id: UUID
+    ) -> ChoiceAnswer:
+        """Store the owner's choice; raises ``ChoiceRefused`` when it changes nothing."""
+        try:
+            metadata = await fetch_thread_metadata(thread_id)
+        except HTTPException as exc:
+            raise ChoiceRefused("This question is no longer open.") from exc
+        if not thread_is_owner(metadata, login):
+            raise ChoiceRefused("Only the thread's owner can answer this question.")
+        decision = await McpChoices(thread_id).choose(fingerprint, value, user_id)
+        if decision is None:
+            raise ChoiceRefused("This question is no longer open.")
+        record, changed = decision
+        if not changed:
+            raise ChoiceRefused("This question was already answered.")
+        return cls(
+            thread_id=thread_id,
+            metadata=metadata,
+            tool=str(record.get("tool")),
+            title=McpChoices.title(record, value) or value,
+        )
+
+    async def resume(self) -> None:
+        """Start the run that calls the tool again, as the thread's owner."""
+        configurable = follow_up_configurable(self.metadata, self.thread_id)
+        await dispatch_agent_run(
+            self.thread_id,
+            # The server wrote the option titles, so they stay out of the prompt.
+            prompt("runs/mcp-choice-made", tool=self.tool),
+            configurable,
+            source=str(configurable.get("source") or "dashboard"),
+            thread_title=None,
+            context=_CHOICE_CONTEXT,
+            systems=[_CHOICE_SENDER],
+            metadata={},
+            multitask_strategy="enqueue",
+            source_context=SourceContext.from_metadata(self.metadata),
         )

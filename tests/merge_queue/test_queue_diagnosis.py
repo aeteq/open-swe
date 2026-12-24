@@ -31,7 +31,7 @@ from openswe.merge_queue.recovery import (
 from openswe.merge_queue.store import BatchHistory, MergeQueue
 from openswe.run_config import RunConfig
 from openswe.source_context import SlackThreadRef
-from openswe.tools.merge_queue import merge_queue_recovery_status
+from openswe.tools.merge_queue import merge_queue_recovery_status, merge_queue_repair_progress
 from openswe.trace_metadata import RunOrigin
 
 
@@ -63,10 +63,16 @@ class SlackDelivery:
                 "metadata": kwargs["metadata"],
                 "text": kwargs["text"],
                 "channel": kwargs["channel"],
+                "blocks": kwargs.get("blocks"),
                 **({"thread_ts": kwargs["thread_ts"]} if "thread_ts" in kwargs else {}),
             }
         )
         raise TimeoutError("Slack accepted the message but the response was lost")
+
+    async def chat_update(self, *, ts: str, text: str, **kwargs: object) -> dict[str, JsonValue]:
+        message = next(message for message in self.messages if message["ts"] == ts)
+        message["text"] = text
+        return {"ok": True, "ts": ts, "text": text}
 
 
 class RecoveryTurn:
@@ -234,6 +240,219 @@ class TestRecoveryDelivery:
         monkeypatch.setenv("SLACK_BOT_USER_ID", "UROBIN")
         return service, state, slack
 
+    @pytest.mark.parametrize(
+        ("culprit", "existing_fix"), [(42, False), (None, False), (None, True)]
+    )
+    @pytest.mark.parametrize("draft", [True, False])
+    async def test_advisory_slack_delivery(self, monkeypatch, culprit, existing_fix, draft):
+        from openswe.merge_queue import advisory
+
+        service, state, slack = await self.setup(monkeypatch)
+        channel = diagnosis.SlackChannel(
+            id=state.settings.channel_id, payload={"is_member": True, "is_ext_shared": True}
+        )
+        lookup = AsyncMock(return_value=channel)
+        monkeypatch.setattr(diagnosis.SlackChannel, "load", lookup)
+        wake = advisory.AdvisoryCaseRef(routing_id=uuid7(), run_id=123, run_attempt=2)
+        now = datetime.now(UTC)
+        member = RecoveryMember(entry_id="entry-1", number=42, head_sha="a" * 40)
+        batch = Mock(state="landed", created_at=now, deadline=now + timedelta(minutes=2))
+        work = Mock(batch=batch, members=[member])
+        workflow = Mock(created_at=now)
+        case = advisory.AdvisoryTriage(service, wake, workflow, work)
+        monkeypatch.setattr(advisory.AdvisoryTriage, "load", AsyncMock(return_value=case))
+        launch, coalesce = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(case, "launch", launch)
+        monkeypatch.setattr(diagnosis.jobs, "coalesce", coalesce)
+        job = Mock(payload=wake.model_dump(mode="json"))
+        await case.run(job)
+        assert not slack.messages
+        lookup.assert_awaited_once_with(channel.id, use_cache=False)
+        launch.assert_awaited_once()
+
+        channel.payload["is_ext_shared"] = False
+        channel.payload["is_pending_ext_shared"] = False
+        previous = advisory.AdvisoryTriage(
+            service, wake.model_copy(update={"run_attempt": 1}), workflow, None
+        )
+        with pytest.raises(TimeoutError):
+            await previous.announce()
+        batch.state = "active"
+        await case.run(job)
+        assert slack.posts == 2 and "Not yet verified" in str(slack.messages[-1]["text"])
+        coalesce.assert_awaited_once()
+        await case.report("Runner setup failed <@U123>", "No quarantine or fix PR.")
+        await case.run(job)
+        _, root = slack.messages
+        assert "&lt;@U123&gt;" in str(root["text"])
+
+        repository = advisory.REPOSITORY
+        url = f"https://github.com/{repository}/pull/43"
+        thread = Mock(
+            metadata={
+                "visibility": "private",
+                "owner_login": "operator",
+                "merge_queue_advisory": True,
+                "pull_requests": []
+                if existing_fix
+                else [{"number": 43, "repo_full_name": repository}],
+            }
+        )
+        thread.as_langgraph.return_value = {"metadata": thread.metadata}
+        monkeypatch.setattr(advisory.THREADS, "get", AsyncMock(return_value=thread))
+        branch = {"ref": "main"}
+        pulls = {
+            42: {
+                "merged": True,
+                "head": {"sha": member.head_sha},
+                "base": branch,
+                "user": {"login": "author"},
+            },
+            43: {
+                "number": 43,
+                "html_url": url,
+                "state": "open",
+                "draft": draft,
+                "base": {"ref": "main", "repo": {"full_name": repository}},
+                "user": {"login": "fixer", "type": "User"},
+                "head": {
+                    "ref": "fix/test-failure" if existing_fix else wake.fix_branch(culprit),
+                    "repo": {"full_name": repository},
+                },
+                "changed_files": 3,
+            },
+        }
+        service.config.mode, service.config.check_app_id = "native", None
+        connection = AsyncMock()
+        connection.__aenter__.return_value.pull_request = lambda number: Mock(
+            pull=AsyncMock(return_value=pulls[number]),
+            files=AsyncMock(
+                return_value=[
+                    {"status": "modified", "filename": "affected.py"},
+                    {"status": "modified", "filename": "older.py"},
+                    {"status": "added", "filename": "test_regression.py"},
+                ]
+            ),
+        )
+        repo = connection.__aenter__.return_value
+        repo.branch_sha.return_value = "b" * 40
+        latest = {"commit": {"committer": {"date": "2026-12-11T22:00:32Z"}}, "author": None}
+        older = {
+            "commit": {"committer": {"date": "2026-12-10T19:22:19Z"}},
+            "author": {"login": "author"},
+        }
+        repo.commits.side_effect = lambda *, path, **_: [
+            {"affected.py": latest, "older.py": older}[path]
+        ]
+        monkeypatch.setattr(QueueController, "open_repo", lambda *_: connection)
+        monkeypatch.setattr(
+            advisory.User,
+            "for_login",
+            AsyncMock(
+                side_effect=lambda _, login: Mock(
+                    slack_user_id={"author": "UAUTHOR", "editor": "UEDITOR", "fixer": "UFIXER"}[
+                        login
+                    ]
+                )
+            ),
+        )
+        channel.payload.update(is_channel=True, is_private=False)
+        has_member = AsyncMock(return_value=False)
+        monkeypatch.setattr(advisory.SlackChannel, "has_member", has_member)
+        if existing_fix:
+            from importlib import import_module
+
+            opr = import_module("openswe.tools.open_pull_request")
+            config = {
+                "configurable": {
+                    "thread_id": wake.thread_id,
+                    "source": "dashboard",
+                    "origin": "dashboard",
+                    "started_by_id": wake.key,
+                    "github_login": "operator",
+                    "user_id": str(state.settings.operator_id),
+                }
+            }
+            monkeypatch.setattr("openswe.run_config.get_config", lambda: config)
+            monkeypatch.setattr(opr, "get_config", lambda: config)
+            oauth = AsyncMock(return_value=None)
+            monkeypatch.setattr("openswe.dashboard.profiles.get_valid_access_token", oauth)
+            monkeypatch.setattr(opr, "record_agent_pr_usage", AsyncMock())
+            monkeypatch.setattr(opr, "_thread_pull_requests", AsyncMock(return_value=[]))
+            monkeypatch.setattr(opr.PullRequest, "save", AsyncMock())
+            monkeypatch.setattr(
+                advisory.THREADS,
+                "update",
+                AsyncMock(side_effect=lambda _, metadata: thread.metadata.update(metadata)),
+            )
+            with pytest.raises(opr.GitHubUserAuthRequired):
+                await opr.link_pull_request(url)
+            oauth.reset_mock()
+            config["configurable"]["origin"] = "automation"
+            with pytest.raises(PermissionError, match="outside this advisory"):
+                await opr.link_pull_request("https://github.com/other/langchainplus/pull/43")
+            fix = pulls[43]
+            for invalid in (
+                {"state": "closed"},
+                {"base": {**fix["base"], "ref": "staging"}},
+                {"base": {"ref": "main"}},
+            ):
+                pulls[43] = fix | invalid
+                with pytest.raises(ValueError, match="Could not verify the open advisory fix PR"):
+                    await opr.link_pull_request(url)
+            pulls[43] = fix
+            with pytest.raises(ValueError, match="not linked"):
+                await case.notify(None, 43, "Fix", existing_fix=True)
+            assert (await opr.link_pull_request(url))["success"]
+            oauth.assert_not_awaited()
+            with pytest.raises(ValueError, match="Could not verify the open advisory fix PR"):
+                await case.notify(None, 43, "Fix")
+            pulls[43]["user"] = {"login": "robin-agent[bot]", "type": "Bot"}
+            with pytest.raises(ValueError, match="No verified human author"):
+                await case.notify(None, 43, "Fix", existing_fix=True)
+            pulls[43]["user"] = {"login": "fixer", "type": "User"}
+            assert slack.posts == 2
+        elif culprit is None:
+            case.work = None
+            with pytest.raises(ValueError, match="No verified latest editor"):
+                await case.notify(None, 43, "Fix")
+            assert slack.posts == 2
+            latest["author"] = {"login": "editor"}
+        reason = "Unexpected value <@U123>"
+        with pytest.raises(TimeoutError):
+            await case.notify(culprit, 43, reason, existing_fix=existing_fix)
+        receipt = await case.notify(culprit, 43, reason, existing_fix=existing_fix)
+        _, _, reply = slack.messages
+        assert (reply["thread_ts"], reply["ts"]) == (root["ts"], receipt["message_ts"])
+        text = str(reply["text"])
+        assert "Unexpected value &lt;@U123&gt;" in text
+        assert f"<{url}|fix PR #43>" in text
+        assert "review" not in text.lower() and "merge it" not in text.lower()
+        assert text.count("<@") == 1
+        if existing_fix:
+            assert text.endswith("\ncc <@UFIXER>")
+        elif culprit is None:
+            assert text.endswith("\ncc <@UEDITOR>")
+            assert "most recently edited" in text and "regression" not in text
+            repo.commits.assert_any_await(path="affected.py", ref="b" * 40, limit=1)
+            assert repo.commits.await_count == 6
+        else:
+            assert text.endswith("\ncc <@UAUTHOR>")
+            assert f"regression from <https://github.com/{repository}/pull/42|PR #42>" in text
+
+        channel.payload["is_private"] = True
+        with pytest.raises(ValueError, match="No verified Slack recipient"):
+            await case.notify(culprit, 43, reason, existing_fix=existing_fix)
+        has_member.return_value = True
+        assert await case.notify(culprit, 43, reason, existing_fix=existing_fix) == receipt
+
+        channel.payload["is_ext_shared"] = True
+        with pytest.raises(PermissionError, match="Recovery channel"):
+            await case.report("New diagnosis", "Open a fix.")
+        with pytest.raises(PermissionError, match="Recovery channel"):
+            await case.notify(culprit, 43, "Fix", existing_fix=existing_fix)
+        assert slack.posts == 3 and "No quarantine or fix PR." in str(root["text"])
+
     @pytest.mark.usefixtures("registry_db")
     @pytest.mark.parametrize("paused,queued", [(False, True), (True, True), (False, False)])
     async def test_watchdog_schedules_one_queue_job_without_a_batch(
@@ -321,6 +540,8 @@ class TestRecoveryDelivery:
             ("confirmed", "unmergeable", "langchain-ai/langchainplus", None, True, "main"),
             ("confirmed", "conflict", "langchain-ai/langchainplus", None, True, "main"),
             ("confirmed", "unmergeable", "langchain-ai/langchainplus", None, True, "queue"),
+            ("confirmed", "unmergeable", "langchain-ai/langchainplus", False, False, "queue"),
+            ("stacked", "unmergeable", "langchain-ai/langchainplus", None, False, "queue"),
         ],
     )
     async def test_conflict_notice_deduplicates_across_ticks(
@@ -343,9 +564,9 @@ class TestRecoveryDelivery:
                 assert due_at == work.deadline
             else:
                 assert (
-                    now + timedelta(seconds=15)
+                    now + timedelta(seconds=60 if work.queue_predecessors else 15)
                     <= due_at
-                    <= datetime.now(UTC) + timedelta(seconds=15)
+                    <= datetime.now(UTC) + timedelta(seconds=60 if work.queue_predecessors else 15)
                 )
             repair_jobs.setdefault(key, work)
 
@@ -364,7 +585,9 @@ class TestRecoveryDelivery:
         )
         monkeypatch.setattr(diagnosis.GitHubClient, "as_app", lambda *args, **kwargs: connection)
         monkeypatch.setattr(
-            diagnosis.User, "for_login", AsyncMock(return_value=Mock(slack_user_id="UAUTHOR"))
+            diagnosis.User,
+            "for_login",
+            AsyncMock(return_value=Mock(slack_user_id="UAUTHOR")),
         )
         now = datetime.now(UTC)
         request = ConflictRemoval(
@@ -387,20 +610,27 @@ class TestRecoveryDelivery:
             removed=None if outcome in {"uncertain", "forbidden"} else removed,
             uncertain=outcome == "uncertain",
             forbidden=outcome == "forbidden",
+            stack_removed=(5, 8) if outcome == "stacked" else (),
         )
+        options = {
+            "enqueue_event_id": "added",
+            "conflict_source": conflict_source,
+            "queue_predecessors": (5, 6) if conflict_source == "queue" else (),
+        }
         with pytest.raises(TimeoutError):
-            await service.notify_conflict(
-                request, result, enqueue_event_id="added", conflict_source=conflict_source
-            )
+            await service.notify_conflict(request, result, **options)
         later = request.model_copy(update={"expires_at": request.expires_at + timedelta(minutes=1)})
-        await service.notify_conflict(
-            later, result, enqueue_event_id="added", conflict_source=conflict_source
-        )
+        await service.notify_conflict(later, result, **options)
         assert slack.posts == 1
         text = slack.messages[0]["text"]
         assert isinstance(text, str)
         assert "<@UAUTHOR>" in text
-        assert ("can tag Robin here" in text) == (conflict_source == "queue")
+        assert ("will watch for the conflict to clear" in text) == (
+            conflict_source == "queue" and repair_enabled
+        )
+        assert ("reply here asking Robin to stop recovery" in text) == (
+            repair_enabled and outcome == "confirmed" and reason in {"conflict", "unmergeable"}
+        )
         assert ("conflicts with an earlier queued PR" in text) == (conflict_source == "queue")
         assert ("due to a conflict with main" in text) == (
             conflict_source == "main" and reason == "unmergeable"
@@ -414,7 +644,15 @@ class TestRecoveryDelivery:
             "replacement": "changed during automatic removal",
             "uncertain": "could not confirm",
             "forbidden": "permissions",
+            "stacked": "Robin dequeued",
         }[outcome] in text
+        assert ("in the same stack" in text) == (outcome == "stacked")
+        if outcome == "stacked":
+            assert "pull/5|#5>, <https://github.com/langchain-ai/langchainplus/pull/8|#8>" in text
+            assert not repair_jobs
+            assert result.model_dump()["stack_removed"] == (5, 8)
+        else:
+            assert "stack_removed" not in result.model_dump()
         if outcome == "confirmed" and conflict_source is None:
             assert {
                 "conflict": "merge conflicts",
@@ -429,8 +667,11 @@ class TestRecoveryDelivery:
             assert repair.enqueue_event_id == "added"
             assert report.report_only and report.notice_ts == repair.notice_ts
             assert report.recipient_id == "UAUTHOR"
+            if conflict_source == "queue":
+                assert repair.queue_predecessors == (5, 6)
             if conflict_source is None:
-                assert "may investigate" in text
+                assert "Suggested fix:" not in text
+                assert "Robin will investigate automatically" in text
             pull = DequeuedPull.model_validate(
                 {
                     "state": "OPEN",
@@ -476,13 +717,108 @@ class TestRecoveryDelivery:
             connection.__aenter__.return_value = repo
             service.config.check_app_id = None
             service.config.mode = "native"
-            job = Mock(payload=report.model_dump(mode="json"))
+            if conflict_source == "queue":
+                service.queue.paused = False
+                service.config.policy.validation.dispatch_actor_id = 314
+                service.operator.return_value.id = service.config.recovery.operator_id
+                thread = Mock(
+                    thread_id=repair.thread_id,
+                    metadata={
+                        "owner_user_id": str(service.config.recovery.operator_id),
+                        "repo": {},
+                    },
+                )
+                monkeypatch.setattr(QueueRecovery, "create_thread", AsyncMock(return_value=thread))
+                runtime = Mock(latest_run=AsyncMock(return_value=None))
+                monkeypatch.setattr(diagnosis.RUNTIMES, "runs_on", Mock(return_value=runtime))
+                dispatch = AsyncMock(return_value={"run_id": "recovery"})
+                monkeypatch.setattr(diagnosis, "dispatch_agent_run", dispatch)
+                initial = Mock(payload=repair.model_dump(mode="json"))
+                await service.run_conflict_repair(initial)
+                dispatch.assert_not_awaited()
+                repo.pull_request.return_value.dequeue_state.return_value = pull
+                await service.run_conflict_repair(initial)
+                dispatch.assert_awaited_once()
+                operator = service.operator.return_value
+                operator.github_login = "queue-operator"
+                thread.metadata.update(
+                    merge_queue_repair=report.event_key("outcome"), visibility="private"
+                )
+                current = RunConfig(
+                    thread_id=repair.thread_id,
+                    github_login=operator.github_login,
+                    source="dashboard",
+                    origin=RunOrigin.AUTOMATION,
+                )
+                monkeypatch.setattr(RunConfig, "from_runtime", lambda: current)
+                monkeypatch.setattr(diagnosis.THREADS, "get", AsyncMock(return_value=thread))
+                outcome_job = Mock(
+                    kind=diagnosis.REPAIR_JOB, payload=report.model_dump(mode="json")
+                )
+                monkeypatch.setattr(diagnosis.jobs, "get", AsyncMock(return_value=outcome_job))
+                run_now = AsyncMock()
+                monkeypatch.setattr(diagnosis.jobs, "run_now", run_now)
+                thread.metadata["merge_queue_repair"] = report.event_key("different-event")
+                with pytest.raises(PermissionError, match="binding changed"):
+                    await merge_queue_repair_progress("conflict_in_queue")
+                thread.metadata["merge_queue_repair"] = report.event_key("outcome")
+                current.origin = RunOrigin.DASHBOARD
+                with pytest.raises(PermissionError, match="automated conflict repair"):
+                    await merge_queue_repair_progress("conflict_in_queue")
+                current.origin = RunOrigin.AUTOMATION
+                with pytest.raises(TimeoutError):
+                    await merge_queue_repair_progress("conflict_in_queue")
+                await merge_queue_repair_progress("conflict_in_queue")
+                assert slack.posts == 2
+                assert "blocking prefix includes" in slack.messages[-1]["text"]
+                with pytest.raises(ValueError, match="blocking prefix"):
+                    await merge_queue_repair_progress("updating", predecessor=99)
+                with pytest.raises(ValueError, match="not confirmed"):
+                    await merge_queue_repair_progress("updating", predecessor=5)
+                repo.pull_request.side_effect = lambda pr: Mock(
+                    dequeue_state=AsyncMock(
+                        return_value=pull.model_copy(update={"state": "MERGED"})
+                        if pr == 5
+                        else pull
+                    )
+                )
+                with pytest.raises(TimeoutError):
+                    await merge_queue_repair_progress("updating", predecessor=5)
+                await merge_queue_repair_progress("updating", predecessor=5)
+                assert slack.posts == 3
+                assert "pull/5|#5>" in slack.messages[-1]["text"]
+                assert "merged into main" in slack.messages[-1]["text"]
+                assert "starting to update" in slack.messages[-1]["text"]
+                await merge_queue_repair_progress("check_queue")
+                run_now.assert_awaited_once_with(report.event_key("outcome"))
+                repo.pull_request.side_effect = None
+                repo.pull_request.return_value.dequeue_state.return_value = pull.model_copy(
+                    update={"is_in_merge_queue": True}
+                )
+            previous_posts = slack.posts
+            job = Mock(payload=report.model_dump(mode="json"), reschedule=AsyncMock())
             with pytest.raises(TimeoutError):
                 await service.run_conflict_repair(job)
             await service.run_conflict_repair(job)
-            assert slack.posts == 2
-            assert slack.messages[-1]["thread_ts"] == slack.messages[0]["ts"]
+            assert slack.posts == previous_posts + 1
             assert "back in the merge queue" in slack.messages[-1]["text"]
+            job.reschedule.assert_awaited_once()
+            job.payload = job.reschedule.call_args.args[0]
+            assert job.payload["requeue_seen"] is True
+            job.reschedule.reset_mock()
+            repo.pull_request.return_value.dequeue_state.return_value = pull.model_copy(
+                update={"state": "MERGED", "is_in_merge_queue": False}
+            )
+            with pytest.raises(TimeoutError):
+                await service.run_conflict_repair(job)
+            await service.run_conflict_repair(job)
+            assert slack.posts == previous_posts + 2
+            assert "GitHub confirmed this PR merged" in slack.messages[-1]["text"]
+            job.reschedule.assert_not_awaited()
+            for message in slack.messages[1:]:
+                assert message["channel"] == slack.messages[0]["channel"]
+                assert message["thread_ts"] == slack.messages[0]["ts"]
+                assert diagnosis.SlackNotice.block_ids(message)
         else:
             assert not repair_jobs
         if outcome == "uncertain":
@@ -1143,3 +1479,160 @@ class TestRecoveryDelivery:
         async with service.leased() as claimed:
             assert claimed == lease
         service.queue.release.assert_awaited_once_with(lease)
+
+
+async def test_advisory_poll_only_enqueues_original_scheduled_failures(registry_db, monkeypatch):
+    from openswe.github.queue import ValidationRun
+    from openswe.jobs import queue as jobs
+    from openswe.merge_queue.advisory import JOB, POLL_JOB, AdvisoryCaseRef
+
+    repository = "langchain-ai/langchainplus"
+    config = Mock(
+        routing_id=uuid7(),
+        repository=repository,
+        mode="native",
+        check_app_id=None,
+        recovery=Mock(),
+        policy=Mock(validation=Mock(dispatch_actor_id=123)),
+    )
+    run = ValidationRun(
+        id=49407284014,
+        actor_id=123,
+        triggering_actor_id=123,
+        repository=repository,
+        head_repository=repository,
+        head_branch="main",
+        head_sha="b" * 40,
+        path=".github/workflows/merge_queue_advisory.yml@refs/heads/main",
+        display_title="Merge queue advisory tests",
+        run_attempt=1,
+        status="completed",
+        conclusion="failure",
+        event="schedule",
+    )
+    connection = AsyncMock()
+    connection.__aenter__.return_value.validation_runs.return_value = [
+        run,
+        run.model_copy(update={"id": run.id + 1, "conclusion": "success"}),
+        run.model_copy(update={"id": run.id + 2, "event": "workflow_dispatch"}),
+        run.model_copy(update={"id": run.id + 3, "run_attempt": 2}),
+        run.model_copy(update={"id": run.id + 4, "head_branch": "feature"}),
+    ]
+    monkeypatch.setattr(QueueController, "open_repo", lambda *_: connection)
+    monkeypatch.setattr(QueueConfiguration, "load", AsyncMock(return_value=config))
+    monkeypatch.setattr(QueueRecovery, "current", AsyncMock(return_value=Mock(queue=Mock())))
+    await jobs.schedule(POLL_JOB, {"routing_id": str(config.routing_id)}, key=POLL_JOB)
+    (claimed,) = await jobs.claim_due(1, kinds=[POLL_JOB])
+    await AdvisoryCaseRef.poll(claimed)
+    (case,) = [job for job in await jobs.find({}) if job.kind == JOB]
+    assert case.payload["run_id"] == run.id
+    await jobs.cancel(case.id)
+    poll = await jobs.get(POLL_JOB)
+    assert poll is not None and poll.payload["seen"] == [run.id]
+    await AdvisoryCaseRef.poll(poll)
+    assert all(job.kind != JOB for job in await jobs.find({}))
+
+
+async def test_advisory_batch_is_optional_but_run_must_be_trusted(monkeypatch) -> None:
+    from openswe.github.queue import ValidationJob, ValidationRun
+    from openswe.merge_queue.advisory import AdvisoryCaseRef, AdvisoryTriage
+    from openswe.merge_queue.store import QueueItemNotFound
+    from openswe.merge_queue.validation_contract import SERVICE_JOBS, ValidationRequest
+
+    repository, actor = "langchain-ai/langchainplus", 311158237
+    batch_id, attempt_id = uuid7(), uuid7()
+    base, candidate = "a" * 40, "b" * 40
+    run = ValidationRun(
+        id=48804083041,
+        actor_id=actor,
+        triggering_actor_id=actor,
+        repository=repository,
+        head_repository=repository,
+        head_branch="main",
+        head_sha=base,
+        path=".github/workflows/merge_queue_advisory.yml",
+        display_title=f"merge-queue advisory {batch_id} {attempt_id} {candidate}",
+        run_attempt=1,
+        status="completed",
+        conclusion="failure",
+        event="workflow_dispatch",
+    )
+    wake = AdvisoryCaseRef(routing_id=uuid7(), run_id=run.id, run_attempt=run.run_attempt)
+    request = ValidationRequest(
+        repository=repository,
+        version=2,
+        batch_id=batch_id,
+        attempt_id=attempt_id,
+        candidate_sha=candidate,
+        base_sha=base,
+        workflow_sha=base,
+        expected_jobs=SERVICE_JOBS,
+        dispatch_actor_id=actor,
+    )
+    member = RecoveryMember(entry_id="entry-1", number=123, head_sha="c" * 40)
+    history = Mock(
+        batch=Mock(id=batch_id, state="landed"),
+        attempts=[Mock(id=attempt_id, state="succeeded")],
+        evidence=[
+            Mock(attempt_id=attempt_id, key=key, reference=reference)
+            for key, reference in {
+                "native-request": request.model_dump(),
+                "native-members": {"members": [member.model_dump()]},
+            }.items()
+        ],
+    )
+    config = Mock(
+        routing_id=wake.routing_id,
+        repository=repository,
+        mode="native",
+        check_app_id=None,
+        recovery=RecoverySettings(channel_id="C123456", operator_id=uuid7()),
+        policy=Mock(validation=Mock(dispatch_actor_id=actor)),
+    )
+    lookup = AsyncMock(return_value=history)
+    service = QueueRecovery(config, Mock(history=lookup))
+    connection = AsyncMock()
+    validation_run = connection.__aenter__.return_value.validation_run
+    monkeypatch.setattr(QueueController, "open_repo", lambda *_: connection)
+    monkeypatch.setattr(QueueConfiguration, "load", AsyncMock(return_value=config))
+    monkeypatch.setattr(QueueRecovery, "current", AsyncMock(return_value=service))
+    validation_run.return_value = run.model_copy(update={"path": f"{run.path}@refs/heads/main"})
+    case = await AdvisoryTriage.load(wake)
+    assert case and case.work and case.work.members == (member,) and case.work.request == request
+    for mismatch in ({"head_sha": candidate}, {"display_title": run.display_title + " x"}):
+        assert await wake.work(service, run.model_copy(update=mismatch)) is None
+    lookup.side_effect = QueueItemNotFound()
+    case = await AdvisoryTriage.load(wake)
+    assert case and case.work is None
+    connection.__aenter__.return_value.validation_jobs.return_value = []
+    assert "candidate_sha" not in await case.status()
+    with pytest.raises(PermissionError, match="verified tested commit"):
+        await case.quarantine(Mock(), "failure", uuid7(), None)
+    with pytest.raises(PermissionError, match="verified batch evidence"):
+        await case.notify(123, 124, "fix")
+    for mismatch in ({"triggering_actor_id": actor + 1}, {"run_attempt": 2}):
+        validation_run.return_value = run.model_copy(update=mismatch)
+        assert await AdvisoryTriage.load(wake) is None
+
+    validation_run.return_value = run.model_copy(
+        update={"event": "schedule", "head_sha": candidate}
+    )
+    case = await AdvisoryTriage.load(wake)
+    assert case and case.work is None and "base_sha" not in await case.status()
+    connection.__aenter__.return_value.validation_jobs.return_value = [
+        ValidationJob(
+            id=1,
+            run_id=run.id,
+            run_attempt=1,
+            name=f"advisory-base {base}",
+            status="completed",
+            conclusion="success",
+        )
+    ]
+    status = await case.status()
+    assert (status["base_sha"], status["candidate_sha"], status["members"]) == (base, candidate, [])
+    case.require_fix_pr_target(repository, wake.fix_branch(), "main")
+    with pytest.raises(PermissionError, match="outside this advisory run"):
+        case.require_fix_pr_target(repository, wake.fix_branch(member.number), "main")
+    with pytest.raises(PermissionError, match="verified tested commit"):
+        await case.quarantine(Mock(), "failure", uuid7(), None)

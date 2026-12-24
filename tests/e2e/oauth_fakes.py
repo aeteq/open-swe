@@ -13,10 +13,19 @@ from openswe.users import User
 
 
 class OAuthProviders:
+    #: The public application the desktop app signs in with: no secret, PKCE only.
+    DESKTOP_CLIENT_ID = "e2e-desktop"
+    #: The LangSmith workspace Robin is deployed in, the one in every page path the
+    #: specs open (``WORKSPACE_ID`` in ``robin-e2e/e2e-env.ts``), so connect flows
+    #: started from those pages return to Robin's own workspace.
+    WORKSPACE_ID = "00000000-0000-7000-8000-00000000e2e0"
+
     def __init__(self, base_url: str) -> None:
         self.issuer = base_url + "/fake-gh/langsmith"
         self.codes: dict[str, tuple[str, str, str]] = {}
         self.tokens: dict[str, str] = {}
+        # Refresh token -> email; a used one leaves, as LangSmith rotates them.
+        self.refresh_tokens: dict[str, str] = {}
 
     async def provision(self, user: User, email: str) -> User:
         token = secrets.token_urlsafe()
@@ -41,6 +50,7 @@ class OAuthProviders:
         app.add_api_route(self.issuer_path + "/userinfo", self.userinfo)
         app.add_api_route(self.issuer_path + "/orgs", self.organizations)
         app.add_api_route(self.issuer_path + "/auth/public", self.public_auth)
+        app.add_api_route(self.issuer_path + "/auth", self.request_auth)
         app.add_api_route(self.issuer_path + "/revoke", self.revoke, methods=["POST"])
         app.add_api_route("/fake-gh/link/authorize", self.github_authorize)
 
@@ -82,6 +92,11 @@ class OAuthProviders:
 
     async def token(self, request: Request) -> dict[str, object]:
         form = await request.form()
+        if form.get("grant_type") == "refresh_token":
+            email = self.refresh_tokens.pop(str(form.get("refresh_token")), None)
+            if email is None:
+                raise HTTPException(400, "invalid_grant")
+            return self.grant(email)
         claim = self.codes.pop(str(form.get("code")), None)
         if claim is None:
             raise HTTPException(400, "Unknown or reused authorization code")
@@ -91,9 +106,24 @@ class OAuthProviders:
             or pkce_s256_challenge(str(form.get("code_verifier"))) != challenge
         ):
             raise HTTPException(400, "OAuth redirect or PKCE mismatch")
+        if form.get("client_id") == self.DESKTOP_CLIENT_ID:
+            return self.grant(email)
         token = secrets.token_urlsafe()
         self.tokens[token] = email
         return {"access_token": token, "token_type": "Bearer", "expires_in": 3600}
+
+    def grant(self, email: str) -> dict[str, object]:
+        """A desktop sign-in's tokens, as LangSmith grants its public application."""
+        token = secrets.token_urlsafe()
+        refresh = secrets.token_urlsafe()
+        self.tokens[token] = email
+        self.refresh_tokens[refresh] = email
+        return {
+            "access_token": token,
+            "refresh_token": refresh,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
 
     async def userinfo(self, request: Request) -> dict[str, str]:
         email = self.tokens.get(request.headers.get("authorization", "").removeprefix("Bearer "))
@@ -108,7 +138,22 @@ class OAuthProviders:
     async def public_auth(self, request: Request) -> dict[str, str]:
         if request.headers.get("x-api-key") != "e2e-deployment-key":
             raise HTTPException(401)
-        return {"organization_id": "e2e-org", "tenant_id": "e2e-workspace"}
+        return {"organization_id": "e2e-org", "tenant_id": self.WORKSPACE_ID}
+
+    async def request_auth(self, request: Request) -> dict[str, str]:
+        """LangSmith's ``/auth``: who a person's own credential belongs to."""
+        email = self.tokens.get(request.headers.get("authorization", "").removeprefix("Bearer "))
+        if email is None:
+            raise HTTPException(401)
+        tenant = request.headers.get("x-tenant-id")
+        if tenant is not None and tenant != self.WORKSPACE_ID:
+            raise HTTPException(403)
+        return {
+            "organization_id": "e2e-org",
+            "tenant_id": self.WORKSPACE_ID,
+            "ls_user_id": self.account_claims(email)["sub"],
+            "user_email": email,
+        }
 
     async def organizations(self, request: Request) -> list[dict[str, str]]:
         await self.userinfo(request)
@@ -117,6 +162,7 @@ class OAuthProviders:
     async def revoke(self, request: Request) -> dict[str, bool]:
         form = await request.form()
         self.tokens.pop(str(form.get("token")), None)
+        self.refresh_tokens.pop(str(form.get("token")), None)
         return {"ok": True}
 
     async def github_authorize(self, state: str, redirect_uri: str, login: str = "") -> Response:

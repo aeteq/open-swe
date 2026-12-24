@@ -6,8 +6,10 @@ import {
 import { describe, expect, it } from "vitest"
 
 import { StoredCapture } from "./capture"
+import { InboxSnapshot } from "./inboxSnapshot"
 import { Limiter } from "./limiter"
 import { PixelChange } from "./pixelChange"
+import { DESIGN_QA_REPOSITORY } from "./pullRequest"
 import { DesignQa } from "./queries"
 
 const REPOSITORY = "acme/web"
@@ -21,6 +23,15 @@ function host(documents: Record<string, Record<string, object>>): PluginHost {
   return {
     storage: {
       collection: (collection: string) => ({
+        get: async (name: string) => {
+          const document = documents[collection]?.[name]
+          return document ? { key: name, document, updatedAt: null } : null
+        },
+        put: async (name: string, document: object) => {
+          const stored = (documents[collection] ??= {})
+          stored[name] = document
+          return { key: name, document, updatedAt: null }
+        },
         delete: async (name: string) => {
           const stored = documents[collection]
           if (!stored || !(name in stored))
@@ -58,6 +69,21 @@ function host(documents: Record<string, Record<string, object>>): PluginHost {
 }
 
 describe("DesignQa", () => {
+  it("remembers the comparison mode without overwriting inbox preferences", async () => {
+    const inbox = { pageSize: 50, sort: "risk-high", layout: "list" } as const
+    const documents = { preferences: { inbox } }
+    const qa = DesignQa.of(host(documents))
+
+    expect(await qa.comparisonMode()).toBe("split")
+    await qa.saveComparisonMode("onion")
+
+    const reopened = DesignQa.of(host(documents))
+    expect(await reopened.comparisonMode()).toBe("onion")
+    expect(await reopened.preferences()).toEqual(inbox)
+    await reopened.savePreferences({ ...inbox, pageSize: 100 })
+    expect(await qa.comparisonMode()).toBe("onion")
+  })
+
   it("selects each pull request's newest capture, and newest pair, across pages", async () => {
     const paired = {
       status: "complete",
@@ -157,7 +183,7 @@ describe("DesignQa", () => {
     }
     const numbers = [7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     const outcomes = await Promise.all(
-      numbers.map((number) => qa.latestOutcome(REPOSITORY, number))
+      numbers.map((number) => qa.reviewOutcomes(REPOSITORY, number))
     )
     for (const pinned of [false, true]) {
       const listed = numbers.flatMap((number, index) => {
@@ -166,7 +192,7 @@ describe("DesignQa", () => {
           found,
           null,
           pinned,
-          outcomes[index] ?? null
+          outcomes[index] ?? []
         )
         return item ? [item] : []
       })
@@ -174,31 +200,62 @@ describe("DesignQa", () => {
       expect(listed[2]?.run?.report?.scenarios[0]?.before_url).toBe("base.png")
       expect(listed[2]?.attempt?.reason).toBe("Browser unavailable")
     }
+    expect(
+      DesignQa.item({ ...pull, number: 18 }, found, undefined, false, [])
+        ?.attempt
+    ).toBeNull()
+    expect(DesignQa.attempt(found, 18, [], "new-head")).toBeNull()
   })
 
-  it("reads every pin without a key prefix", async () => {
-    const qa = DesignQa.of(
-      host({
-        pins: {
-          "acme/web/7": {
-            repository: "acme/web",
-            number: 7,
-            title: "Fix",
-            pinnedAt: "2026-11-19T10:00:00Z",
-          },
-        },
-      })
-    )
+  it("only lists pins from langchainplus without deleting older pins", async () => {
+    const oldPin = {
+      repository: "acme/web",
+      number: 7,
+      title: "Old pin",
+      pinnedAt: "2026-11-19T10:00:00Z",
+    }
+    const pins = {
+      "acme/web/7": oldPin,
+      "langchain-ai/langchainplus/8": {
+        ...oldPin,
+        repository: DESIGN_QA_REPOSITORY,
+        number: 8,
+      },
+    }
+    const qa = DesignQa.of(host({ pins }))
 
-    expect((await qa.pins()).map(({ number }) => number)).toEqual([7])
+    expect((await qa.pins()).map(({ number }) => number)).toEqual([8])
+    expect(pins["acme/web/7"]).toEqual(oldPin)
+  })
+
+  it("filters live and remembered search results to langchainplus without losing pagination", async () => {
+    const pull = {
+      repository: DESIGN_QA_REPOSITORY,
+      number: 8,
+      title: "In scope",
+      author: "ada",
+      url: "https://github.com/langchain-ai/langchainplus/pull/8",
+      draft: false,
+      createdAt: "2026-11-19T10:00:00Z",
+      updatedAt: "2026-11-19T10:00:00Z",
+    } satisfies PullRequestSummary
+    const pulls = [{ ...pull, repository: "acme/web", number: 7 }, pull]
+    const search = { pulls, nextPage: 2, incomplete: false }
+    const qa = DesignQa.of({
+      ...host({ inbox: { mine: InboxSnapshot.document(pulls) } }),
+      pulls: { search: async () => search },
+    } as unknown as PluginHost)
+
+    expect(await qa.searchPage("mine", 1)).toEqual({ ...search, pulls: [pull] })
+    expect(await qa.snapshot("mine")).toEqual([pull])
   })
 
   it("unpins the normalized key and treats an already removed pin as unpinned", async () => {
     const qa = DesignQa.of(
       host({
         pins: {
-          "acme/web/7": {
-            repository: "acme/web",
+          "langchain-ai/langchainplus/7": {
+            repository: "langchain-ai/langchainplus",
             number: 7,
             title: "Fix",
             pinnedAt: "2026-11-19T10:00:00Z",
@@ -206,7 +263,7 @@ describe("DesignQa", () => {
         },
       })
     )
-    const pr = { owner: "Acme", repo: "Web", number: 7 }
+    const pr = { owner: "LangChain-AI", repo: "LangChainPlus", number: 7 }
 
     await qa.unpin(pr)
     expect(await qa.pins()).toEqual([])
@@ -263,7 +320,7 @@ describe("DesignQa", () => {
     expect(await qa.currentPull("acme/web", 404)).toBeNull()
   })
 
-  it("reads only a pull request's own outcomes and keeps its newest", async () => {
+  it("keeps the newest outcome for the current commit even if an older commit reports later", async () => {
     const queryCalls: Array<{ prefix?: string }> = []
     const baseHost = host({
       captures: {
@@ -319,30 +376,18 @@ describe("DesignQa", () => {
     } as unknown as PluginHost
     const qa = DesignQa.of(wrappedHost)
     const found = await qa.latestRunByPull(REPOSITORY)
-    const outcome = await qa.latestOutcome(REPOSITORY, 14)
-
+    const outcomes = await qa.reviewOutcomes(REPOSITORY, 14)
     expect(queryCalls).toEqual([
       expect.objectContaining({ prefix: "pulls/14/" }),
     ])
-    expect(outcome?.id).toBe("a2")
-    const item = DesignQa.item(
-      {
-        repository: REPOSITORY,
-        number: 14,
-        title: "Test PR",
-        url: "https://github.com/acme/web/pull/14",
-        draft: false,
-        author: "alice",
-        createdAt: null,
-        updatedAt: null,
-      },
-      found,
-      null,
-      false,
-      outcome
+    expect(DesignQa.attempt(found, 14, outcomes)?.id).toBe("a2")
+    expect(DesignQa.attempt(found, 14, outcomes, "h1")?.reason).toBe(
+      "Older failure"
     )
-    expect(item?.outcome?.id).toBe("a2")
-    expect(item?.attempt?.reason).toBe("Preview pending: building")
+    expect(DesignQa.attempt(found, 14, outcomes, "h2")?.reason).toBe(
+      "Preview pending: building"
+    )
+    expect(DesignQa.attempt(found, 14, outcomes, "h3")).toBeNull()
   })
 
   it("does not let an unpaired scenario stop inbox comparisons of later paired scenarios", () => {

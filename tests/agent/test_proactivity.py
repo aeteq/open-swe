@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4, uuid7
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,7 @@ from openswe.run_config import RunConfig
 from openswe.schedules.store import ScheduleTrigger
 from openswe.slack.availability import ReviewerAvailability, WorkHours
 from openswe.slack.thread_mentions import SlackThreadMention
+from openswe.threads.identity import ThreadIdentity
 from openswe.threads.index import IndexedThread, ThreadSearch
 from openswe.threads.read_state import THREAD_READ_STATES
 from openswe.threads.store import THREADS
@@ -92,7 +94,7 @@ class _CheckIns:
         self.configurables: list[dict[str, object]] = []
         self.unread: list[str] = []
 
-        async def get(thread_id: str) -> IndexedThread | None:
+        async def get(thread_id: str, **_: object) -> IndexedThread | None:
             return threads.get(thread_id)
 
         async def start(_login: str, _email: str | None, **kwargs: object) -> str:
@@ -146,6 +148,7 @@ class _CheckIns:
         monkeypatch.setattr(User, "merge_preferences", merge)
         monkeypatch.setattr(ProactiveHeartbeat, "_recent_threads", recent)
         monkeypatch.setattr(engine_module.AppNotification, "send", notify)
+        monkeypatch.setattr(engine_module.AppNotification, "resolve", AsyncMock())
         monkeypatch.setattr(engine_module, "dashboard_thread_url", lambda thread_id: thread_id)
         monkeypatch.setattr(CheckInSignals, "gather", classmethod(gather))
 
@@ -192,7 +195,7 @@ async def test_beats_happen_in_one_hidden_thread_when_something_changed(
 async def test_offers_go_to_the_thread_about_the_pull_request(
     monkeypatch: pytest.MonkeyPatch, registry_db: None
 ) -> None:
-    own = _thread(NOW - timedelta(hours=1))
+    own = _thread(NOW - timedelta(hours=1), resolved=True)
     own.metadata["admin_thread"] = True
     teammates = _thread(NOW - timedelta(hours=1), owner="bob")
     shared = _thread(NOW - timedelta(hours=1))
@@ -247,6 +250,7 @@ async def test_offers_go_to_the_thread_about_the_pull_request(
     assert sent == {"ok": True, "thread_id": own.thread_id}
     assert check_ins.dispatched == [(own.thread_id, "enqueue")]
     assert own.thread_id in check_ins.surfaced and own.thread_id in check_ins.unread
+    assert own.metadata["resolved"] is False
     assert check_ins.notified == [f"proactive-offer:{beat}:{own.thread_id}: {conflicts}"]
 
     new = await offer("https://github.com/acme/widgets/pull/8", "CI is red; want me to fix it?")
@@ -528,6 +532,7 @@ async def test_heartbeat_reads_past_a_page_of_automation_runs(
         return rows[query.offset : query.offset + query.limit]
 
     monkeypatch.setattr(THREADS, "search", search)
+    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=None))
     heartbeat = ProactiveHeartbeat(ProactivityEngine(User(id=uuid7()), "alice"), NOW)
 
     threads = await heartbeat._recent_threads()

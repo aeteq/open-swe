@@ -380,6 +380,33 @@ async def test_an_expired_lease_cannot_be_renewed_before_takeover() -> None:
 
 
 @pytest.mark.usefixtures("registry_db")
+@pytest.mark.parametrize("reschedule_before_expiry", [False, True])
+async def test_expired_one_shot_claim_cannot_finish(reschedule_before_expiry: bool) -> None:
+    await queue.schedule("probe", {"poll": 1}, due_at=_PAST)
+    [first] = await queue.claim_due(1)
+    next_poll = _PAST + timedelta(minutes=2)
+    if reschedule_before_expiry:
+        await first.reschedule({"poll": 2}, due_at=next_poll)
+    async with transaction() as conn:
+        await conn.execute(
+            text("UPDATE job SET locked_until = :at WHERE id = :id"),
+            {"at": _PAST, "id": first.id},
+        )
+    if not reschedule_before_expiry:
+        await first.reschedule({"poll": 2}, due_at=next_poll)
+    await first.finish()
+
+    [second] = await queue.claim_due(1)
+    assert second.id == first.id
+    assert second.claim_token != first.claim_token
+    assert second.lapsed_lease == _PAST
+    assert second.due_at == (next_poll if reschedule_before_expiry else _PAST)
+    assert second.payload == {"poll": 2 if reschedule_before_expiry else 1}
+    await second.finish()
+    assert await queue.find({}) == []
+
+
+@pytest.mark.usefixtures("registry_db")
 @pytest.mark.parametrize("finish_during_drain", [True, False])
 async def test_shutdown_hands_off_only_after_the_handler_stops(
     monkeypatch: pytest.MonkeyPatch, finish_during_drain: bool
@@ -480,20 +507,24 @@ async def test_renewal_failures_retry_only_while_the_confirmed_lease_is_safe(
     from openswe.jobs import worker as worker_module
 
     monkeypatch.setattr(worker_module, "_HEARTBEAT_SECONDS", 0.01)
-    monkeypatch.setattr(worker_module, "_RENEW_TIMEOUT_SECONDS", 0.01)
+    renew_timeout = worker_module._RENEW_TIMEOUT_SECONDS
     started, failed, renewed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    lease_loss_reconfirmed = asyncio.Event()
     stopped: list[bool] = []
     finished: list[bool] = []
     hold = Job.hold
 
     async def failing_hold(job: Job) -> Hold:
         if started.is_set():
-            if not recover or not failed.is_set():
+            if failed.is_set() and not recover:
+                lease_loss_reconfirmed.set()
+                return Hold.LOST
+            if not failed.is_set():
                 failed.set()
                 if not recover:
                     job.locked_until = datetime.now(UTC)
                 if hang:
-                    monkeypatch.setattr(worker_module, "_RENEW_TIMEOUT_SECONDS", 1.0)
+                    monkeypatch.setattr(worker_module, "_RENEW_TIMEOUT_SECONDS", renew_timeout)
                     await asyncio.Event().wait()
                 raise OSError("database unavailable")
             result = await hold(job)
@@ -506,11 +537,15 @@ async def test_renewal_failures_retry_only_while_the_confirmed_lease_is_safe(
 
     @worker.register("probe")
     async def probe(job: Job) -> None:
+        if hang:
+            monkeypatch.setattr(worker_module, "_RENEW_TIMEOUT_SECONDS", 0.01)
         started.set()
         try:
             await renewed.wait()
             finished.append(True)
         finally:
+            if hang and not recover:
+                await lease_loss_reconfirmed.wait()
             assert await queue.claim_due(1) == []
             stopped.append(True)
 

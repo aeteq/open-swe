@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, convert_to_messages
+from managed_deepagents._memory_instructions import _memory_update
 from rt.input_messages import InputMessageContext, RunMessage, human_input, system_input
 from rt.routing import Route, RouteClassifier
 
@@ -88,6 +89,7 @@ def test_a_run_no_person_started_is_classified_by_its_latest_event() -> None:
     ]
 
     assert RouteClassifier.latest_task(messages) == "Audit the dependencies"
+    assert RouteClassifier.latest_task([*messages, _memory_update()]) == "Audit the dependencies"
 
 
 def test_a_persons_request_wins_over_a_later_event() -> None:
@@ -130,10 +132,18 @@ async def test_a_confident_choice_is_kept_for_the_thread(
 
     # A specified change runs on Balanced, and the trace records what Jev said about it.
     assert route == Route("balanced")
-    assert route.trace_metadata == {
+    metadata = route.trace_metadata
+    assert isinstance(metadata.pop("jev_latency_ms"), float)
+    assert metadata == {
         "jev_task_type": "lookup",
         "jev_investigate": "no",
         "jev_carve_out": "specified_design",
+        "jev_task_type_confidence": 0.9,
+        "jev_investigate_confidence": 0.9,
+        "jev_carve_out_confidence": 0.9,
+        "jev_task_type_outcome": "accepted",
+        "jev_investigate_outcome": "accepted",
+        "jev_carve_out_outcome": "accepted",
     }
     [asked] = _Classifier.asked
     assert asked["state"] == "Rename the flag"
@@ -173,6 +183,7 @@ async def test_without_a_gateway_key_the_classifier_is_not_asked(
     route = await RouteClassifier().classify([HumanMessage(content="Fix it")])
 
     assert route == Route("default", persist=False)
+    assert route.trace_metadata["jev_error"] == "missing_credentials"
     assert _Classifier.asked == []
 
 

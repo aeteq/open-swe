@@ -9,10 +9,12 @@ packages:
 
 allowBuilds:
   core-js: false
+  dtrace-provider: false
   electron: true
   electron-winstaller: false
   esbuild: true
   node-pty: set this to true or false
+  protobufjs: false
   unrs-resolver: true
 
 # unplugin's typings import "bun"; a hoisted @types/bun would inject Bun globals into ui's tsc.
@@ -61,11 +63,16 @@ overrides:
   mermaid: 12.0.0
   'nanoid@>=3.0.0 <4.0.0': 3.3.19
   postcss: 8.5.28
+  'semver@<5.7.3': 5.7.3
+  'semver@>=6.0.0 <6.3.2': 6.3.2
+  'semver@>=7.0.0 <7.8.6': 7.8.6
   undici: 7.30.2
   yjs: 13.6.33
   'katex@>=0.11.0 <0.18.2': 0.18.10
   'glob@>=9.0.0 <14.0.2': 14.0.6
-  'minimatch@>=7.0.0 <11.0.1': 11.0.9
+  'minimatch@>=7.0.0 <11.0.1': 11.0.10
+  'eas-cli>tar': 8.1.9
+  'eas-cli>ws': 8.23.0
 
 patchedDependencies:
   '@electron/osx-sign@1.3.3': desktop/patches/@electron__osx-sign@1.3.3.patch

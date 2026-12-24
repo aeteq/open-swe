@@ -48,6 +48,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 from langgraph_sdk.errors import (
     APIStatusError,
@@ -62,6 +63,10 @@ from managed_deepagents import (
     ConnectionNotFoundError,
     CredentialAuthorizationRequiredError,
     CredentialStoreError,
+    ManagedRuntime,
+    ManagedThread,
+    RuntimeChannel,
+    ThreadOrigin,
 )
 from managed_deepagents._memory.layers import MemoryLayers
 from managed_deepagents._memory_instructions import create_memory_instructions_middleware
@@ -118,6 +123,7 @@ from runtime_api.loop import (
     MODEL_FALLBACK_KEY,
     MODEL_RESULT,
     MODEL_SELECTION_KEY,
+    MODEL_SWITCH_KEY,
     PREPARE,
     REPLY_MODEL_ID_KEY,
     RUN_ATTEMPT_KEY,
@@ -139,9 +145,13 @@ from runtime_api.loop import (
 from runtime_api.operations import (
     OperationResult,
     PullRequestHead,
+    RunOperation,
     ShellVerdict,
 )
+from runtime_api.provenance import Provenance
 from runtime_api.reports import REPORTS, Reports, ReportsTaken
+from runtime_api.route_questions import TaskDecision
+from runtime_api.tool_messages import MessageView
 from runtime_api.workers import LAUNCH_WORKER
 
 
@@ -313,6 +323,54 @@ async def test_a_tool_call_the_backend_never_answered(
     assert result_message.status == ("success" if failures == 10 else "error")
     assert "secret-token" not in result_message.content
     assert client.post.await_count == attempts
+
+
+async def test_operation_sends_only_requested_state_and_leaves_the_conversation_intact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.tools.run_id", lambda: "run-1")
+    backend = _run_backend()
+    calls: list[RunOperation] = []
+
+    async def answer(_name: str, body: dict[str, JsonValue]) -> BaseModel:
+        calls.append(RunOperation.model_validate(body))
+        return OperationResult(content="done")
+
+    _answering(monkeypatch, backend, answer)
+    sender = Provenance(kind="human", sender="github:alice", surface="web", relayed_from="parent")
+    messages = [
+        HumanMessage(content="request", additional_kwargs=sender.stamp()),
+        HumanMessage(content="guidance", additional_kwargs=Provenance.harness("task").stamp()),
+        ToolMessage(content="large result", tool_call_id="a"),
+    ]
+    original = messages_to_dict(messages)
+    held = {"diff_text": "patch", "other": "unrelated"}
+    runtime = ToolRuntime(
+        state={"messages": messages, STATE_KEY: held},
+        context=None,
+        config={},
+        stream_writer=lambda event: None,
+        tool_call_id="call-1",
+        store=None,
+    )
+    spec = ToolSpec(name="get_thread", description="Read", parameters={"type": "object"})
+    for read in [
+        spec.model_copy(update={"reads": ["messages"], "message_view": MessageView.SENDER}),
+        spec.model_copy(update={"reads": ["diff_text"]}),
+        spec.model_copy(update={"reads_all": True}),
+    ]:
+        served = operation_tool(read, backend)
+        assert served.coroutine is not None
+        await served.coroutine(runtime=runtime)
+
+    thread, review, legacy = calls
+    assert thread.state == {} and thread.messages is not None
+    [asker] = messages_from_dict(thread.messages)
+    assert Provenance.of(asker) == sender and not asker.content
+    assert review.state == {"diff_text": "patch"} and review.messages is None
+    assert legacy.state == held and legacy.messages == original
+    assert messages_to_dict(messages) == original
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
@@ -536,6 +594,67 @@ async def test_an_unreachable_backend_fails_the_run(
 
     with pytest.raises(BackendUnavailableError):
         await graph.ainvoke({"messages": [("user", "hello")]})
+
+
+@pytest.mark.parametrize(
+    ("provider", "scope", "guidance"),
+    [
+        ("github", "other", False),
+        ("slack", "other", True),
+        ("schedule", "other", True),
+        ("github", "external", False),
+    ],
+    ids=["private-github-channel", "slack-channel", "personal-schedule", "public-github-channel"],
+)
+async def test_preparation_receives_memory_guidance_for_the_runs_mount(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    scope: Literal["other", "external"],
+    guidance: bool,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
+    user = (
+        {
+            "identity": "automation-owner",
+            "mda_user_id": "automation-owner",
+            "mda_scheduled_run": True,
+        }
+        if provider == "schedule"
+        else {"mda_source_provider": provider, "mda_source_thread_id": "conversation"}
+    )
+    monkeypatch.setattr(
+        "rt.middleware.get_config",
+        lambda: {"configurable": {"thread_id": "t", "langgraph_auth_user": user}},
+    )
+    catalog = Catalog(sandbox=_IN_SANDBOX, memory=MemoryScope(thread=scope))
+    context = RunContext(run_token="token", catalog=catalog.model_dump(mode="json"))
+    backend = context.run().backend
+    runtime = ManagedRuntime(
+        context=context,
+        thread=ManagedThread(
+            id="t",
+            origin=None
+            if provider == "schedule"
+            else ThreadOrigin(
+                channel=RuntimeChannel(name=provider, provider=provider, event=None), sender=None
+            ),
+        ),
+    )
+    received: list[Prepare] = []
+
+    async def answer(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        if name == PREPARE.name:
+            received.append(Prepare.model_validate(body))
+        return Prepared()
+
+    _answering(monkeypatch, backend, answer)
+    await BackendRunMiddleware(backend).abefore_agent(
+        {"messages": [HumanMessage("Run the task")]}, cast(Runtime, runtime)
+    )
+
+    [request] = received
+    assert request.memory_guidance is guidance
 
 
 @pytest.mark.parametrize("prepared_reads", [False, True])
@@ -1220,11 +1339,19 @@ async def test_the_anthropic_model_the_backend_names_caches_for_an_hour(
     hour = {"type": "ephemeral", "ttl": "1h"}
     system = cast(list[dict[str, object]], payload["system"])
     tools = cast(list[dict[str, object]], payload["tools"])
+    messages = cast(list[dict[str, object]], payload["messages"])
     # The graph's prompt, the run's, the thread's and the conversation's end: Anthropic
-    # rejects a request with more than four breakpoints, so the memory after them has none.
-    assert "Prefers tabs." in cast(str, system[-1]["text"])
+    # rejects a request with more than four breakpoints, so the policy after them has none.
     assert [block.get("cache_control") for block in system] == [hour, hour, hour, None]
-    assert payload["cache_control"] == hour
+    assert "Prefers tabs." not in json.dumps(system)
+    # The person's memory follows the conversation, after its breakpoint, so a run for
+    # someone else, or for no one, still reads this one's conversation from the cache.
+    [message] = messages
+    asked, context = cast(list[dict[str, object]], message["content"])
+    assert asked == {"type": "text", "text": "hi", "cache_control": hour}
+    assert "Prefers tabs." in cast(str, context["text"])
+    assert "cache_control" not in context
+    assert "cache_control" not in payload
     assert all("cache_control" not in tool for tool in tools)
     assert json.dumps(payload).count('"cache_control"') == 4
     assert '"5m"' not in json.dumps(payload)
@@ -1465,9 +1592,13 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
         if selection == "vision"
         else HumanMessage("hi")
     )
+    earlier = [
+        HumanMessage("earlier"),
+        AIMessage("earlier reply", response_metadata={REPLY_MODEL_ID_KEY: primary.model_id}),
+    ]
     with tracing_context(enabled=True):
         result = await graph.ainvoke(
-            {"messages": [message]},
+            {"messages": [*earlier, message]},
             {
                 "callbacks": [LangChainTracer(client=client, project_name="test")],
                 "metadata": {"invocation_id": "turn"},
@@ -1493,6 +1624,13 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
     else:
         assert reply_fallback is None
         assert "model_fallback" not in root_metadata
+    # A reply from another model than the conversation's previous reply says why it changed.
+    reasons = {"route": "routed", "vision": "image_input", "fallback": "provider_fallback"}
+    assert result["messages"][-1].response_metadata.get(MODEL_SWITCH_KEY) == (
+        {"previous": primary.model_id, "reason": reasons[selection]}
+        if selection in reasons
+        else None
+    )
     llms = [run_id for run_id, run in created.items() if run["run_type"] == "llm"]
     assert len(llms) == (2 if selection == "fallback" else 1)
     expected_calls = (
@@ -1852,9 +1990,15 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
     )
     git = turn_git(backend.run)
 
-    async def classify(_self: RouteClassifier, _messages: Sequence[object]) -> Route:
+    classified: list[str] = []
+
+    async def classify(_self: RouteClassifier, messages: Sequence[object]) -> Route:
+        classified.append(RouteClassifier.latest_task(messages))
         await FakeListChatModel(responses=["lookup"]).ainvoke("classify")
-        return Route("default", answers={"task_type": "lookup"})
+        decision = TaskDecision(
+            "default", True, answers={"task_type": "lookup"}, outcomes={"task_type": "accepted"}
+        )
+        return Route("default", answers=decision.answers, decision=decision)
 
     monkeypatch.setattr(RouteClassifier, "classify", classify)
     if not classified_ahead:
@@ -1992,6 +2136,7 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
     assert "created_by" not in reconciled[root_id]
     # The thread's first run, which charts count its threads by.
     assert reconciled[root_id]["thread_start"] is True
+    assert reconciled[root_id]["thread_task_type"] == "lookup"
     assert parent.metadata["created_by"] == "system"
     root_tags = next(patch["tags"] for run_id, patch in updates if run_id == root_id)
     assert isinstance(root_tags, list)
@@ -2017,16 +2162,24 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
         _run_metadata(patch).get("thread_start") for _, patch in updates[previous_update_count:]
     )
     if next_trace_available:
+        assert any(
+            _run_metadata(patch).get("thread_task_type") == "lookup"
+            for _, patch in updates[previous_update_count:]
+        )
         # A Slack branch is a new thread seeded with its source's state, prepared marks
         # included; its first run starts it.
         source = (await graph.aget_state(config)).values
         branch_update_count = len(updates)
+        backend.run.invocation_id = "branch-turn"
+        backend.run.classified = {}
         with tracing_context(enabled=True, parent=parent):
             await graph.ainvoke(
                 {
                     "messages": [("user", "branch")],
                     "open_swe_prepared_for": source["open_swe_prepared_for"],
                     "open_swe_thread": source["open_swe_thread"],
+                    "open_swe_state": source["open_swe_state"],
+                    "open_swe_thread_task_type": source["open_swe_thread_task_type"],
                 },
                 {
                     **config,
@@ -2038,6 +2191,10 @@ async def test_turn_reconciliation_reaches_runtime_root_llm_and_nested_calls(
         assert any(
             _run_metadata(patch).get("thread_start") for _, patch in updates[branch_update_count:]
         )
+        assert not any(
+            "thread_task_type" in _run_metadata(patch) for _, patch in updates[branch_update_count:]
+        )
+        assert classified == ["hello"]
 
 
 @pytest.mark.parametrize("creator", ["system", "known-creator", None])
@@ -2240,7 +2397,12 @@ async def test_backfill_preserves_destination_timing_and_outputs(
         async def git() -> dict[str, JsonValue]:
             return {"ls_git_branch": "feature"}
 
-        trace.end({"ls_git_repo": "org/repo"}, git)
+        started: list[JsonValue] = [{"repo": "org/repo", "branch": "main", "commit": "abc"}]
+
+        async def start_commits() -> dict[str, JsonValue]:
+            return {"open_swe_start_commits": started}
+
+        trace.end({"ls_git_repo": "org/repo"}, git, start_commits)
         await trace.ended()
     child_patch = next(patch for patch in patches if patch["id"] == child.id)
     for patch in patches:
@@ -2259,6 +2421,9 @@ async def test_backfill_preserves_destination_timing_and_outputs(
     assert child.outputs == {"answer": "done"}
     assert root.end_time is None
     assert root.metadata["ls_git_repo"] == child.metadata["ls_git_repo"] == "org/repo"
+    # Where the turn started is the root's alone, never copied onto each of its calls.
+    assert root.metadata["open_swe_start_commits"] == started
+    assert "open_swe_start_commits" not in child.metadata
     assert labeled.metadata["ls_agent_type"] == "subagent"
 
 
@@ -3385,14 +3550,16 @@ async def _launch_worker(
     also: Sequence[ToolCall] = (),
     task_context: str | None = None,
     backend: OpenSweBackend | None = None,
-    launch_args: Mapping[str, str] | None = None,
+    launch_args: Mapping[str, JsonValue] | None = None,
     offered: list[object] | None = None,
     resolves_models: bool = True,
+    resolves_to: str = "coordinator-model",
     trace_project: str | None = None,
 ) -> tuple[list[ToolMessage], list[tuple[str, dict[str, object]]], Mapping[str, object]]:
     """Run a coordinator that launches a worker through deepagents' ``start_async_task``;
     registering it answers with ``task_context``. Unless the backend predates picks
-    (``resolves_models=False``), the launch answers with the model it resolved."""
+    (``resolves_models=False``), the launch answers with the model it resolved: the one
+    picked, else ``resolves_to``."""
     from deepagents.middleware import async_subagents
     from rt.middleware import AsyncWorkerLaunchMiddleware
 
@@ -3416,7 +3583,7 @@ async def _launch_worker(
                 "assignment": "Your assignment: Fix login",
             }
             if resolves_models:
-                reply.update(model_id=body["model_id"] or "coordinator-model", effort="high")
+                reply.update(model_id=body["model_id"] or resolves_to, effort="high")
             return reply
         return {
             "worker": {"worker_thread_id": body["worker_thread_id"], "task_id": "task-1"},
@@ -3575,6 +3742,7 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
                 "instructions": "Fix login",
                 "model_id": None,
                 "effort": None,
+                "user_requested": False,
             },
         ),
         (
@@ -3586,6 +3754,7 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
                 "effort": "high",
                 "worker_thread_id": "worker-thread",
                 "worker_run_id": "worker-run",
+                "user_requested": False,
             },
         ),
     ]
@@ -3595,8 +3764,9 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
     client.runs.create.assert_awaited_once()
 
 
-async def test_a_coordinator_picks_the_model_its_worker_runs_on(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("picks", [True, False], ids=["picked", "inherited"])
+async def test_a_workers_graph_runs_on_the_model_the_backend_resolved(
+    monkeypatch: pytest.MonkeyPatch, picks: bool
 ) -> None:
     from langchain_core.tools import BaseTool
     from runtime_api.models import DEFAULT_ROUTING_PERFORMANCE_MODEL, SUPPORTED_MODELS
@@ -3618,12 +3788,17 @@ async def test_a_coordinator_picks_the_model_its_worker_runs_on(
         update={"models": RunModels(model=coordinator_model, subagent_model=coordinator_model)}
     )
 
+    # Unpicked, the worker inherits the thread's model, which routing may have moved off
+    # the one the coordinator's run started on.
     _, calls, _ = await _launch_worker(
         monkeypatch,
         client,
-        launch_args={"model_id": worker_model_id, "effort": "high"},
+        launch_args={"model_id": worker_model_id, "effort": "high", "user_requested": True}
+        if picks
+        else {},
         offered=offered,
         backend=_run_backend("coordinator-token", catalog=catalog),
+        resolves_to=worker_model_id,
     )
 
     # The model is offered deepagents' launch with the worker's model to pick as well.
@@ -3635,8 +3810,9 @@ async def test_a_coordinator_picks_the_model_its_worker_runs_on(
         assert {"description", "subagent_type", "model_id", "effort"} <= set(schema["properties"])
         assert set(schema["required"]) == {"description", "subagent_type"}
     # The backend hears the pick on both calls, so whichever registers the worker records it.
-    picked = {"model_id": worker_model_id, "effort": "high"}
-    assert [{k: body[k] for k in picked} for _, body in calls] == [picked, picked]
+    resolved = {"model_id": worker_model_id, "effort": "high", "user_requested": picks}
+    asked = resolved if picks else {"model_id": None, "effort": None, "user_requested": False}
+    assert [{k: body[k] for k in resolved} for _, body in calls] == [asked, resolved]
     # The worker's graph is built with its own model, which deepagents summarizes with.
     assert client.runs.create.await_args is not None
     catalog = client.runs.create.await_args.kwargs["context"]["__catalog"]
@@ -3735,7 +3911,13 @@ async def test_a_worker_launch_mda_failed_to_start_is_made_again_while_it_may_pa
     attempts = [body for hook, body in calls if hook == "launch_worker"]
     # Every attempt is the same launch, so one launch still registers one worker.
     assert attempts == [
-        {"tool_call_id": "launch-1", "instructions": "Fix login", "model_id": None, "effort": None}
+        {
+            "tool_call_id": "launch-1",
+            "instructions": "Fix login",
+            "model_id": None,
+            "effort": None,
+            "user_requested": False,
+        }
     ] * len(attempts)
     if launched:
         assert len(attempts) == len(failures) + 1
@@ -4016,6 +4198,116 @@ async def test_mda_retries_only_transient_errors_on_the_fallback(
         with pytest.raises(type(error)) as caught:
             await middleware.awrap_model_call(request, handler)
         assert caught.value is error
+
+
+@pytest.mark.parametrize("shadow_completes", [True, False])
+async def test_shadow_review_does_not_block_the_primary_turn_and_has_bounded_teardown(
+    monkeypatch: pytest.MonkeyPatch, shadow_completes: bool
+) -> None:
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langgraph.runtime import Runtime
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware._current_run_id", lambda: "review-run")
+    monkeypatch.setattr("rt.middleware._run_attempt", lambda: 0)
+    context = RunContext.model_validate(
+        {"graph": "reviewer", "__run_token": "test", "__catalog": _NO_PLAN.model_dump(mode="json")}
+    )
+    middleware = BackendRunMiddleware(context.run().backend)
+    monkeypatch.setattr(middleware, "_ensure_adopted", AsyncMock())
+    monkeypatch.setattr(middleware, "_call_model", AsyncMock(return_value=ModelResponse(result=[])))
+    monkeypatch.setattr(middleware, "_after_agent", AsyncMock())
+    if not shadow_completes:
+        monkeypatch.setattr("rt.middleware._SHADOW_REVIEW_GRACE_SECONDS", 0)
+    started, release, finished, stopped = (asyncio.Event() for _ in range(4))
+
+    async def shadow(*_args: object) -> None:
+        started.set()
+        try:
+            await release.wait()
+            finished.set()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr("rt.middleware.TeamReview.run", shadow)
+    state: RunState = {"messages": []}
+    request = ModelRequest(model=FakeListChatModel(responses=["ok"]), messages=[], state=state)
+    async with asyncio.timeout(2):
+        try:
+            await middleware.awrap_model_call(request, AsyncMock())
+            await started.wait()
+            assert not stopped.is_set()
+            if shadow_completes:
+                release.set()
+            await middleware.aafter_agent(state, Runtime())
+            assert stopped.is_set()
+            assert finished.is_set() is shadow_completes
+        finally:
+            await middleware._finish_team_review(cancel=True)
+
+
+@pytest.mark.parametrize("hook", ["abefore_model", "aafter_model", "aafter_agent"])
+async def test_interrupted_review_hook_joins_shadow_cancellation(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langgraph.runtime import Runtime
+
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.middleware._current_run_id", lambda: "review-run")
+    monkeypatch.setattr("rt.middleware._run_attempt", lambda: 0)
+    context = RunContext.model_validate(
+        {"graph": "reviewer", "__run_token": "test", "__catalog": _NO_PLAN.model_dump(mode="json")}
+    )
+    middleware = BackendRunMiddleware(context.run().backend)
+    adopt = AsyncMock()
+    monkeypatch.setattr(middleware, "_ensure_adopted", adopt)
+    monkeypatch.setattr(middleware, "_call_model", AsyncMock(return_value=ModelResponse(result=[])))
+    shadow_started, hook_started, shadow_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    queued_dispatch = asyncio.Event()
+
+    async def shadow(*_args: object) -> None:
+        slot = asyncio.Semaphore(1)
+
+        async def active() -> None:
+            async with slot:
+                shadow_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    shadow_stopped.set()
+
+        async def queued() -> None:
+            async with slot:
+                queued_dispatch.set()
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(active())
+            group.create_task(queued())
+
+    async def pending_hook(*_args: object) -> None:
+        hook_started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr("rt.middleware.TeamReview.run", shadow)
+    request = ModelRequest(
+        model=FakeListChatModel(responses=["ok"]), messages=[], state={"messages": []}
+    )
+    async with asyncio.timeout(2):
+        try:
+            await middleware.awrap_model_call(request, AsyncMock())
+            await shadow_started.wait()
+            adopt.side_effect = pending_hook
+            turn = asyncio.create_task(getattr(middleware, hook)(request.state, Runtime()))
+            await hook_started.wait()
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+            assert shadow_stopped.is_set()
+            assert not queued_dispatch.is_set()
+        finally:
+            await middleware._finish_team_review(cancel=True)
 
 
 async def test_a_model_call_paused_for_a_connection_is_not_retried_on_the_fallback(

@@ -76,12 +76,22 @@ def engine() -> AsyncEngine:
     global _ENGINE, _ENGINE_URI
     database_uri = uri()
     if _ENGINE is None or _ENGINE_URI != database_uri:
+        cache_size = ENV.POSTGRES_STATEMENT_CACHE_SIZE
+        url = make_url(database_uri)
+        if cache_size.optional() is not None or "prepared_statement_cache_size" not in url.query:
+            url = url.update_query_dict(
+                {"prepared_statement_cache_size": str(cache_size.get_int(25))}
+            )
         _ENGINE = create_async_engine(
-            database_uri,
-            pool_size=ENV.ANALYTICS_POOL_SIZE.get_int(20),
-            max_overflow=ENV.ANALYTICS_POOL_OVERFLOW.get_int(20),
+            url,
+            pool_size=ENV.ANALYTICS_POOL_SIZE.get_int(5),
+            max_overflow=ENV.ANALYTICS_POOL_OVERFLOW.get_int(35),
             pool_timeout=ENV.ANALYTICS_POOL_TIMEOUT_SECONDS.get_int(5),
-            connect_args={"server_settings": {"application_name": "open-swe"}},
+            pool_recycle=ENV.POSTGRES_POOL_RECYCLE_SECONDS.get_int(600),
+            connect_args={
+                "server_settings": {"application_name": "open-swe"},
+                "statement_cache_size": cache_size.get_int(25),
+            },
         )
         event.listen(_ENGINE.sync_engine, "connect", _set_search_path)
         event.listen(_ENGINE.sync_engine, "before_cursor_execute", _query_started)
@@ -96,6 +106,8 @@ def engine() -> AsyncEngine:
 def _set_search_path(dbapi_connection: DBAPIConnection, record: ConnectionPoolEntry) -> None:
     # Once per connection instead of SET LOCAL in every transaction. Not as a
     # startup parameter, which PgBouncer refuses unless told to track it.
+    if isinstance(dbapi_connection, AdaptedConnection):
+        record.info["postgres_pid"] = dbapi_connection.driver_connection.get_server_pid()
     autocommit = dbapi_connection.autocommit
     dbapi_connection.autocommit = True
     cursor = dbapi_connection.cursor()
@@ -156,6 +168,7 @@ def _log_slow_query(conn: Connection, statement: str | None, failed: bool) -> No
             "Slow PostgreSQL query",
             extra={
                 "duration_ms": round(duration_ms, 2),
+                "postgres_pid": conn.info.get("postgres_pid"),
                 "sql_statement": statement,
                 "query_failed": failed,
             },
@@ -186,8 +199,20 @@ async def connection() -> AsyncIterator[AsyncConnection]:
 
 @asynccontextmanager
 async def transaction() -> AsyncIterator[AsyncConnection]:
-    async with engine().begin() as conn:
-        yield conn
+    async with engine().connect() as conn:
+        threshold = ENV.POSTGRES_SLOW_QUERY_MS.get_int(1000)
+        pid = conn.info.get("postgres_pid")
+        started = perf_counter()
+        try:
+            async with conn.begin():
+                yield conn
+        finally:
+            duration_ms = (perf_counter() - started) * 1000
+            if 0 < threshold <= duration_ms:
+                logger.warning(
+                    "Slow PostgreSQL transaction",
+                    extra={"postgres_pid": pid, "transaction_duration_ms": round(duration_ms, 2)},
+                )
 
 
 @asynccontextmanager

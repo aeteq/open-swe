@@ -14,6 +14,7 @@ and the person a run acts as; the backend's other threads are written with its k
 """
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -43,6 +44,7 @@ from managed_deepagents._steering import TAKEABLE_METADATA_KEY
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from pydantic_core import from_json
 from runtime_api.provenance import Provenance
+from runtime_api.slack import AUTOMATIC_TURN
 
 from openswe import dispatch
 from openswe.agent_api.client import (
@@ -50,8 +52,12 @@ from openswe.agent_api.client import (
     MDA_GRAPH_METADATA_KEY,
     MDA_STUDIO_READ_HEADERS,
     MDA_WORKER_GRAPH_ID,
+    RemoteRuntimeConfigurationError,
     mda_runtime_api_key,
     mda_runtime_url,
+    poorwill_runtime_api_key,
+    poorwill_runtime_configured,
+    poorwill_runtime_url,
     remote_run_context,
 )
 from openswe.agent_api.connections import ACTING_USER_KEY, SENDER_USER_KEY, TENANT_RUN_KEY
@@ -60,7 +66,9 @@ from openswe.source_context import SourceContext
 from openswe.threads import index
 from openswe.threads.index import (
     INDEXED_FIELDS,
+    MDA_DEPLOYMENT_KEY,
     MDA_TENANT_KEY,
+    POORWILL,
     IndexedThread,
     Runtime,
     ThreadStatus,
@@ -105,6 +113,7 @@ _TOKEN_METADATA_KEYS: Final = (
     "dashboard_ttft_started_at_ms",
     "dashboard_submitted_at_ms",
     "dashboard_client",
+    AUTOMATIC_TURN,
     "slack_trigger_ts",
     "slack_trigger",
     # Whether that message queued behind a run still going in its thread, so its reports
@@ -146,6 +155,11 @@ _MDA_BLOB_READ_SECONDS: Final = 60.0
 _BLOB_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
 _object = TypeAdapter(dict[str, JsonValue])
+# What a sandbox deployment refuses in a run-create body: a run there runs only on a
+# thread that exists, every run is kept, and no run posts a webhook.
+_SANDBOX_REFUSED_RUN_FIELDS: Final = ("if_not_exists", "on_completion", "webhook")
+# A sandbox deployment runs one program, which answers only to the assistant "agent".
+_SANDBOX_ASSISTANT_ID: Final = "agent"
 
 
 def now_ms() -> int:
@@ -164,6 +178,16 @@ class _RunError(BaseModel):
 
 class _ErroredThread(BaseModel):
     error: _RunError | None = None
+
+
+class _ServerHost(BaseModel):
+    kind: str | None = None
+
+
+class _ServerInfo(BaseModel):
+    """What the backend reads of a deployment's ``/info``."""
+
+    host: _ServerHost | None = None
 
 
 type RunStatus = Literal["pending", "running", "success", "error", "timeout", "interrupted"]
@@ -221,6 +245,21 @@ class MdaRun(BaseModel):
 
 
 _runs = TypeAdapter(list[MdaRun])
+
+
+class _StoredMessage(BaseModel):
+    message: JsonValue
+
+
+class _MessagesPage(BaseModel):
+    """A page of a sandbox deployment's ``GET /threads/{id}/messages``."""
+
+    items: list[_StoredMessage]
+    next: str | None = None
+
+
+# The most messages a page of a sandbox deployment's GET /threads/{id}/messages holds.
+_MESSAGES_PAGE: Final = 100
 # Enough newest runs to see past the follow-ups a live run took (MDA's steering).
 _LATEST_RUN_LOOKBACK: Final = 20
 # Without a select MDA lists each run whole, its kwargs (input, config, context) included.
@@ -382,8 +421,8 @@ class MdaRuntime:
 
     @staticmethod
     async def user_routed_project(user: User) -> str | None:
-        """The separate project ``user``'s runs trace into, from their current groups as
-        their stored LangSmith login reads them, or ``None`` for the default project."""
+        """The separate project ``user``'s runs trace into, from their current LangSmith
+        User Groups, or ``None`` for the default project."""
         from openswe.dashboard.langsmith_login import LangSmithLogin
 
         identities = [item for item in user.identities if item.provider == "langsmith"]
@@ -392,14 +431,25 @@ class MdaRuntime:
         groups = await LangSmithLogin().user_group_ids(user, identities[0].external_id)
         return MdaRuntime.routed_project(groups)
 
-    def __init__(self, url: str) -> None:
+    def __init__(
+        self, url: str, *, sandbox: bool | None = None, api_key: str | None = None
+    ) -> None:
+        """``sandbox`` says whether the deployment is a sandbox deployment; ``None`` reads
+        it from its ``/info`` (:meth:`on_sandbox`). ``api_key`` is the LangSmith key it is
+        called with; ``None`` is ``MDA_RUNTIME_API_KEY``'s, read on each call."""
         self.url = url
+        self._api_key = api_key
         self._mda_threads: set[str] = set()
         # Each channel thread's conversation on MDA, (provider, key), with when it was read;
         # the most recently used ones.
         self._channel_conversations: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
         self._info_cache: tuple[int, bytes, dict[str, str], float] | None = None
         self._info_lock = asyncio.Lock()
+        self._sandbox = sandbox
+
+    def api_key(self) -> str | None:
+        """The LangSmith key the backend calls this deployment with."""
+        return self._api_key or mda_runtime_api_key()
 
     async def info(self) -> tuple[int, bytes, dict[str, str]]:
         """MDA's ``/info``, cached for 5 minutes once a ``200`` read succeeds."""
@@ -426,6 +476,59 @@ class MdaRuntime:
                 )
             return response.status_code, response.content, headers
 
+    async def on_sandbox(self) -> bool:
+        """Whether the deployment is a sandbox deployment (poorwill), as its ``/info`` says.
+
+        A sandbox deployment refuses parts of the Agent Server API the backend otherwise
+        uses: some of a run-create body's fields (:meth:`fit_run`), ``select`` on thread
+        searches and state reads, and history filters. Read once; while ``/info`` can't be
+        read the deployment counts as an Agent Server.
+        """
+        if self._sandbox is None:
+            try:
+                status, content, _ = await self.info()
+            except httpx2.HTTPError:
+                logger.warning("Could not read MDA's /info", exc_info=True)
+                return False
+            if status != httpx2.codes.OK:
+                return False
+            try:
+                host = _ServerInfo.model_validate_json(content).host
+            except ValueError:
+                logger.warning("MDA's /info is not a server description")
+                return False
+            self._sandbox = host is not None and host.kind == "sandbox"
+        return self._sandbox
+
+    async def fit_run(
+        self,
+        thread_id: str,
+        run: dict[str, JsonValue],
+        *,
+        thread_metadata: Mapping[str, JsonValue],
+    ) -> dict[str, JsonValue]:
+        """``run``, a run-create body, as the deployment takes it.
+
+        A sandbox deployment refuses the fields in ``_SANDBOX_REFUSED_RUN_FIELDS`` and any
+        ``multitask_strategy`` but ``enqueue``: there the thread is made before the run, and
+        a run begun while another holds the thread waits behind it. It sends no completion
+        webhook: the thread status job completes its runs (``complete_unannounced_runs``). An MDA channel made its own threads.
+        """
+        if not await self.on_sandbox():
+            return run
+        if dispatch.channel_of(thread_metadata) is None:
+            await self.ensure_remote_thread(thread_id)
+        fitted = {
+            key: value for key, value in run.items() if key not in _SANDBOX_REFUSED_RUN_FIELDS
+        }
+        if fitted.get("multitask_strategy", "enqueue") != "enqueue":
+            del fitted["multitask_strategy"]
+        # The Open SWE graph is the deployment's one program there. Any other graph is
+        # left as named, and the deployment refuses it.
+        if fitted.get("assistant_id") == MDA_GRAPH_ID:
+            fitted["assistant_id"] = _SANDBOX_ASSISTANT_ID
+        return fitted
+
     def _client(
         self,
         extra: Mapping[str, str],
@@ -435,7 +538,7 @@ class MdaRuntime:
         read_timeout: float | None = None,
     ) -> httpx2.AsyncClient:
         headers = dict(extra)
-        if api_key := mda_runtime_api_key():
+        if api_key := self.api_key():
             headers["x-api-key"] = api_key
         return httpx2.AsyncClient(
             base_url=self.url,
@@ -524,7 +627,7 @@ class MdaRuntime:
         brings its own pool would.
         """
         headers = {"User-Agent": f"langgraph-sdk-py/{langgraph_sdk.__version__}"}
-        if api_key := mda_runtime_api_key():
+        if api_key := self.api_key():
             headers["x-api-key"] = api_key
         return LangGraphClient(  # langgraph-client: MDA writes on the loop's pooled connections
             httpx.AsyncClient(  # httpx-sdk: the LangGraph SDK takes only an httpx client
@@ -743,7 +846,7 @@ class MdaRuntime:
     async def _agent_auth(self, *, deployment_id: str | None = None) -> AgentAuth | None:
         """Agent Auth in the deployment's workspace, asked with the key the backend calls
         MDA with; ``None`` without either. ``deployment_id`` to read what it owns."""
-        api_key = mda_runtime_api_key()
+        api_key = self.api_key()
         workspace = await self._workspace()
         if not api_key or not workspace:
             return None
@@ -760,8 +863,13 @@ class MdaRuntime:
         )
 
     @staticmethod
-    async def new_thread_metadata(metadata: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-        """A new thread's index ``metadata``, with the MDA tenant it is created in.
+    async def new_thread_metadata(
+        metadata: Mapping[str, JsonValue], *, poorwill: bool = False
+    ) -> dict[str, JsonValue]:
+        """A new thread's index ``metadata``, with the MDA tenant it is created in, and
+        ``MDA_DEPLOYMENT_KEY`` when ``poorwill`` puts it on the poorwill deployment:
+        only the backend's own code decides that, never the metadata a caller sent. A
+        poorwill thread has no tenant, whatever the flag or the caller names.
 
         The tenant is the one the server code that built ``metadata`` named (the caller's
         authorized workspace), else Robin's sign-in workspace. None while
@@ -773,7 +881,13 @@ class MdaRuntime:
         workspace, where Agent Auth resolves its people's principals.
         """
         values = dict(metadata)
+        values.pop(MDA_DEPLOYMENT_KEY, None)
         named = values.pop(MDA_TENANT_KEY, None)
+        if poorwill:
+            # Poorwill takes no tenant: the backend writes the thread with its key, and its
+            # runs act as no one, as on MDA with ``MDA_TENANT_SCOPED_THREADS`` off.
+            values[MDA_DEPLOYMENT_KEY] = POORWILL
+            return values
         if values.get(MDA_GRAPH_METADATA_KEY) == MDA_WORKER_GRAPH_ID:
             if isinstance(named, str) and named:
                 values[MDA_TENANT_KEY] = named
@@ -849,6 +963,15 @@ class MdaRuntime:
         except httpx2.HTTPError, ChannelThreadError:
             logger.warning("Could not interrupt an MDA run", extra=extra, exc_info=True)
             return False
+        if response.status_code == httpx2.codes.CONFLICT:
+            # A sandbox deployment answers 409 for a run that has already ended.
+            try:
+                ended = await self.run(thread_id, run_id)
+            except httpx2.HTTPError, ValueError:
+                logger.warning("Could not read an MDA run", extra=extra, exc_info=True)
+                ended = None
+            if ended is not None and not ended.active:
+                return True
         if response.is_error:
             logger.warning(
                 "Could not interrupt an MDA run",
@@ -865,8 +988,26 @@ class MdaRuntime:
         response.raise_for_status()
         return MdaRun.model_validate(response.json())
 
+    async def run_output(self, thread_id: str, run_id: str) -> dict[str, JsonValue]:
+        """What an ended run left: the thread's values when it ended, or ``__error__`` with
+        why it failed. Read by joining the run, which answers at once for one that ended."""
+        async with self.read_http as client:
+            response = await client.get(f"/threads/{thread_id}/runs/{run_id}/join", timeout=10.0)
+        response.raise_for_status()
+        return _object.validate_python(response.json())
+
     async def run_checkpoint(self, thread_id: str, run_id: str) -> dict[str, JsonValue]:
         """Read the newest root checkpoint written by this run."""
+        if await self.on_sandbox():
+            # A sandbox deployment keeps one state, its latest run's, and filters no history.
+            async with self.read_http as client:
+                response = await client.get(f"/threads/{thread_id}/state", timeout=10.0)
+            response.raise_for_status()
+            state = _object.validate_python(response.json())
+            written_by = state.get("metadata")
+            if isinstance(written_by, dict) and written_by.get("run_id") == run_id:
+                return state
+            return {}
         async with self.read_http as client:
             response = await client.post(
                 f"/threads/{thread_id}/history",
@@ -1107,6 +1248,7 @@ class MdaRuntime:
                 and not thread_metadata.get("model_route")
                 and configurable.get("model_selection") != "explicit"
                 and configurable.get("source") != "incidents_agent"
+                and AUTOMATIC_TURN not in token_metadata
             )
             else None
         )
@@ -1163,7 +1305,11 @@ class MdaRuntime:
         context.update(trace_access)
         context.pop("__owner_group_stamps", None)
         context.pop(TRACE_PROJECT_KEY, None)
-        context["__trace_project"] = trace_project
+        # The poorwill deployment traces where the one at MDA_RUNTIME_URL does, so trace
+        # links, costs and feedback find its runs in the same default project.
+        context["__trace_project"] = trace_project or (
+            default_trace_project() if thread_metadata.get(MDA_DEPLOYMENT_KEY) == POORWILL else None
+        )
         # No trace to nest in, unless the run's start sends its own trace headers (a
         # dashboard send): otherwise the run nests in the send trace its thread kept,
         # where the cost lookup, which matches a run by its own root, never finds it.
@@ -1246,7 +1392,8 @@ class MdaRuntime:
             "if_not_exists": "create",
             # A follow-up waits behind the live run. Any other run begun since the caller
             # found the thread idle is never stopped or queued behind here: the start is
-            # refused, and the caller sends it as a follow-up instead.
+            # refused, and the caller sends it as a follow-up instead. A sandbox deployment
+            # queues it (:meth:`fit_run`).
             "multitask_strategy": "enqueue" if start.follow_up is not None else "reject",
         }
         if start.command is not None:
@@ -1267,9 +1414,11 @@ class MdaRuntime:
         *,
         starting_ms: int,
         write: ChannelWrite,
+        thread_metadata: Mapping[str, JsonValue],
         trace_headers: Mapping[str, str] | None = None,
     ) -> str:
-        """Create ``run``, rewritten by :meth:`run_payload`, and return its id.
+        """Create ``run``, rewritten by :meth:`run_payload` and fitted to the deployment
+        (:meth:`fit_run`) with the thread's ``thread_metadata``, and return its id.
 
         ``write`` (:meth:`write_for`) starts the run in its channel conversation or tenant,
         as the person it names; with no headers the run is the backend key's own.
@@ -1277,10 +1426,11 @@ class MdaRuntime:
         ``trace_headers`` name the LangSmith trace the run nests in. A run MDA refuses
         raises :class:`RunRefused` with MDA's status.
         """
+        fitted = await self.fit_run(thread_id, dict(run), thread_metadata=thread_metadata)
         async with self.http as client:
             response = await client.post(
                 f"/threads/{thread_id}/runs",
-                json=dict(run),
+                json=fitted,
                 headers={**(trace_headers or {}), **write.headers},
             )
         if response.is_error:
@@ -1338,6 +1488,26 @@ class _MdaThreads(_SdkThreads):
             )
             response.raise_for_status()
 
+    async def messages(self, thread_id: str) -> list[JsonValue]:
+        """Every message of the thread, oldest first, paged from ``/threads/{id}/messages``.
+
+        A sandbox deployment's state holds only the newest messages (its
+        ``values.messages_window``); this route holds them all.
+        """
+        messages: list[JsonValue] = []
+        cursor: str | None = ""
+        async with self.runtime.read_http as client:
+            while cursor is not None:
+                response = await client.get(
+                    f"/threads/{thread_id}/messages",
+                    params={"after": cursor, "limit": str(_MESSAGES_PAGE)},
+                )
+                response.raise_for_status()
+                page = _MessagesPage.model_validate_json(response.content)
+                messages.extend(item.message for item in page.items)
+                cursor = page.next
+        return messages
+
     async def delete(self, thread_id: str) -> None:
         write = await self.runtime.backend_write(thread_id)
         try:
@@ -1380,7 +1550,10 @@ class _MdaThreads(_SdkThreads):
 
     async def blob(self, thread_id: str, digest: str) -> tuple[bytes, str] | None:
         """An image MDA offloaded from the thread's state, with its type; ``None`` when MDA
-        has no such blob. The thread's messages name it by ``deepagents_blob``."""
+        has no such blob. The thread's messages name it by ``deepagents_blob``.
+
+        Only an Agent Server serves blobs; on a sandbox deployment read the thread's sandbox
+        (:meth:`sandbox_blobs`)."""
         if not _BLOB_DIGEST.fullmatch(digest):
             return None
         async with self.runtime.blob_http as client:
@@ -1390,11 +1563,50 @@ class _MdaThreads(_SdkThreads):
         response.raise_for_status()
         return response.content, response.headers.get("content-type", "application/octet-stream")
 
+    async def sandbox_blobs(
+        self, sandbox_id: str, digests: Iterable[str]
+    ) -> dict[str, tuple[bytes, str]]:
+        """The images MDA offloaded to ``/blobs/<digest>`` in the sandbox ``sandbox_id``, for
+        each of ``digests`` it holds, with their types, read as MDA's own blob route reads
+        them on a deployment that serves them.
+
+        All of them are read together, the sandbox connected and asked once, so a copy with
+        many images starts a stopped sandbox once, not per image. Bytes count only when they
+        hash to their digest, since a sandbox is agent-writable. Past
+        ``_MDA_BLOB_READ_SECONDS`` it raises ``httpx2.ReadTimeout``, as the blob pool would."""
+        # These import deepagents, which the web app doesn't load.
+        from managed_deepagents._sandbox_blob_route import (  # noqa: PLC0415, PLC2701
+            _media_type as blob_media_type,
+        )
+        from managed_deepagents._sandbox_blobs import BLOBS_PREFIX  # noqa: PLC0415, PLC2701
+
+        from openswe.sandboxes.connect import connect_sandbox  # noqa: PLC0415 -- deepagents
+
+        wanted = [digest for digest in dict.fromkeys(digests) if _BLOB_DIGEST.fullmatch(digest)]
+        if not wanted:
+            return {}
+        try:
+            async with asyncio.timeout(_MDA_BLOB_READ_SECONDS):
+                sandbox = await connect_sandbox(sandbox_id)
+                downloads = await sandbox.adownload_files(
+                    [f"{BLOBS_PREFIX}/{digest}" for digest in wanted]
+                )
+        except TimeoutError as exc:
+            raise httpx2.ReadTimeout("the thread's sandbox did not answer in time") from exc
+        found: dict[str, tuple[bytes, str]] = {}
+        for digest, download in zip(wanted, downloads, strict=True):
+            data = download.content
+            if data is not None and hashlib.sha256(data).hexdigest() == digest:
+                found[digest] = (data, blob_media_type(data))
+        return found
+
     async def indexed(self, thread_id: str) -> IndexedThread | None:
+        search: dict[str, JsonValue] = {"ids": [thread_id], "limit": 1}
+        if not await self.runtime.on_sandbox():
+            # A sandbox deployment selects nothing; its search sends a thread's first message.
+            search["select"] = list(INDEXED_FIELDS)
         async with self.runtime.read_http as client:
-            response = await client.post(
-                "/threads/search", json={"ids": [thread_id], "limit": 1, "select": INDEXED_FIELDS}
-            )
+            response = await client.post("/threads/search", json=search)
         response.raise_for_status()
         found = response.json()
         return next(
@@ -1439,10 +1651,13 @@ class _MdaThreads(_SdkThreads):
         """The thread's state on MDA: ``mda`` in ``timings`` is the read with its body, and
         ``parse`` this backend's parse and validation of it."""
         record = timings if timings is not None else {}
+        # A sandbox deployment selects nothing: its whole state is read, and selected here.
+        project = select if select and await self.runtime.on_sandbox() else None
         with phase(record, "mda"):
             async with self.runtime.read_http as client:
                 response = await client.get(
-                    f"/threads/{thread_id}/state", params={"select": select} if select else None
+                    f"/threads/{thread_id}/state",
+                    params={"select": select} if select and project is None else None,
                 )
         response.raise_for_status()
         with phase(record, "parse"):
@@ -1452,7 +1667,7 @@ class _MdaThreads(_SdkThreads):
                 raise ValueError(
                     f"Expected JSON object from thread state, got {type(parsed).__name__}"
                 )
-            return parsed
+            return _selected_state(parsed, project) if project else parsed
 
     async def has_active_run(self, thread_id: str) -> bool:
         for status in ("pending", "running"):
@@ -1466,11 +1681,25 @@ class _MdaThreads(_SdkThreads):
         return False
 
 
+def _selected_state(state: dict[str, JsonValue], select: list[str]) -> dict[str, JsonValue]:
+    """``state`` cut to ``select`` as the Agent Server's state read cuts it: top-level
+    fields by name, and ``values.<key>`` for one key of the values."""
+    selected = {key: value for key, value in state.items() if key in select}
+    values = state.get("values")
+    value_keys = [field.removeprefix("values.") for field in select if field.startswith("values.")]
+    if "values" not in select and value_keys and isinstance(values, dict):
+        selected["values"] = {key: values[key] for key in value_keys if key in values}
+    return selected
+
+
 class Runtimes:
-    """This deployment's Agent Server, and the MDA deployment."""
+    """This deployment's Agent Server, and the MDA deployments: the one at
+    ``MDA_RUNTIME_URL``, and the poorwill one at ``MDA_POORWILL_RUNTIME_URL`` that some
+    people's dashboard threads run on (``MDA_DEPLOYMENT_KEY``)."""
 
     def __init__(self) -> None:
         self._mda: MdaRuntime | None = None
+        self._poorwill: MdaRuntime | None = None
 
     @property
     def local(self) -> _SdkThreads:
@@ -1486,10 +1715,59 @@ class Runtimes:
 
     @property
     def mda(self) -> _MdaThreads:
+        """The deployment at ``MDA_RUNTIME_URL``, where MDA's channels make their threads."""
         return _MdaThreads(self.mda_runtime)
 
-    def runs_on(self, runtime: Runtime) -> _SdkThreads:
-        return self.mda if runtime == "mda" else self.local
+    @property
+    def poorwill_runtime(self) -> MdaRuntime | None:
+        """The deployment at ``MDA_POORWILL_RUNTIME_URL``; ``None`` while it is unset."""
+        url = poorwill_runtime_url()
+        if url is None:
+            return None
+        if self._poorwill is None or self._poorwill.url != url:
+            self._poorwill = MdaRuntime(url, api_key=poorwill_runtime_api_key())
+        return self._poorwill
+
+    def mda_runtime_for(self, metadata: Mapping[str, JsonValue]) -> MdaRuntime:
+        """The MDA deployment the thread with ``metadata`` runs on.
+
+        A thread made on the poorwill deployment stays there. If ``MDA_POORWILL_RUNTIME_URL``
+        is unset meanwhile, it can't be reached, and a call for it fails as for a thread
+        that deployment lacks.
+        """
+        if metadata.get(MDA_DEPLOYMENT_KEY) == POORWILL:
+            runtime = self.poorwill_runtime
+            if runtime is None:
+                raise RemoteRuntimeConfigurationError(
+                    "The thread runs on the poorwill deployment, and MDA_POORWILL_RUNTIME_URL "
+                    "is unset"
+                )
+            return runtime
+        return self.mda_runtime
+
+    def mda_for(self, metadata: Mapping[str, JsonValue]) -> _MdaThreads:
+        if metadata.get(MDA_DEPLOYMENT_KEY) == POORWILL:
+            return _MdaThreads(self.mda_runtime_for(metadata))
+        return self.mda
+
+    async def mda_runtime_of(self, thread_id: str) -> MdaRuntime:
+        """The MDA deployment ``thread_id`` runs on, from the index; the one at
+        ``MDA_RUNTIME_URL`` for a thread the index lacks, or while there is no poorwill
+        deployment."""
+        if not poorwill_runtime_configured():
+            return self.mda_runtime
+        thread = await index.get(thread_id)
+        return self.mda_runtime_for(thread.metadata if thread is not None else {})
+
+    async def mda_of(self, thread_id: str) -> _MdaThreads:
+        if not poorwill_runtime_configured():
+            return self.mda
+        thread = await index.get(thread_id)
+        return self.mda_for(thread.metadata if thread is not None else {})
+
+    def runs_on(self, runtime: Runtime, metadata: Mapping[str, JsonValue]) -> _SdkThreads:
+        """Where a thread with ``runtime`` and ``metadata`` (its index entry's) runs."""
+        return self.mda_for(metadata) if runtime == "mda" else self.local
 
 
 RUNTIMES: Final = Runtimes()

@@ -9,9 +9,9 @@ from uuid import uuid7
 
 import httpx2
 from langgraph.config import get_config
-from langgraph.prebuilt import InjectedState
 from pydantic import JsonValue, TypeAdapter
 
+from openswe.agent_api.tool_state import StateKeys
 from openswe.analytics.usage import record_reviewer_publication
 from openswe.audit_logs.tools import audit_tool
 from openswe.dashboard.settings import get_settings
@@ -216,7 +216,18 @@ async def _record_reviewer_usage(**kwargs: Any) -> None:
 @audit_tool()
 async def publish_review(
     ranking: list[str],
-    state: Annotated[dict[str, Any] | None, InjectedState] = None,
+    state: Annotated[
+        dict[str, object] | None,
+        StateKeys(
+            "diff_text",
+            "diff_line_set",
+            "review_earlier_finding_ids",
+            "review_approval_errors",
+            "review_config_errors",
+            "review_skills_unavailable",
+            "review_approval_policy",
+        ),
+    ] = None,
     assessment: ReviewAssessment | None = None,
     summary: str = "",
 ) -> dict[str, Any]:
@@ -473,6 +484,7 @@ async def _publish_review_async(
     approval_errors = _state_errors(state, "review_approval_errors")
     config_errors = _state_errors(state, "review_config_errors")
     skills_unavailable = not apps_only and (state or {}).get("review_skills_unavailable") is True
+    gives_verdict = assessment is not None
     if apps_only:
         approval_errors = config_errors = []
         assessment = None
@@ -594,6 +606,10 @@ async def _publish_review_async(
             "skipped_empty_re_review": True,
         }
 
+    keeps_verdict = (
+        not gives_verdict and not open_unpublished and not approval_errors and not config_errors
+    )
+
     # With nothing new to surface, skip the "no issues found" summary if Open
     # SWE has already reviewed this PR — the user already saw the previous
     # result, and posting another summary on every push is noise. We can't rely
@@ -644,7 +660,11 @@ async def _publish_review_async(
             head_sha=head_sha,
             findings=await list_findings_async(thread_id),
         )
-        await ApprovalWithdrawal(owner=owner, repo=repo, number=pr_number).attempt(token=token)
+        await ApprovalWithdrawal(
+            owner=owner, repo=repo, number=pr_number, keep_head=keeps_verdict
+        ).attempt(token=token)
+        if not keeps_verdict:
+            await PullRequestApproval.record_auto_approval(owner, repo, pr_number, "")
         await _withdraw_open_swe_change_requests(
             owner=owner, repo=repo, pr_number=pr_number, token=token
         )
@@ -913,7 +933,7 @@ async def _publish_review_async(
             owner=owner,
             repo=repo,
             number=pr_number,
-            keep_head=approval_id is not None,
+            keep_head=approval_id is not None or keeps_verdict,
             expected_base_sha=base_sha if approval_id is not None or self_approved else None,
             review_id=review_id if isinstance(review_id, int) else None,
         ).attempt(token=token)
@@ -927,9 +947,10 @@ async def _publish_review_async(
             and not unresolvable_findings
             and isinstance(review_id, int)
         )
-        await PullRequestApproval.record_auto_approval(
-            owner, repo, pr_number, head_sha if kept else ""
-        )
+        if not keeps_verdict:
+            await PullRequestApproval.record_auto_approval(
+                owner, repo, pr_number, head_sha if kept else ""
+            )
         if not config_errors:
             await _withdraw_open_swe_change_requests(
                 owner=owner, repo=repo, pr_number=pr_number, token=token
@@ -953,6 +974,7 @@ async def _publish_review_async(
                 approved=approved,
                 dry_run=dry_run,
                 run_id=langgraph_run_id,
+                thread_id=thread_id,
                 policy_sha256=PublishedAssessment.policy_digest(
                     policy if isinstance(policy, str) else None
                 ),

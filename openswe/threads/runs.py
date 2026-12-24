@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, m
 from runtime_api.images import ImageResizer
 from runtime_api.provenance import Provenance
 
+from openswe.agent_api.client import poorwill_runtime_configured
 from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.bridge.local_access_policy import LocalAccess
 from openswe.config import ENV
@@ -79,6 +80,7 @@ from openswe.threads.creation import create_thread
 from openswe.threads.identity import ThreadIdentity
 from openswe.threads.index import MDA_TENANT_KEY, SandboxAlreadyBoundError, ThreadExistsError
 from openswe.threads.principals import STARTED_BY_ID, STARTED_BY_NAME, Principal, ThreadType
+from openswe.threads.side_chat import SideChat
 from openswe.threads.start_request import StartRequest
 from openswe.threads.store import MAC_THREAD, THREADS
 from openswe.threads.summary import (
@@ -97,10 +99,13 @@ from openswe.users import User
 from openswe.users.repository_defaults import RepositoryDefaults
 from openswe.utils.dashboard_handoff import (
     DASHBOARD_HANDOFF_BODY,
+    DICTATION_KEY,
     RELAYED_FROM_KEY,
     REPLIES_KEY,
+    DictationMetadata,
     PassageReply,
     dashboard_input_context,
+    dictation_metadata,
     passage_replies,
 )
 from openswe.utils.dashboard_links import dashboard_thread_url
@@ -178,6 +183,16 @@ class DashboardImageBody(BaseModel):
         if sum(len(file.base64) for file in files) > _MAX_DASHBOARD_FILES_BASE64:
             raise HTTPException(413, "files exceed 100MB total limit")
         return files
+
+    @classmethod
+    def side_chat_transcript(cls, side_chat: SideChat) -> DashboardImageBody:
+        """The transcript a side chat starts with, attached to its first message."""
+        return cls(
+            kind="file",
+            base64=base64.b64encode(side_chat.transcript or b"\n").decode("ascii"),
+            mimeType="text/plain",
+            fileName=side_chat.transcript_name,
+        )
 
     @staticmethod
     async def stage_files(
@@ -313,6 +328,7 @@ async def create_dashboard_thread_record(
     profile: dict[str, Any] | None = None,
     if_exists: Literal["raise", "do_nothing"] = "raise",
     tenant_id: str | None = None,
+    acts_as_person: bool = False,
 ) -> dict[str, Any]:
     """Create a dashboard thread with immutable ownership and visibility.
 
@@ -321,6 +337,8 @@ async def create_dashboard_thread_record(
     already read it. With ``do_nothing`` a thread that already exists keeps its
     metadata and gets the creation record an earlier attempt may not have written.
     ``tenant_id`` is the caller's authorized workspace, the MDA tenant it is created in.
+    ``acts_as_person`` keeps it on ``MDA_RUNTIME_URL`` whatever the person's poorwill
+    preference: its runs must act as the person, which runs on poorwill never do.
     """
     if prompt is None and not title:
         raise ValueError("a thread opened without a message needs a title")
@@ -392,12 +410,21 @@ async def create_dashboard_thread_record(
             title=initial_title,
             metadata=metadata,
             if_exists=if_exists,
+            poorwill=not acts_as_person and await _on_poorwill(login),
         )
     except ThreadExistsError as exc:
         raise HTTPException(409, f"Thread {thread_id} already exists") from exc
     except SandboxAlreadyBoundError as exc:
         raise HTTPException(409, f"Sandbox {exc} is already bound to another thread") from exc
     return as_thread_dict(thread.as_langgraph())
+
+
+async def _on_poorwill(login: str) -> bool:
+    """Whether ``login``'s new dashboard thread goes on the poorwill deployment: they turned
+    on ``poorwill_runtime``, and this backend has one."""
+    if not poorwill_runtime_configured():
+        return False
+    return bool((await get_user_preferences(login))["poorwill_runtime"])
 
 
 async def _build_dashboard_configurable(
@@ -438,11 +465,15 @@ async def _build_dashboard_configurable(
                 "GitHub token unavailable; continuing without repository access", exc_info=True
             )
             github_token = None
+        user = await identity.user()
         if not github_token:
-            user = await identity.user()
             if user is None:
                 raise HTTPException(401, "Sign in with LangSmith to use Robin")
             person = RunPerson.of(user, github_linked=False)
+        elif user is not None and not (overrides or {}).get(RELAYED_FROM_KEY):
+            # A shared Slack thread's PR opens only as a requester the run names by id;
+            # a message another agent thread relays acts for no one.
+            configurable["user_id"] = str(user.id)
     person.configure(configurable)
     schedule_id = metadata.get("schedule_id")
     if source == "schedule" and isinstance(schedule_id, str) and schedule_id:
@@ -577,6 +608,7 @@ async def start_dashboard_thread(
     on_behalf_of: uuid.UUID | None = None,
     model_choice: tuple[str, str] | None = None,
     use_personal_model: bool = False,
+    acts_as_person: bool = False,
 ) -> str:
     """Start a person's dashboard thread; the first repo is the one its sandbox opens in.
 
@@ -586,6 +618,7 @@ async def start_dashboard_thread(
     reports back to. ``on_behalf_of`` as ``create_durable_run``. ``model_choice`` pins
     the thread, from its first run, to that model and effort; without it,
     ``use_personal_model`` pins the person's default model, else the thread is on Auto.
+    ``acts_as_person`` as ``create_dashboard_thread_record``.
     """
     identity = ThreadIdentity(login)
     if identity.user_id is not None and repos:
@@ -617,6 +650,7 @@ async def start_dashboard_thread(
         visibility="private" if identity.user_id is not None else visibility,
         repo_explicitly_none=identity.user_id is not None,
         extra_metadata={"unlisted": True} if unlisted else None,
+        acts_as_person=acts_as_person,
     )
     thread_id = str(thread["thread_id"])
     model_override = {"agent_model_id": model_id, "agent_effort": effort} if model_id else {}
@@ -739,6 +773,19 @@ def _command_message_replies(params: dict[str, Any]) -> list[PassageReply]:
         return passage_replies(raw)
     except ValidationError as exc:
         raise HTTPException(422, f"invalid replies: {exc.errors()[0]['msg']}") from exc
+
+
+def _command_message_dictation(params: dict[str, Any]) -> DictationMetadata | None:
+    """The dictation metadata a ``run.start`` command's newest user message carries."""
+    run_input = params.get("input")
+    messages = run_input.get("messages") if isinstance(run_input, dict) else None
+    last = messages[-1] if isinstance(messages, list) and messages else None
+    kwargs = last.get("additional_kwargs") if isinstance(last, dict) else None
+    raw = kwargs.get(DICTATION_KEY) if isinstance(kwargs, dict) else None
+    try:
+        return dictation_metadata(raw)
+    except ValidationError as exc:
+        raise HTTPException(422, f"invalid dictation: {exc.errors()[0]['msg']}") from exc
 
 
 def _relayed_from(params: dict[str, Any]) -> str | None:
@@ -952,6 +999,8 @@ async def _attributed_run_messages(
     relayed_from: str | None = None,
     replies: Sequence[PassageReply] = (),
     attached_paths: Sequence[str] = (),
+    side_chat: SideChat | None = None,
+    dictation: DictationMetadata | None = None,
 ) -> tuple[list[RunMessage], set[str]]:
     """The human message a dashboard command carries, attributed to its sender.
 
@@ -985,9 +1034,13 @@ async def _attributed_run_messages(
                 prompt("runs/pull-request-review-chat", url=review_chat_pr_url),
             )
         )
+    if side_chat is not None:
+        notices.append(side_chat.notice())
     structured = build_input_messages(
         content,
-        dashboard_input_context(sender_id, relayed_from, replies, attached_paths),
+        dashboard_input_context(
+            sender_id, relayed_from, replies, attached_paths, dictation=dictation
+        ),
         systems=[system for system, _ in notices] or None,
         injected_dynamic_context_hashes=injected,
     )
@@ -1044,10 +1097,19 @@ async def _enrich_run_start_command(
     email: str | None = None,
     relayed_origin: RunOrigin | None = None,
     tenant_id: str | None = None,
+    deferred_update: dict[str, JsonValue] | None = None,
 ) -> dict[str, Any]:
+    """Build a dashboard run start for ``login``.
+
+    ``deferred_update`` is for a run another service authorized and submits to MDA (a run
+    smith-go starts): the thread's metadata update is put there for that service to save
+    once its run exists, rather than saved now, and the dashboard's own steps (its
+    promptable check, GitHub sign-in, held plugin results, pending attachments) are skipped.
+    """
     if command.get("method") != "run.start":
         return command
-    if not creating and ThreadIdentity(login).user_id is not None:
+    delegated = deferred_update is not None
+    if not delegated and not creating and ThreadIdentity(login).user_id is not None:
         if not thread_is_promptable(metadata, login):
             raise HTTPException(403, "This account cannot prompt this task")
 
@@ -1077,7 +1139,8 @@ async def _enrich_run_start_command(
     )
     profile_read = asyncio.ensure_future(get_profile(login))
     try:
-        await _ensure_dashboard_github_token(login)
+        if not delegated:
+            await _ensure_dashboard_github_token(login)
 
         requested_model = client_configurable.get("agent_model_id")
         requested_effort = client_configurable.get("agent_effort")
@@ -1105,6 +1168,7 @@ async def _enrich_run_start_command(
         )
         content = _command_message_content(params)
         replies = _command_message_replies(params)
+        dictation = _command_message_dictation(params)
         relayed_from = _relayed_from(params)
         if offloading and creating:
             raise HTTPException(400, "offloading requires an existing conversation")
@@ -1120,7 +1184,7 @@ async def _enrich_run_start_command(
         )
         held_results = (
             await PluginChat.person_wrote(thread_id, plugin_user.id)
-            if plugin_user and plugin_chat and not offloading
+            if not delegated and plugin_user and plugin_chat and not offloading
             else []
         )
         context_messages = (
@@ -1138,6 +1202,7 @@ async def _enrich_run_start_command(
         overrides[RELAYED_FROM_KEY] = relayed_from
         run_model: str | None = None
         run_effort: str | None = None
+        side_chat: SideChat | None = None
 
         if creating:
             # First ``run.start`` for a client-minted thread id: stamp the full
@@ -1146,7 +1211,14 @@ async def _enrich_run_start_command(
             # forwarded to LangGraph. The repo hint rides in the client
             # configurable; it never reaches the run config (which is rebuilt from
             # the stamped metadata below).
-            visibility = await _requested_visibility(client_configurable, login=login)
+            side_chat = await SideChat.requested(
+                client_configurable, await profile_read or {}, login=login
+            )
+            visibility = (
+                "private"
+                if side_chat
+                else await _requested_visibility(client_configurable, login=login)
+            )
             identity = ThreadIdentity(login)
             if identity.user_id is not None:
                 visibility = "private"
@@ -1169,6 +1241,9 @@ async def _enrich_run_start_command(
                 extra_metadata[PROJECT_ID_KEY] = str(project.id)
             if external_sandbox is not None:
                 extra_metadata.update(external_sandbox.metadata())
+            if side_chat is not None:
+                extra_metadata.update(side_chat.metadata())
+                command_attachments.append(DashboardImageBody.side_chat_transcript(side_chat))
             try:
                 thread = await create_dashboard_thread_record(
                     thread_id,
@@ -1179,8 +1254,11 @@ async def _enrich_run_start_command(
                     or client_configurable.get("repo_explicitly_none") is True
                     or (external_sandbox is not None and not repo_config),
                     visibility=visibility,
-                    prompt=_command_prompt_text(content)
-                    or ", ".join(f.file_name or "file" for f in command_files),
+                    prompt=(
+                        _command_prompt_text(content)
+                        or ("Voice message" if dictation is not None else "")
+                        or ", ".join(f.file_name or "file" for f in command_files)
+                    ),
                     images=command_images,
                     model_id=requested_model,
                     effort=requested_effort,
@@ -1254,6 +1332,8 @@ async def _enrich_run_start_command(
         relayed_from=relayed_from,
         replies=replies,
         attached_paths=attached_paths,
+        side_chat=side_chat,
+        dictation=dictation,
     )
     # Attachments are kept under the id the graph will carry, so the id is minted here
     # when the client did not send a usable one.
@@ -1265,6 +1345,14 @@ async def _enrich_run_start_command(
         else str(uuid.uuid7())
     )
     structured[-1]["id"] = message_id
+    if dictation is not None:
+        structured.append(
+            build_input_messages(
+                prompt("runs/dictation-reminder"),
+                {"sender_id": "system:reminder", "surface": "automation", "kind": "system"},
+                injected_dynamic_context_hashes={"system:reminder"},
+            )[0]
+        )
     run_input = params.get("input")
     if isinstance(run_input, dict):
         run_input["messages"] = [*held_results, *context_messages, *structured]
@@ -1279,7 +1367,7 @@ async def _enrich_run_start_command(
         # A relay keeps the thread answering where its person is.
         **({} if relayed_from else {"source": DASHBOARD_SOURCE}),
         # Continuing on the web promotes a `/oswe` question thread for good.
-        "unlisted": False,
+        "unlisted": SideChat.keeps_unlisted(metadata),
         "model_selection": model_selection,
         **await participant_metadata(metadata, login=login, email=email),
         "injected_dynamic_context_hashes": sorted(injected),
@@ -1310,6 +1398,8 @@ async def _enrich_run_start_command(
     if seeded_recent_ids is not None:
         metadata[ThreadHistory.RECENT_IDS_KEY] = seeded_recent_ids
     metadata = {**metadata, **metadata_update}
+    if deferred_update is not None:
+        deferred_update.update(metadata_update)
 
     overrides["model_selection"] = model_selection
     review_page_pr_url = client_configurable.get("review_chat_pr_url")
@@ -1326,9 +1416,11 @@ async def _enrich_run_start_command(
         client_configurable.get("model_selection_changed") is True
     )
     _, _, merged_configurable = await asyncio.gather(
-        THREADS.update(thread_id, metadata_update, previous=previous_metadata),
+        THREADS.update(thread_id, metadata_update, previous=previous_metadata)
+        if not delegated
+        else asyncio.sleep(0),
         PendingAttachment.store(thread_id, _pending_attachments(command_attachments, message_id))
-        if not offloading
+        if not delegated and not offloading
         else asyncio.sleep(0),
         _build_dashboard_configurable(
             thread_id,

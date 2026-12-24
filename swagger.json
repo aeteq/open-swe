@@ -2705,6 +2705,16 @@
             },
             "title": "Environments",
             "type": "array"
+          },
+          "langsmith_sign_in": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesktopLangSmithSignIn"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2757,6 +2767,35 @@
           "headers"
         ],
         "title": "DesktopLangSmithAccess",
+        "type": "object"
+      },
+      "DesktopLangSmithSignIn": {
+        "description": "The public LangSmith OAuth application the desktop app signs in with itself.\n\nThe app runs the authorization code flow with PKCE against ``issuer`` and calls this\nbackend with the token it gets, scoped to this deployment's organization and workspace.",
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "organization_id": {
+            "title": "Organization Id",
+            "type": "string"
+          },
+          "workspace_id": {
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "client_id",
+          "organization_id",
+          "workspace_id"
+        ],
+        "title": "DesktopLangSmithSignIn",
         "type": "object"
       },
       "DisableAutoMergeAction": {
@@ -3660,6 +3699,29 @@
           "text"
         ],
         "title": "FileResponse",
+        "type": "object"
+      },
+      "FileWriteBody": {
+        "properties": {
+          "contents": {
+            "title": "Contents",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "contents",
+          "revision"
+        ],
+        "title": "FileWriteBody",
         "type": "object"
       },
       "FixIntent": {
@@ -4604,6 +4666,100 @@
           "action"
         ],
         "title": "MarkReadyAction",
+        "type": "object"
+      },
+      "McpChoiceAnswer": {
+        "properties": {
+          "value": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "McpChoiceAnswer",
+        "type": "object"
+      },
+      "McpChoiceAnswered": {
+        "properties": {
+          "choice": {
+            "title": "Choice",
+            "type": "string"
+          }
+        },
+        "required": [
+          "choice"
+        ],
+        "title": "McpChoiceAnswered",
+        "type": "object"
+      },
+      "McpChoiceOption": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "title": "McpChoiceOption",
+        "type": "object"
+      },
+      "McpChoiceView": {
+        "description": "A question an MCP server asked the thread's owner, which they have not answered.",
+        "properties": {
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/McpChoiceOption"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint",
+          "tool",
+          "message",
+          "options"
+        ],
+        "title": "McpChoiceView",
+        "type": "object"
+      },
+      "McpChoicesView": {
+        "properties": {
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/McpChoiceView"
+            },
+            "title": "Choices",
+            "type": "array"
+          }
+        },
+        "required": [
+          "choices"
+        ],
+        "title": "McpChoicesView",
         "type": "object"
       },
       "MemberSet": {
@@ -6180,6 +6336,18 @@
               }
             ],
             "title": "Experimental Proactivity"
+          },
+          "experimental_side_chat": {
+            "agent_feature_flag": true,
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Experimental Side Chat"
           },
           "experimental_user_files": {
             "agent_feature_flag": true,
@@ -8104,6 +8272,11 @@
             "title": "Browser",
             "type": "boolean"
           },
+          "comparisons": {
+            "default": false,
+            "title": "Comparisons",
+            "type": "boolean"
+          },
           "instructions": {
             "maxLength": 16000,
             "minLength": 1,
@@ -8131,6 +8304,15 @@
             },
             "maxItems": 64,
             "title": "Paths",
+            "type": "array"
+          },
+          "repositories": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Repositories",
             "type": "array"
           },
           "triage": {
@@ -8775,6 +8957,43 @@
             ],
             "title": "Effort"
           },
+          "icon": {
+            "anyOf": [
+              {
+                "enum": [
+                  "icon:alarm",
+                  "icon:article",
+                  "icon:chart-bar",
+                  "icon:chart-line",
+                  "icon:chats",
+                  "icon:check-circle",
+                  "icon:code",
+                  "icon:database",
+                  "icon:envelope",
+                  "icon:flask",
+                  "icon:grid",
+                  "icon:lightbulb",
+                  "icon:puzzle",
+                  "icon:shield",
+                  "icon:sparkle",
+                  "icon:star",
+                  "icon:warning",
+                  "icon:wrench"
+                ],
+                "type": "string"
+              },
+              {
+                "maxLength": 64,
+                "pattern": "^emoji:",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A dashboard picker icon (icon:<key>) or emoji (emoji:<sequence>), or null for the default.",
+            "title": "Icon"
+          },
           "model_id": {
             "anyOf": [
               {
@@ -8930,6 +9149,43 @@
               }
             ],
             "title": "Enabled"
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "enum": [
+                  "icon:alarm",
+                  "icon:article",
+                  "icon:chart-bar",
+                  "icon:chart-line",
+                  "icon:chats",
+                  "icon:check-circle",
+                  "icon:code",
+                  "icon:database",
+                  "icon:envelope",
+                  "icon:flask",
+                  "icon:grid",
+                  "icon:lightbulb",
+                  "icon:puzzle",
+                  "icon:shield",
+                  "icon:sparkle",
+                  "icon:star",
+                  "icon:warning",
+                  "icon:wrench"
+                ],
+                "type": "string"
+              },
+              {
+                "maxLength": 64,
+                "pattern": "^emoji:",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A dashboard picker icon (icon:<key>) or emoji (emoji:<sequence>), or null for the default.",
+            "title": "Icon"
           },
           "model_id": {
             "anyOf": [
@@ -9406,6 +9662,18 @@
       "SettingsUpdate": {
         "description": "Global settings; omitted fields use their built-in defaults.",
         "properties": {
+          "baby_sit_on_auto_merge_enabled": {
+            "agent_feature_flag": true,
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baby Sit On Auto Merge Enabled"
+          },
           "concise_walkthrough_enabled": {
             "agent_feature_flag": true,
             "anyOf": [
@@ -11319,6 +11587,17 @@
               }
             ],
             "title": "Follow Up Behavior"
+          },
+          "poorwill_runtime": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Poorwill Runtime"
           }
         },
         "required": [
@@ -11558,6 +11837,17 @@
             "const": "file",
             "title": "Kind",
             "type": "string"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
           },
           "size": {
             "title": "Size",
@@ -14342,6 +14632,121 @@
         ]
       }
     },
+    "/dashboard/api/mcp-choices/{thread_id}": {
+      "get": {
+        "description": "The questions MCP servers asked the caller in their thread.",
+        "operationId": "api_mcp_choices_dashboard_api_mcp_choices__thread_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpChoicesView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "DashboardSession": []
+          }
+        ],
+        "summary": "Api Mcp Choices",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/dashboard/api/mcp-choices/{thread_id}/{fingerprint}": {
+      "post": {
+        "description": "Answer the question with the owner's choice; a run then calls the tool again.",
+        "operationId": "api_answer_mcp_choice_dashboard_api_mcp_choices__thread_id___fingerprint__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "fingerprint",
+            "required": true,
+            "schema": {
+              "title": "Fingerprint",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpChoiceAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpChoiceAnswered"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "DashboardSession": []
+          }
+        ],
+        "summary": "Api Answer Mcp Choice",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
     "/dashboard/api/me": {
       "get": {
         "operationId": "me_dashboard_api_me_get",
@@ -15027,7 +15432,7 @@
     },
     "/dashboard/api/my-managed-tools/connect/{server}": {
       "get": {
-        "description": "A Connect link, from a thread's card (on the web or in Slack) or from Settings: mint\nthe consent link here, for the signed-in person only, and send them on to it. A plain\nlink works in every browser, unlike a script steering a tab it opened.",
+        "description": "Where Connect buttons already posted in Slack point: on to the Connections page,\nwhich connects the service as whoever is signed in there.",
         "operationId": "connect_managed_tool_from_card_dashboard_api_my_managed_tools_connect__server__get",
         "parameters": [
           {
@@ -15092,11 +15497,6 @@
             "description": "Validation Error"
           }
         },
-        "security": [
-          {
-            "DashboardSession": []
-          }
-        ],
         "summary": "Connect Managed Tool From Card",
         "tags": [
           "dashboard"
@@ -19602,6 +20002,18 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only threads owned by the signed-in person.",
+            "in": "query",
+            "name": "owned",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Only threads owned by the signed-in person.",
+              "title": "Owned",
+              "type": "boolean"
             }
           }
         ],
@@ -27427,6 +27839,62 @@
           }
         ],
         "summary": "Api Get Thread Path",
+        "tags": [
+          "dashboard",
+          "threads"
+        ]
+      },
+      "put": {
+        "operationId": "api_write_thread_file_dashboard_api_threads__thread_id__files_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileWriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceFile"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "DashboardSession": []
+          }
+        ],
+        "summary": "Api Write Thread File",
         "tags": [
           "dashboard",
           "threads"

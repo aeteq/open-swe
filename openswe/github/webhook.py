@@ -312,6 +312,10 @@ async def trigger_pr_review_from_ref(
         slack_channel_id=slack_channel_id,
         slack_thread_ts=slack_thread_ts,
     )
+    if pr_metadata.get("draft") and not await common.draft_review_enabled_for_author(
+        pr_meta.get("author", ""), repo_config
+    ):
+        configurable["review_apps_inline"] = True
 
     common.logger.info(
         "Dispatching reviewer run for thread %s from %s PR review request", thread_id, source
@@ -1478,7 +1482,7 @@ class PreviewReady:
         thread = await index.get(thread_id)
         if thread is None:
             return
-        runs = RUNTIMES.runs_on(thread.runtime)
+        runs = RUNTIMES.runs_on(thread.runtime, thread.metadata)
         for status in ("pending", "running"):
             for run in await runs.runs(thread_id, status=status, limit=100):
                 if (run.get("metadata") or {}).get("reviewer_event") == "preview_ready":
@@ -1573,7 +1577,7 @@ class PreviewReady:
         request_id = payload.get("request_id")
         if isinstance(request_id, str):
             mark += f":{request_id}"
-        runs = RUNTIMES.runs_on(thread.runtime)
+        runs = RUNTIMES.runs_on(thread.runtime, thread.metadata)
         recent = await runs.runs(thread_id, limit=50)
         pending_same_preview = any(
             run.get("status") in ("pending", "running")
@@ -1651,7 +1655,7 @@ class PreviewReady:
             # have looked before the run was there. A run queued on a ``local`` thread's
             # successor is on Managed Deep Agents (``succession``).
             queued_thread, queued_run = queued
-            on = runs if queued_thread == thread_id else RUNTIMES.mda
+            on = runs if queued_thread == thread_id else await RUNTIMES.mda_of(queued_thread)
             await on.cancel_run(queued_thread, queued_run)
             return
         await cls._again(job, payload, cls.FOLLOW_UP)

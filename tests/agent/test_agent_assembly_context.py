@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langgraph.graph.state import RunnableConfig
+from runtime_api.model_catalog import NEON_MODEL_ID
 
 from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.agent_api.tokens import AGENT_TURN_KEY, AgentTurnSettings
@@ -19,6 +20,7 @@ from openswe.server import PrepareAgentRunMiddleware, _registered_tool_name, age
 from openswe.threads import index
 from openswe.threads.index import IndexedThread
 from openswe.utils import thread_reads
+from openswe.utils.thread_settings import thread_model_choice
 from tests.conftest import ThreadStoreOverClient
 from tests.support.models import TestModels
 
@@ -129,11 +131,18 @@ async def test_unknown_scope_omits_mcps():
         ("slack", True, {"model_id": "openai:gpt-6.2-sol"}, None, False),
         ("slack", False, {"tool_mode": "traditional"}, None, True),
         ("slack", False, {"tool_mode": "code"}, None, True),
+        ("slack", False, {"tool_mode": "default"}, None, True),
     ],
 )
 async def test_tool_experiment_enrolls_only_new_human_threads(
-    source: str, human: bool, stored: dict[str, object], schedule: str | None, enrolled: bool
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    human: bool,
+    stored: dict[str, object],
+    schedule: str | None,
+    enrolled: bool,
 ) -> None:
+    monkeypatch.setenv("TOOL_MODE_EXPERIMENT", "true")
     config = _base_config()
     config["configurable"].update(source=source, schedule_id=schedule)
     config["metadata"] = {"human_input": human}
@@ -147,7 +156,40 @@ async def test_tool_experiment_enrolls_only_new_human_threads(
     assert (surface.tool_mode is not None) == enrolled
     if "tool_mode" in stored:
         assert surface.tool_mode == stored["tool_mode"]
+    elif enrolled:
+        assert surface.tool_mode in {"default", "traditional"}
     assert surface.code_mode == (surface.tool_mode != "traditional")
+
+
+async def test_a_slack_thread_a_person_started_is_split_before_its_message_is_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TOOL_MODE_EXPERIMENT", "true")
+    config = _base_config()
+    config["configurable"].update(source="slack", origin="slack")
+    config["metadata"] = {SENDER_USER_KEY: "U0PERSON"}
+    planned = await _agent_catalog(config)
+    surface = cast(ToolSurface, planned["surface"])
+    assert surface.tool_mode in {"default", "traditional"}
+
+
+@pytest.mark.parametrize(("setting", "split"), [(None, True), ("false", False)])
+async def test_new_human_threads_are_split_unless_the_experiment_is_turned_off(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None, split: bool
+) -> None:
+    if setting is None:
+        monkeypatch.delenv("TOOL_MODE_EXPERIMENT", raising=False)
+    else:
+        monkeypatch.setenv("TOOL_MODE_EXPERIMENT", setting)
+    config = _base_config()
+    config["configurable"].update(source="slack")
+    config["metadata"] = {"human_input": True}
+    planned = await _agent_catalog(config)
+    surface = cast(ToolSurface, planned["surface"])
+    assert (surface.tool_mode in {"default", "traditional"}) == split
+    if not split:
+        assert surface.tool_mode is None
+        assert surface.code_mode
 
 
 def _base_config() -> RunnableConfig:
@@ -342,6 +384,56 @@ async def test_adaptive_routing_sends_every_human_thread_through_the_classifier(
     assert loop.routing is not None and loop.routing.mode == "auto"
     assert loop.trace_tags == ["model_routing:active", "model_experiment:router"]
     assert cast(dict[str, object], config["metadata"])["model_routing_mode"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("opted_in", "live_model", "expected"),
+    [
+        (True, TestModels.DEFAULT, NEON_MODEL_ID),
+        (False, NEON_MODEL_ID, TestModels.DEFAULT),
+        (False, TestModels.PERFORMANCE, TestModels.PERFORMANCE),
+    ],
+)
+async def test_neon_route_survives_thread_snapshot_only_if_opted_in(
+    opted_in: bool, live_model: str, expected: str
+) -> None:
+    def defaults(model: str) -> Settings:
+        return Settings(
+            {
+                **_MODEL_DEFAULTS,
+                "default_agent_routing_balanced_model": model,
+                "default_agent_routing_balanced_reasoning_effort": "high",
+            }
+        )
+
+    config = _base_config()
+    config["configurable"].update(source="dashboard", model_selection="auto")
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock) as store:
+        first = await _agent_catalog(config, settings=defaults(NEON_MODEL_ID))
+    assert _models(first).routes["balanced"].model_id == NEON_MODEL_ID
+    snapshot = store.call_args.args[2]
+    if not opted_in:
+        snapshot.pop("neon_routing_enabled", None)
+    await index.update("thread-ctx", {"agent_settings": snapshot})
+    resumed = await _agent_catalog(config, thread_settings=snapshot, settings=defaults(live_model))
+    assert _models(resumed).routes["balanced"].model_id == expected
+    assert _main_model(resumed).model_id == expected
+
+
+async def test_followup_clears_neon_opt_in_when_no_route_uses_neon() -> None:
+    snapshot = {
+        "model_id": TestModels.DEFAULT,
+        "model_routing_enabled": True,
+        "neon_routing_enabled": True,
+        "routing_models": {"balanced": {"model_id": TestModels.DEFAULT, "effort": "low"}},
+    }
+    await _agent_catalog(thread_settings=snapshot)
+    thread = await index.get("thread-ctx")
+    assert thread is not None
+    assert (
+        thread_model_choice({**thread.metadata, "model": NEON_MODEL_ID, "effort": "high"})[0]
+        == TestModels.DEFAULT
+    )
 
 
 async def test_a_personal_automation_runs_on_auto_without_limits(

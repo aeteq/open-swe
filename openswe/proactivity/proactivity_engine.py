@@ -278,6 +278,8 @@ class ProactivityEngine:
             systems=[_OFFER_SYSTEM],
             run_metadata={"proactive_check_in_id": check_in_id},
             on_behalf_of=self.user.id,
+            # Later offers reuse it only as one of theirs (``own_thread``), which acts as them.
+            acts_as_person=True,
         )
         await THREADS.update(thread_id, metadata)
         return thread_id
@@ -311,6 +313,7 @@ class ProactivityEngine:
         await THREAD_READ_STATES.set(
             self.login, thread_id, viewed=False, run_id=None, viewed_at_ms=now_ms
         )
+        await THREADS.unarchive(thread_id)
         url = dashboard_thread_url(thread_id)
         if url is None:
             return
@@ -321,7 +324,6 @@ class ProactivityEngine:
             title=title,
             body=offer,
             url=url,
-            fallback_text=f"{title}: {offer} <{url}|Open>",
         )
 
     async def accepted(

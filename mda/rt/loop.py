@@ -259,6 +259,27 @@ class _Turn:
     def results(self) -> list[ToolMessage]:
         return [message for message in self.messages if isinstance(message, ToolMessage)]
 
+    def owes_completion(self) -> bool:
+        return any(
+            isinstance(payload := _json_payload(result), dict)
+            and payload.get("success") is True
+            and payload.get("completion_reply_required") is True
+            for result in self.results()
+        )
+
+    def closed_without_reply(self, tool: str) -> bool:
+        ids = {call.get("id") for call in self.calls() if call.get("name") == tool}
+        if not ids or self.owes_completion():
+            return False
+        return any(
+            result.tool_call_id in ids
+            and result.status == "success"
+            and isinstance(payload := _json_payload(result), dict)
+            and payload.get("success") is True
+            and payload.get("turn_closed") is True
+            for result in self.results()
+        )
+
     def last_answer(self) -> str:
         for message in reversed(self.messages):
             if isinstance(message, AIMessage) and (text := content_text(message.content).strip()):
@@ -306,10 +327,13 @@ class RunLoop:
             return BeforeModel(jump_to="end")
         messages = _messages(state)
         reply = self.rules.reply
-        if reply is not None and _Turn(messages, self._guards).waiting_for_followup(
-            reply.wait_for_followup
-        ):
-            return BeforeModel(jump_to="end")
+        if reply is not None:
+            turn = _Turn(messages, self._guards)
+            if turn.waiting_for_followup(reply.wait_for_followup) or (
+                held.get("reply_surface") == "slack"
+                and turn.closed_without_reply(reply.no_reply_tool)
+            ):
+                return BeforeModel(jump_to="end")
         if seen := self._seen_notices(messages):
             task_ids: list[JsonValue] = [notice.task_id for notice in seen]
             self._backend.run.trace.update(
@@ -333,7 +357,7 @@ class RunLoop:
                 provenance=Provenance(kind="context", sender=f"run:{key}"),
             )
             for key, text in guidance.latest(messages).items()
-            if key != "task-role" and text != visible_guidance.get(key)
+            if key not in {"task-role", "code-tools"} and text != visible_guidance.get(key)
         ]
         if context.instructions and context.instructions != latest_with_id(visible, _ROLE):
             added.append(
@@ -363,7 +387,7 @@ class RunLoop:
             )
         route = await self._route(held, [*visible, *added])
         if route is not None:
-            self._backend.run.route = route.route
+            self._backend.run.route, self._backend.run.route_kept = route.route, route.persist
             update.update(self._kept(route))
         elif (
             self._backend.run.route is None
@@ -378,6 +402,7 @@ class RunLoop:
             if self._models is None
             else model_for(self._models, {**current, "model_route": self._backend.run.route})
         )
+        self._backend.run.requested_model = model if self._backend.run.requested else None
         system_prompt, execution_prompt, thread_prompt = self._system_prompt(current)
         if self.rules.client_prompt:
             system_prompt = f"{system_prompt}\n\n{self.rules.client_prompt}"
@@ -548,7 +573,7 @@ class RunLoop:
                 classifying.cancel()
         if route is None:
             return shadowed
-        self._backend.run.route = route.route
+        self._backend.run.route, self._backend.run.route_kept = route.route, route.persist
         update = {**shadowed, **self._kept(route)}
         rules = self.rules.routing
         model_id = rules.route_model_ids.get(route.route) if rules is not None else None
@@ -741,12 +766,7 @@ class RunLoop:
     def _replied(rules: ReplyRules, turn: _Turn, wakeup_calls: Collection[str] = ()) -> bool:
         """Whether this turn answered the person, said no reply is needed, or yielded to a wakeup."""
         # A result that says a completion reply is owed still needs one: no "no reply".
-        owed = any(
-            isinstance(payload := _json_payload(result), dict)
-            and payload.get("success") is True
-            and payload.get("completion_reply_required") is True
-            for result in turn.results()
-        )
+        owed = turn.owes_completion()
         answered = {rules.no_reply_tool, *rules.replies} - (
             {rules.no_reply_tool} if owed else set()
         )

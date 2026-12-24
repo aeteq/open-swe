@@ -92,7 +92,7 @@ describe("StoredCapture.read", () => {
     })
   })
 
-  it("shows a scenario's dark pair only when both sides have one", () => {
+  it("falls back to a complete pair in the available theme", () => {
     const scenarios = StoredCapture.read({
       key: "pulls/7/latest",
       updatedAt: null,
@@ -112,13 +112,26 @@ describe("StoredCapture.read", () => {
               after_url: "menu-after.png",
               before_dark_url: "menu-before-dark.png",
             },
+            {
+              id: "first-use",
+              title: "First use",
+              stubbed: true,
+              before_dark_url: "empty-base.png",
+              after_dark_url: "empty-head.png",
+            },
           ],
         },
       },
     }).report?.scenarios
-    const [home, menu] = scenarios ?? []
-    if (!home || !menu) throw new Error("Both scenarios should read")
+    const [home, menu, empty] = scenarios ?? []
+    if (!home || !menu || !empty) throw new Error("All scenarios should read")
 
+    expect(empty.title).toBe("First use (stubbed empty response)")
+    expect(StoredCapture.shots(empty, "light")).toEqual({
+      before: "empty-base.png",
+      after: "empty-head.png",
+      theme: "dark",
+    })
     expect(StoredCapture.shots(home, "dark")).toEqual({
       before: "home-before-dark.png",
       after: "home-after-dark.png",
@@ -190,6 +203,8 @@ describe("StoredCapture.read assessment", () => {
             rule: "Macaw · Select",
             location: "src/Filters.tsx:42",
             scenario: "filters",
+            recommendation: "Use Macaw Select instead of a custom control.",
+            region: { x: 120, y: 64, width: 300, height: 40 },
           },
           { title: "Spacing off-scale", severity: "bogus" },
           { severity: "error" },
@@ -229,6 +244,8 @@ describe("StoredCapture.read assessment", () => {
         rule: "Macaw · Select",
         location: "src/Filters.tsx:42",
         scenario: "filters",
+        recommendation: "Use Macaw Select instead of a custom control.",
+        region: { x: 120, y: 64, width: 300, height: 40 },
       },
       {
         severity: "warning",
@@ -237,11 +254,14 @@ describe("StoredCapture.read assessment", () => {
         rule: "",
         location: null,
         scenario: null,
+        recommendation: null,
+        region: null,
       },
     ])
     expect(
       report?.scenarios[0]?.annotations.map(({ severity }) => severity)
     ).toEqual(["error", "info"])
+    expect(report?.surfaces).toEqual(["Filters", "App header on home"])
     expect(report?.missed).toEqual([
       {
         title: "App header on home",
@@ -252,10 +272,33 @@ describe("StoredCapture.read assessment", () => {
     ])
   })
 
+  it("does not show invalid finding regions as screenshot evidence", () => {
+    const report = read({
+      design_system: {
+        findings: [
+          {
+            title: "Unnamed scenario",
+            region: { x: 0, y: 4, width: 60, height: 14 },
+          },
+          {
+            title: "Invalid dimensions",
+            scenario: "filters",
+            region: { x: 0, y: 4, width: 0, height: 14 },
+          },
+        ],
+      },
+    })
+
+    expect(report?.design_system?.findings.map(({ region }) => region)).toEqual(
+      [null, null]
+    )
+  })
+
   it("leaves captures saved before reviews scored them unscored", () => {
     const report = read({ risk: { score: 9 } })
     expect(report?.risk).toBeNull()
     expect(report?.design_system).toBeNull()
+    expect(report?.surfaces).toEqual([])
     expect(report?.missed).toEqual([])
   })
 })
@@ -293,12 +336,24 @@ describe("CaptureAttempt", () => {
         "The preview is still building but authentication failed."
       ).previewPending
     ).toBe(false)
-    expect(attempt("blocked", "Sign-in required.").label).toBe(
-      "Capture blocked"
+    expect(attempt("blocked", "Sign-in required: session expired.").label).toBe(
+      "Sign-in required"
     )
     expect(
       attempt("failed", "Preview pending: screenshot save failed.").label
     ).toBe("Capture failed")
+  })
+
+  it("stops advertising a queued capture after 90 minutes without a result", () => {
+    const queued = {
+      ...run("pending"),
+      status: "queued" as const,
+      reason: "Capture requested",
+    }
+    expect(new CaptureAttempt(queued, saved).stalled).toBe(false)
+    const expired = new CaptureAttempt(queued, saved + 90 * 60_000)
+    expect(expired.stalled).toBe(true)
+    expect(expired.label).not.toBe("Capture queued")
   })
 
   it("restores manual recovery when an old preview wait may have expired", () => {

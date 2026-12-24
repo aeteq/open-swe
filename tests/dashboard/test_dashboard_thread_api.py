@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from uuid import UUID, uuid7
 import httpx
 import httpx2
 import pytest
+from deepagents.backends.protocol import FileDownloadResponse
 from fastapi import FastAPI, HTTPException
 from langgraph_sdk import get_client
 from langgraph_sdk.errors import APIStatusError
@@ -31,8 +33,10 @@ from openswe.dashboard.settings import (
 from openswe.database import postgres
 from openswe.github.pull_requests import PullRequest
 from openswe.input_messages import dynamic_context_hash, person_introduction
+from openswe.sandboxes import connect as sandbox_connect
 from openswe.sandboxes.errors import SandboxDeletedError
 from openswe.slack import routed_work
+from openswe.slack.staged_files import StagedSlackFile
 from openswe.tasks.store import SidebarTaskMembership
 from openswe.threads import diffs as thread_diffs
 from openswe.threads import handlers, runtimes
@@ -432,6 +436,94 @@ async def test_enrich_run_start_command_keeps_explicit_repository(monkeypatch, r
     assert isinstance(created_metadata, dict)
     assert created_metadata["repo_owner"] == "acme"
     assert created_metadata["repo_name"] == "oss"
+
+
+@pytest.mark.parametrize(
+    ("parent_owner", "flag", "refusal"),
+    [("octocat", True, None), ("someone-else", True, 404), ("octocat", False, 403)],
+)
+async def test_a_side_chat_attaches_the_transcript_of_a_thread_its_sender_can_post_in(
+    monkeypatch, registry_db, parent_owner: str, flag: bool, refusal: int | None
+) -> None:
+    created: dict[str, object] = {}
+    _patch_new_thread_deps(monkeypatch, profile={"experimental_side_chat": flag})
+    new_threads = _new_thread_client(created).threads
+    parent_metadata = {"owner_login": parent_owner, "visibility": "private", "title": "Fix CI"}
+    held = [
+        {
+            "type": "human",
+            "id": "guidance",
+            "content": '<dynamic-context kind="run" id="source">Reply in Slack</dynamic-context>',
+            "additional_kwargs": {
+                "open_swe_provenance": {"kind": "context", "sender": "run:source"}
+            },
+        },
+        {"type": "human", "id": "ask", "content": "Why is CI red?"},
+        {"type": "ai", "id": "answer", "content": "The lockfile is stale."},
+    ]
+
+    class Threads:
+        create = new_threads.create
+        update = new_threads.update
+
+        async def get(self, thread_id: str) -> dict[str, object]:
+            if thread_id == "parent":
+                return {"thread_id": thread_id, "metadata": parent_metadata}
+            return await new_threads.get(thread_id)
+
+        async def get_state(self, thread_id: str) -> dict[str, object]:
+            assert thread_id == "parent"
+            return {"values": {"messages": held}}
+
+    patch_thread_module(monkeypatch, "langgraph_client", lambda: SimpleNamespace(threads=Threads()))
+    stored = AsyncMock()
+    monkeypatch.setattr(thread_runs.PendingAttachment, "store", stored)
+    monkeypatch.setattr(
+        thread_runs,
+        "queue_slack_files",
+        AsyncMock(
+            side_effect=lambda _, entries, *, directory: [
+                StagedSlackFile(entry.name, f"{directory}/{entry.name}") for entry in entries
+            ]
+        ),
+    )
+    command = {
+        "method": "run.start",
+        "params": {
+            "input": {"messages": [{"type": "human", "content": "Which lockfile?"}]},
+            "config": {"configurable": {"side_of": "parent", "thread_type": "workspace"}},
+        },
+    }
+
+    if refusal:
+        with pytest.raises(HTTPException) as refused:
+            await thread_runs._enrich_run_start_command(
+                "side", "octocat", command, metadata={}, creating=True
+            )
+        assert refused.value.status_code == refusal
+        assert "metadata" not in created
+        return
+    enriched = await thread_runs._enrich_run_start_command(
+        "side", "octocat", command, metadata={}, creating=True
+    )
+
+    messages = enriched["params"]["input"]["messages"]
+    assert not {"ask", "answer", "guidance"} & {message.get("id") for message in messages}
+    notice, question = messages[-2:]
+    assert notice["additional_kwargs"]["open_swe_provenance"]["sender"] == "system:side-chat"
+    assert "Fix CI" not in json.dumps(notice["content"])
+    assert "Which lockfile?" in json.dumps(question["content"])
+    assert "thread-parent.md" in json.dumps(question["content"])
+    (transcript,) = stored.await_args.args[1]
+    assert b"The lockfile is stale." in transcript.data
+    assert b"Reply in Slack" not in transcript.data
+    metadata = created["metadata"]
+    assert isinstance(metadata, dict)
+    assert (metadata["side_of"], metadata["unlisted"], metadata["visibility"]) == (
+        "parent",
+        True,
+        "private",
+    )
 
 
 @pytest.mark.parametrize(
@@ -1500,7 +1592,7 @@ async def _read_thread_state(
                 base_url="http://agent-server.test", transport=httpx.MockTransport(agent_server)
             ),
         )
-    monkeypatch.setattr(RUNTIMES, "runs_on", lambda _runtime: threads)
+    monkeypatch.setattr(RUNTIMES, "runs_on", lambda _runtime, _metadata: threads)
     patch_thread_module(monkeypatch, "THREADS", thread_store.THREADS)
     thread_id = "00000000-0000-4000-8000-0000000000a1"
     await thread_index.create(
@@ -2275,7 +2367,7 @@ async def test_followup_run_does_not_reuse_previous_runs_stored_trace_project(
         }
     )
     runs = SimpleNamespace(latest_run=AsyncMock(return_value=run))
-    monkeypatch.setattr(RUNTIMES, "runs_on", lambda _runtime: runs)
+    monkeypatch.setattr(RUNTIMES, "runs_on", lambda _runtime, _metadata: runs)
     client = SimpleNamespace(threads=SimpleNamespace(update=AsyncMock()))
 
     summaries = await thread_listing._summarize_threads(client, [thread], viewer_login="octocat")
@@ -2529,6 +2621,35 @@ async def test_pin_dashboard_thread_rejects_unreadable_thread(monkeypatch) -> No
     assert exc_info.value.status_code == 404
 
 
+@pytest.mark.parametrize("user_requested", [False, True])
+async def test_pin_dashboard_thread_only_accepts_requested_workers(
+    monkeypatch: pytest.MonkeyPatch, user_requested: bool
+) -> None:
+    [worker] = _make_threads(1, resolved_before=0)
+    metadata = cast(dict[str, object], worker["metadata"])
+    metadata["trigger_kind"] = "task_delegation"
+    if user_requested:
+        metadata["user_requested_worker"] = True
+    client = SimpleNamespace(threads=SimpleNamespace(get=AsyncMock(return_value=worker)))
+    pin = AsyncMock()
+    unpin = AsyncMock()
+    monkeypatch.setattr(thread_listing, "langgraph_client", lambda: client)
+    monkeypatch.setattr(thread_listing, "pin_thread", pin)
+    monkeypatch.setattr(thread_listing, "unpin_thread", unpin)
+
+    if user_requested:
+        await thread_listing.pin_dashboard_thread("t0", "octocat")
+        pin.assert_awaited_once_with("octocat", "t0")
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await thread_listing.pin_dashboard_thread("t0", "octocat")
+        assert exc_info.value.status_code == 409
+        pin.assert_not_awaited()
+        unpin.assert_not_awaited()
+        await thread_listing.unpin_dashboard_thread("t0", "octocat")
+        unpin.assert_awaited_once_with("octocat", "t0")
+
+
 async def test_status_filter_refreshes_threads_missing_run_status(monkeypatch) -> None:
     threads = _make_threads(2, resolved_before=0)
     for thread in threads:
@@ -2556,7 +2677,7 @@ async def test_status_filter_refreshes_threads_missing_run_status(monkeypatch) -
 
     patch_thread_module(monkeypatch, "langgraph_client", lambda: FakeClient())
     monkeypatch.setattr(
-        RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest_run)
+        RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest_run)
     )
 
     result = await thread_listing.list_dashboard_threads_page(
@@ -2602,7 +2723,7 @@ async def test_running_filter_reads_only_threads_that_can_run(monkeypatch) -> No
 
     patch_thread_module(monkeypatch, "langgraph_client", lambda: FakeClient())
     monkeypatch.setattr(
-        RUNTIMES, "runs_on", lambda _runtime: SimpleNamespace(latest_run=latest_run)
+        RUNTIMES, "runs_on", lambda _runtime, _metadata: SimpleNamespace(latest_run=latest_run)
     )
 
     result = await thread_listing.list_dashboard_threads_page(
@@ -2859,6 +2980,7 @@ async def _read_thread_blob(
     reader: Principal | None = None,
     digest: str = _BLOB_DIGEST,
     headers: dict[str, str] | None = None,
+    metadata: Mapping[str, JsonValue] | None = None,
 ) -> httpx.Response:
     """Read an offloaded image of ``owner``'s private thread through the dashboard, from a
     faked MDA."""
@@ -2877,7 +2999,7 @@ async def _read_thread_blob(
     await thread_index.create(
         thread_id,
         runtime=runtime,
-        metadata={"source": "dashboard", "github_login": "owner"},
+        metadata={"source": "dashboard", "github_login": "owner", **(metadata or {})},
     )
     await thread_index.update(thread_id, {"visibility": "private", "owner_login": "owner"})
     app = FastAPI()
@@ -2947,6 +3069,59 @@ async def test_thread_blob_not_found(monkeypatch, runtime: Runtime, mda_status: 
     response = await _read_thread_blob(monkeypatch, mda, runtime=runtime)
 
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("held", [b"\x89PNG\r\n\x1a\n image", b"other bytes"])
+async def test_thread_blob_on_a_sandbox_deployment_comes_from_the_threads_sandbox(
+    monkeypatch, held: bytes
+) -> None:
+    image = b"\x89PNG\r\n\x1a\n image"
+    digest = hashlib.sha256(image).hexdigest()
+    connects: list[str] = []
+
+    async def connect(sandbox_id: str) -> SimpleNamespace:
+        connects.append(sandbox_id)
+
+        # A sandbox is agent-writable: this one holds the same bytes at every path.
+        async def adownload_files(paths: list[str]) -> list[FileDownloadResponse]:
+            return [FileDownloadResponse(path=path, content=held) for path in paths]
+
+        return SimpleNamespace(adownload_files=adownload_files)
+
+    async def on_sandbox(_self: runtimes.MdaRuntime) -> bool:
+        return True
+
+    monkeypatch.setattr(runtimes.MdaRuntime, "on_sandbox", on_sandbox)
+    monkeypatch.setattr(sandbox_connect, "connect_sandbox", connect)
+
+    def mda(request: httpx2.Request) -> httpx2.Response:
+        raise AssertionError(f"asked the deployment for {request.url.path}")
+
+    # The sandbox the thread's run reported (``bind_sandbox``), as Robin records it.
+    response = await _read_thread_blob(
+        monkeypatch, mda, digest=digest, metadata={"sandbox_id": "box"}
+    )
+
+    # Bytes that don't hash to the digest are another file, whatever the sandbox holds.
+    if held == image:
+        assert (response.status_code, response.content) == (200, image)
+        assert response.headers["content-type"] == "image/png"
+    else:
+        assert response.status_code == 404
+    assert connects == ["box"]
+
+    # A copy reads every image it carries at once, so a stopped sandbox starts once.
+    connects.clear()
+    thread = await thread_index.get("00000000-0000-4000-8000-0000000000b1")
+    assert thread is not None
+    other = hashlib.sha256(b"other bytes").hexdigest()
+    found = await thread_store.THREADS.sandbox_blobs(thread, [digest, other, "0" * 64])
+    assert found == (
+        {digest: (image, "image/png")}
+        if held == image
+        else {other: (b"other bytes", "application/octet-stream")}
+    )
+    assert connects == ["box"]
 
 
 async def test_thread_blob_reaches_mda_only_for_a_digest(monkeypatch) -> None:

@@ -8,14 +8,15 @@ run in, and what its middleware does around each model call.
 """
 
 from collections.abc import Mapping
-from typing import ClassVar, Final, Literal, Self
+from typing import ClassVar, Final, Literal, Self, cast
 
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 
 from runtime_api.connections import ConnectionRef
 from runtime_api.provenance import Provenance
 from runtime_api.sandbox_setup import GitIdentity
 from runtime_api.skills import RunSkills
+from runtime_api.tool_messages import MessageView
 
 # The runtime's own tool that finds the run's operations by what they do.
 SEARCH_TOOLS = "search_tools"
@@ -65,6 +66,8 @@ class ToolSpec(BaseModel):
     reads: list[str] = []
     # Whether it reads all of the run state, the conversation included.
     reads_all: bool = False
+    # When reading ``messages``, only the parts the operation uses. Absent on older specs.
+    message_view: MessageView | None = Field(default=None, exclude_if=lambda view: view is None)
     # What code mode calls it, as ``tools.<code_name>``; None when code cannot call it.
     code_name: str | None = None
     # The backend's grant of this operation to this run, sent with each call of it.
@@ -81,6 +84,29 @@ class ToolSpec(BaseModel):
     runtime_runs: bool = False
     # Whether a call of it waits for the other calls of its turn to finish first.
     runs_last: bool = False
+
+    @field_validator("parameters")
+    @classmethod
+    def _keyed_as_kept(cls, parameters: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """The schema with every object's keys in the order PostgreSQL's JSONB keeps them.
+
+        The backend keeps a run's tool specs in JSONB (``openswe.agent_api.tool_sets``),
+        which reorders keys, while a launched worker receives the specs as built. The model
+        sees the schema in key order, and a prompt that lists the same tool two ways
+        misses the prompt cache, so every copy of a spec lists its keys one way.
+        """
+        return cast(dict[str, JsonValue], _jsonb_key_order(parameters))
+
+
+def _jsonb_key_order(value: JsonValue) -> JsonValue:
+    """``value`` with every object's keys shortest first, then by their UTF-8 bytes, as
+    PostgreSQL's JSONB stores them."""
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: (len(key.encode()), key.encode()))
+        return {key: _jsonb_key_order(value[key]) for key in keys}
+    if isinstance(value, list):
+        return [_jsonb_key_order(item) for item in value]
+    return value
 
 
 class McpServerSpec(BaseModel):
@@ -339,6 +365,7 @@ class RoutingRules(BaseModel):
     preclassified_route: str | None = None
     preclassified_persist: bool = True
     preclassified_answers: dict[str, str] = {}
+    preclassified_task_type_outcome: str | None = None
 
 
 # Held state: the context of a task the thread joined during the run, after its catalog

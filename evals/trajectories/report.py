@@ -10,19 +10,23 @@ trial errored or never reported, so a lost replay fails CI; a low reward does no
 ``--allow-errored``, some errored trials don't fail the job, for a benchmark where a few
 trials time out on every run; a trial that never reported, or a job whose every trial
 errored, still fails. Harbor grades a trial whose agent timed out, so a reward alone
-doesn't show the trial ran cleanly.
+doesn't show the trial ran cleanly. An errored trial's row says why, and a line above the
+table counts the errors by reason, so a task the harness can't run reads apart from a failure.
+As in Harbor's error count, a trial that errored counts as errored even when it was graded.
 """
 
 import argparse
+import asyncio
 import json
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Self
 
-from langsmith import Client
+from langsmith import AsyncClient
 
 from evals.trajectories.score import RobinTraces
 
@@ -36,6 +40,9 @@ _COLUMNS = (
     "model_calls",
     "tools_per_call",
 )
+# The grader ran, but the task's test script exited before writing a reward: the agent's
+# work failed the tests, not the harness.
+_NO_REWARD = "RewardFileNotFoundError"
 
 
 @dataclass(frozen=True)
@@ -44,8 +51,10 @@ class Trial:
 
     task: str
     reward: float | None
+    started: datetime | None
     thread_url: str | None
     thread_id: str | None
+    error: str | None = None
 
     @classmethod
     def of(cls, directory: Path) -> Self:
@@ -66,8 +75,12 @@ class Trial:
         return cls(
             task=result["task_name"],
             reward=rewards.get("reward"),
+            started=datetime.fromisoformat(started)
+            if (started := result.get("started_at"))
+            else None,
             thread_url=found.group(1) if found else None,
             thread_id=found.group(2) if found else None,
+            error=_error(result),
         )
 
     @classmethod
@@ -76,6 +89,40 @@ class Trial:
             (cls.of(path.parent) for path in job.glob("*/result.json")),
             key=lambda trial: trial.task,
         )
+
+
+def _error(result: dict) -> str | None:
+    """Why a trial errored, in one line: its first exception's type and message's first line.
+
+    Like Harbor's ``TrialResult.recorded_exceptions``, the trial's own exception comes first,
+    then each step's: a multi-step replay records a step's failure on the step.
+    """
+    found = [("", result.get("exception_info"))] + [
+        (f"step {step.get('step_name')}: ", step.get("exception_info"))
+        for step in result.get("step_results") or []
+    ]
+    where, info = next(((where, info) for where, info in found if info), ("", None))
+    if info is None:
+        return None
+    kind = info.get("exception_type") or "error"
+    if kind == _NO_REWARD:
+        return f"{where}{kind}: the grader ran but wrote no reward"
+    message = (info.get("exception_message") or "").strip().splitlines()
+    return f"{where}{kind}: {message[0][:120]}" if message else f"{where}{kind}"
+
+
+def outcome(trials: list[Trial]) -> str:
+    """One line: passes over every trial, the failures and ungraded trials, then the errors
+    by reason. A graded trial that errored (an agent timeout) counts both ways."""
+    passed = sum(trial.reward == 1 for trial in trials)
+    failed = sum(trial.reward is not None and trial.reward != 1 for trial in trials)
+    ungraded = sum(trial.reward is None for trial in trials)
+    line = f"{passed} of {len(trials)} trials passed, {failed} failed, {ungraded} not graded"
+    errors = Counter(trial.error for trial in trials if trial.error is not None)
+    if errors:
+        reasons = "; ".join(f"{n} × {reason}" for reason, n in errors.most_common())
+        line += f"; {errors.total()} errored ({reasons})"
+    return line
 
 
 def pass_rates(trials: list[Trial], attempts: int) -> str:
@@ -100,7 +147,7 @@ def pass_rates(trials: list[Trial], attempts: int) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("job", type=Path, help="the Harbor job directory")
     parser.add_argument("--project", required=True, help="where the deployment traces runs")
@@ -110,8 +157,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    traces = RobinTraces(Client(), args.project) if os.environ.get("LANGSMITH_API_KEY") else None
-    header = ["task", "reward", "thread", "wall_seconds", *_COLUMNS]
+    traces = (
+        RobinTraces(AsyncClient(), args.project) if os.environ.get("LANGSMITH_API_KEY") else None
+    )
+    header = ["task", "reward", "error", "thread", "wall_seconds", *_COLUMNS]
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     trials = Trial.in_job(args.job)
     # Written before the traces are read, so the grades reach Slack even if LangSmith fails.
@@ -122,20 +171,22 @@ def main() -> None:
         scores: dict[str, float | int | bool] = {}
         if traces is not None and trial.thread_id is not None:
             try:
-                scores = traces.score(*traces.of_thread(trial.thread_id))
+                scores = await traces.score(*await traces.of_thread(trial.thread_id, trial.started))
             except (
                 Exception
             ) as exc:  # The scores add to the grade; one missing trace loses only its row's.
                 print(f"::warning::Could not score thread {trial.thread_id}: {exc!r}")
         thread = f"[thread]({trial.thread_url})" if trial.thread_url else "none"
-        row = [trial.task, str(trial.reward), thread]
+        error = (trial.error or "").replace("|", "\\|")
+        row = [trial.task, str(trial.reward), error, thread]
         row += [str(scores.get(column, "")) for column in ("wall_seconds", *_COLUMNS)]
         lines.append("| " + " | ".join(row) + " |")
     table = "\n".join(lines) + "\n"
-    print(table)
+    report = outcome(trials) + "\n\n" + table
+    print(report)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a") as out:
-            out.write("## Robin replay tasks\n\n" + table)
+            out.write("## Robin replay tasks\n\n" + report)
     job = json.loads((args.job / "result.json").read_text())
     errored = job["stats"]["n_errored_trials"]
     missing = job["n_total_trials"] - len(trials)
@@ -145,4 +196,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

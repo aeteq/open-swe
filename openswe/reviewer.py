@@ -21,7 +21,7 @@ import posixpath
 import re
 import uuid
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Final, NamedTuple, NotRequired, cast
 
 logger = logging.getLogger(__name__)
@@ -45,12 +45,13 @@ from runtime_api.models import (
 from runtime_api.provenance import Provenance
 
 from openswe.analytics.usage import record_agent_invocation_usage
-from openswe.dashboard.options import gate_fable_model
+from openswe.dashboard.options import gate_fable_model, model_supports_effort
 from openswe.dashboard.repo_access import repo_is_private
 from openswe.dashboard.settings_cache import cached_settings
 from openswe.execution import ExecutionProfile
 from openswe.github.app import get_github_app_installation_token_with_expiry
 from openswe.github.org_membership import OPEN_SWE_AUTHOR_LOGINS
+from openswe.github.pull_request_diff import GITHUB_MAX_LISTED_FILES
 from openswe.github.pull_requests import PullRequest
 from openswe.github.thread_token import cache_github_token_for_thread
 from openswe.mcp.managed import BotTools
@@ -83,6 +84,7 @@ from openswe.review.findings import (
 )
 from openswe.review.publish import fetch_pr_review_threads
 from openswe.review.reconcile import reconcile_findings_with_review_threads
+from openswe.review.repo_instructions import InstructionsPin, RepoInstructions
 from openswe.review_apps.apps import ReviewApps
 from openswe.run_config import RunConfig
 from openswe.runtime import (
@@ -335,9 +337,14 @@ _DATA_BLOCK_WRAPPER_TAGS = (
     "summary",
     "files",
 )
+# Robin's run guidance tag (``<dynamic-context kind="run">``), which author text must not
+# pass itself off as.
+_RUN_GUIDANCE_TAG_RE = re.compile(r"<(\s*/?\s*)dynamic-context\b", re.IGNORECASE)
 
 
 def _escape_for_data_block(text: str) -> str:
+    """Neutralize closing wrapper tags and Robin's run guidance tags in untrusted text."""
+    text = _RUN_GUIDANCE_TAG_RE.sub(r"<\1dynamic-context_", text)
     return escape_for_data_block(text, _DATA_BLOCK_WRAPPER_TAGS)
 
 
@@ -460,6 +467,8 @@ class PrepareReviewerRunState(PrepareRunState):
     review_approval_errors: NotRequired[list[str]]
     review_config_errors: NotRequired[list[str]]
     review_skills_unavailable: NotRequired[bool]
+    # What the thread's system prompt was rendered with (``InstructionsPin``).
+    review_instructions_pin: NotRequired[dict[str, object] | None]
     # A run for a deployed preview: the findings there were when it started, which its
     # publish leaves to the review that recorded them.
     review_earlier_finding_ids: NotRequired[list[str] | None]
@@ -523,7 +532,7 @@ async def _trusted_skills_prompt(
     trusted_ref: str,
 ) -> tuple[str | None, bool]:
     """Load the pinned skills prompt and report whether any source failed."""
-    prompt = None
+    skills_prompt = None
     error_type = None
     try:
         async with asyncio.timeout(_TRUSTED_SKILLS_TIMEOUT_SECONDS):
@@ -547,15 +556,16 @@ async def _trusted_skills_prompt(
                 if errors and error_type is None:
                     error_type = "SkillsSourceLoadFailed"
                 if middleware.system_prompt_template:
-                    prompt = middleware.system_prompt_template.format(
+                    skills_prompt = middleware.system_prompt_template.format(
                         skills_locations=middleware.format_skills_locations(),
                         skills_load_warnings=middleware._format_skills_load_warnings(errors),  # noqa: SLF001
                         skills_list=middleware.format_skills_list(
                             update.get("skills_metadata", [])
                         ),
+                        skill_script_usage=prompt("reviewer/skill-scripts"),
                     )
-                if error_type is None and prompt is not None:
-                    await files.remember_prompt(prompt)
+                if error_type is None and skills_prompt is not None:
+                    await files.remember_prompt(skills_prompt)
     except Exception as exc:  # noqa: BLE001
         error_type = type(exc).__name__
     if error_type is not None:
@@ -568,7 +578,7 @@ async def _trusted_skills_prompt(
                 "review_skills_fallback": not (cfg.review_shadow or cfg.is_eval),
             },
         )
-    return prompt, error_type is not None
+    return skills_prompt, error_type is not None
 
 
 class PrepareReviewerRunMiddleware(BasePrepareRunMiddleware):
@@ -601,9 +611,9 @@ class PrepareReviewerRunMiddleware(BasePrepareRunMiddleware):
             "finding_reply_id": cfg.finding_reply_id,
         }
 
-    async def _prepare(self, state: PrepareRunState, runtime: Runtime) -> dict[str, Any]:  # noqa: ARG002
+    async def _prepare(self, state: PrepareRunState, runtime: Runtime) -> dict[str, Any]:
         await self._record_run()
-        return await prepare_reviewer_run(self._thread_id, self._config, runtime)
+        return await prepare_reviewer_run(self._thread_id, self._config, runtime, state)
 
     async def _record_run(self) -> None:
         """Attribute the run to its model before the transcript and usage observers read it."""
@@ -643,8 +653,10 @@ async def prepare_reviewer_run(
     thread_id: str,
     config: RunnableConfig,
     runtime: Runtime,
+    state: Mapping[str, object],
 ) -> dict[str, Any]:
-    """Ready the sandbox, checkout and diff, and render this run's system prompt."""
+    """Ready the sandbox, checkout and diff, and this run's system prompt for the thread
+    whose graph ``state`` holds the one it was rendered with."""
     cfg = RunConfig.from_config(config)
     repo_owner = cfg.repo.owner if cfg.repo else ""
     repo_name = cfg.repo.name if cfg.repo else ""
@@ -653,6 +665,10 @@ async def prepare_reviewer_run(
     pr_number = cfg.pr_number
 
     github_token = await ensure_reviewer_github_token(thread_id, cfg)
+    reviewer_eval = cfg.is_eval
+    public_eval = reviewer_eval and github_token is None
+    if public_eval:
+        review_diff_range(base_sha=base_sha, head_sha=head_sha)
 
     async def _check_out() -> _ReviewCheckout:
         async with aphase(thread_id, "prepare.checkout"):
@@ -677,7 +693,10 @@ async def prepare_reviewer_run(
                 head_sha=head_sha,
                 pr_number=pr_number,
                 base_sha=base_sha,
+                public_https=public_eval,
             )
+            if public_eval and not repo_ready:
+                raise RuntimeError("Could not check out the pinned reviewer eval repository")
             skills_prompt = None
             skills_unavailable = False
             if repo_ready and repo_name:
@@ -696,8 +715,8 @@ async def prepare_reviewer_run(
     last_reviewed_sha = cfg.last_reviewed_sha or ""
     is_re_review = bool(cfg.re_review)
     full_review = False
+    scoped_complete = False
     reviewer_event = cfg.reviewer_event or ""
-    reviewer_eval = cfg.is_eval
     if reviewer_eval:
         start_run_scoped_findings(thread_id)
     can_fetch_pr = (
@@ -706,11 +725,11 @@ async def prepare_reviewer_run(
 
     async def _fetch_diff_context() -> tuple[str, str, dict[str, dict[str, set[int]]] | None]:
         nonlocal full_review
-        if not can_fetch_pr or github_token is None or not isinstance(pr_number, int):
+        if not public_eval and not can_fetch_pr:
             return "", "", None
         incremental_re_review = bool(is_re_review and last_reviewed_sha)
         fetched_diff: str | None = None
-        if not incremental_re_review:
+        if not incremental_re_review and github_token is not None and isinstance(pr_number, int):
             fetched_diff = await fetch_pr_diff(
                 owner=repo_owner,
                 repo=repo_name,
@@ -759,6 +778,8 @@ async def prepare_reviewer_run(
                         exc_info=True,
                     )
         except RuntimeError, ValueError:
+            if public_eval or github_token is None or not isinstance(pr_number, int):
+                raise
             logger.exception("Failed to materialize review diff")
             if fetched_diff is None:
                 fetched_diff = await fetch_pr_diff(
@@ -857,24 +878,34 @@ async def prepare_reviewer_run(
             )
         return content
 
-    async def _fetch_scoped_agents_md() -> dict[str, str]:
+    async def _fetch_scoped_agents_md() -> dict[str, str] | None:
+        nonlocal scoped_complete
         diff_text, _, _ = await diff_context_task
         checkout = await checkout_task
         if not checkout.repo_ready:
-            return {}
-        # A re-review's diff covers only the new commits; scoping by the whole pull request
-        # keeps the system prompt, and so the thread's cached history, the same across runs.
-        # The diff's own paths still count, since a file reverted to base leaves the PR's list.
-        pr_files = (
-            await ReviewApps.changed_files(repo_owner, repo_name, pr_number)
-            if is_re_review and last_reviewed_sha and isinstance(pr_number, int)
-            else None
+            return None
+        # A re-review's diff covers only the new commits, so the whole pull request's files
+        # scope it, and only with them does a directory missing here mean the pull request
+        # no longer reaches it. The diff's own paths still count, since a file reverted to
+        # base leaves the PR's list.
+        incremental = bool(is_re_review and last_reviewed_sha and isinstance(pr_number, int))
+        listed = (
+            await ReviewApps.listed_files(repo_owner, repo_name, pr_number) if incremental else None
+        )
+        # GitHub lists a pull request's files only up to its cap, without saying it cut them.
+        scoped_complete = (
+            listed is not None and len(listed) < GITHUB_MAX_LISTED_FILES
+            if incremental
+            else bool(diff_text)
         )
         return await fetch_scoped_agents_md(
             checkout.sandbox_backend,
             f"{checkout.work_dir}/{repo_name}",
             base_sha,
-            [*(pr_files or ()), *await asyncio.to_thread(changed_files, diff_text)],
+            [
+                *(ReviewApps.names(listed) if listed is not None else ()),
+                *await asyncio.to_thread(changed_files, diff_text),
+            ],
         )
 
     async def _fetch_approval_policy() -> ApprovalPolicy | None:
@@ -889,7 +920,7 @@ async def prepare_reviewer_run(
         if reviewer_eval or not can_fetch_pr or not isinstance(pr_number, int) or not head_sha:
             return []
         return await open_swe_config_errors(
-            repo_owner, repo_name, pr_number, head_sha, token=github_token
+            repo_owner, repo_name, pr_number, head_sha, base_sha=base_sha, token=github_token
         )
 
     # Only the diff waits on the checkout.
@@ -965,6 +996,7 @@ async def prepare_reviewer_run(
                 repo_name=repo_name,
                 pr_number=pr_number,
                 pr_url=pr_url,
+                base_sha=base_sha,
                 head_sha=head_sha,
                 overview=_format_pr_overview(pr_title, pr_body),
             )
@@ -998,28 +1030,50 @@ async def prepare_reviewer_run(
                 include_historical_guidance=not reviewer_eval,
             )
 
-    system_prompt = _reviewer_system_prompt(
-        reviewer_eval=reviewer_eval,
-        org_guidelines=org_guidelines,
-        approval_policy=approval_policy,
-        repo_style_prompt=repo_style_prompt,
-        agents_md_content=agents_md_content,
-        scoped_agents_md=scoped_agents_md,
-        api_standards_skill=api_standards_skill,
-        skills_prompt=checkout.skills_prompt,
-        review_apps=(configured_apps := await ReviewApps.configured(cfg)),
-        concise_findings=bool(repo_owner and repo_name)
-        and await PullRequest.concise_for_repo(repo_owner, repo_name),
+    configured_apps = await ReviewApps.configured(cfg)
+    concise_findings = bool(repo_owner and repo_name) and await PullRequest.concise_for_repo(
+        repo_owner, repo_name
     )
     execution = ExecutionProfile.current()
-    if execution is not None:
-        system_prompt = SystemPrompt(
+
+    def render(repo: RepoInstructions) -> SystemPrompt:
+        system_prompt = _reviewer_system_prompt(
+            reviewer_eval=reviewer_eval,
+            org_guidelines=org_guidelines,
+            approval_policy=approval_policy,
+            repo_style_prompt=repo_style_prompt,
+            agents_md_content=repo.agents_md,
+            scoped_agents_md=dict(repo.scoped or {}),
+            api_standards_skill=api_standards_skill,
+            skills_prompt=repo.skills or None,
+            review_apps=configured_apps,
+            concise_findings=concise_findings,
+        )
+        if execution is None:
+            return system_prompt
+        return SystemPrompt(
             shared=system_prompt.shared,
             execution="\n\n".join(
                 part for part in (execution.prompt(), system_prompt.execution) if part
             ),
             thread=system_prompt.thread,
         )
+
+    # A checkout that read its skills and found none: "" says the repository has none.
+    skills = checkout.skills_prompt
+    if skills is None and repo_ready and repo_name and not checkout.skills_unavailable:
+        skills = ""
+    instruction_updates, prompt_state = InstructionsPin.for_run(
+        state,
+        RepoInstructions(
+            agents_md=agents_md_content,
+            scoped=scoped_agents_md,
+            scoped_complete=scoped_complete,
+            skills=skills,
+            skills_complete=not checkout.skills_unavailable,
+        ),
+        render,
+    )
     # Which configured apps this run works for: the system prompt names them all, so it
     # stays the same from run to run.
     run_apps_note = ""
@@ -1048,13 +1102,14 @@ async def prepare_reviewer_run(
 
     prepared: dict[str, Any] = {
         "work_dir": work_dir,
-        **system_prompt.state(),
+        **prompt_state,
         "messages": [
+            *instruction_updates,
             HumanMessage(
                 content=run_context,
                 id=f"run-context:{uuid.uuid4()}",
                 additional_kwargs=Provenance.harness("run_context").stamp(),
-            )
+            ),
         ],
         "review_approval_policy": approval_policy,
         "review_approval_errors": policy.errors if policy is not None else [],
@@ -1080,6 +1135,7 @@ class ReviewerModels(NamedTuple):
 
 async def resolve_reviewer_models(cfg: RunConfig) -> ReviewerModels:
     """Pick the reviewer and subagent models for a run, per run config then global defaults."""
+    settings = await cached_settings()
     if cfg.reviewer_model_id:
         model_id = cfg.reviewer_model_id
         reasoning_effort = cfg.reviewer_reasoning_effort
@@ -1089,7 +1145,9 @@ async def resolve_reviewer_models(cfg: RunConfig) -> ReviewerModels:
         (
             (model_id, reasoning_effort),
             (subagent_model_id, subagent_effort),
-        ) = (await cached_settings()).default_model_pair("reviewer")
+        ) = settings.default_model_pair("reviewer")
+        if cfg.reviewer_event == "preview_ready" and model_supports_effort(model_id, "high"):
+            reasoning_effort = "high"
         logger.info(
             "Using global default reviewer model: model=%s effort=%s",
             model_id,
@@ -1103,7 +1161,6 @@ async def resolve_reviewer_models(cfg: RunConfig) -> ReviewerModels:
     if cfg.reviewer_subagent_model_id:
         subagent_model_id = cfg.reviewer_subagent_model_id
         subagent_effort = cfg.reviewer_subagent_reasoning_effort
-    settings = await cached_settings()
     fable_enabled = settings.fable_enabled
     model_id, reasoning_effort = gate_fable_model(
         model_id, reasoning_effort, fable_enabled=fable_enabled
@@ -1137,7 +1194,8 @@ async def resolve_reviewer_models(cfg: RunConfig) -> ReviewerModels:
 
 # A run for a newly deployed preview does only the apps' work (``reviewer_event``
 # ``"preview_ready"``): it can add and publish findings that work turns up, but gets nothing
-# that changes the review's existing findings or replies on the pull request.
+# that changes the review's existing findings or replies on the pull request. Every run still
+# offers these tools, disabled in a preview run, so the thread's prompt cache holds.
 PREVIEW_READY_EXCLUDED_TOOLS: Final = frozenset(
     {
         "update_finding",
@@ -1234,6 +1292,9 @@ async def reviewer_catalog(config: RunnableConfig, surface: ToolSurface) -> None
         mcp = await ReviewerMCP.of_run(cfg)
 
     surface.base_tools = reviewer_tools(mcp.tools)
+    surface.always_offered = {
+        tool.name: tool for tool in surface.base_tools if tool.name in PREVIEW_READY_EXCLUDED_TOOLS
+    }
     if (offered := await ReviewAppTools.of_thread(cfg)) is not None:
         await offered.offer_always(surface)
     if (app_tools := await ReviewAppTools.of_run(cfg)) is not None:

@@ -35,11 +35,9 @@ from managed_deepagents import (
     SlackChannelThread,
     SlackMessageEvent,
     reply,
+    slack,
 )
-from managed_deepagents._channels.slack.api import (  # noqa: PLC2701
-    slack_api,
-    slack_bot_token,
-)
+from managed_deepagents._channels.slack.api import slack_api  # noqa: PLC2701
 from pydantic import JsonValue
 from runtime_api.slack import (
     ACT_ON_SLACK_MESSAGE,
@@ -55,6 +53,7 @@ from runtime_api.slack import (
     SlackTurnStart,
     StartSlackTurn,
 )
+from runtime_api.slack_content import SlackContent
 from runtime_api.stream import SERVER_STREAM_MODES
 
 from rt import slack_prompt
@@ -155,8 +154,10 @@ def decline_text(declined: SlackTurnDeclined) -> str:
 async def _bot_identity() -> tuple[str, str]:
     """Open SWE's bot user and its name in Slack, as ``auth.test`` reports them; kept."""
     global _bot  # noqa: PLW0603 - an app keeps its bot user for good
+    # Robin's Slack app is installed in one workspace per environment, so the Slack token
+    # reads here and in rt.slack_prompt, rt.slack_clicks and rt.slack_choices name no team.
     if _bot is None:
-        identity = await slack_api(await slack_bot_token(), "auth.test", {})
+        identity = await slack_api(await slack.installation_token(), "auth.test", {})
         user_id, name = identity.get("user_id"), identity.get("user")
         _bot = (
             user_id if isinstance(user_id, str) else "",
@@ -574,6 +575,13 @@ async def _start_turn(
             context, names, channel_id=message.channel_id
         )
         image_urls = slack_prompt.image_urls(context, link_images)
+    source = dict(current or {})
+    source.update({key: event.payload[key] for key in ("blocks", "text") if key in event.payload})
+    source.setdefault("text", event.text)
+    source.setdefault("bot_id", message.bot_id)
+    source.setdefault("attachments", message.attachments)
+    if source.get("blocks") or source.get("attachments"):
+        parsed = ParsedSlackMessage.parse(SlackContent.message(source), bot_user_id, bot_username)
     performance = turn.performance_command
     turn.clean_text = _clean_text(parsed, bot, names, channel_names, performance=performance)
     turn.context_user_ids = context_user_ids
@@ -698,12 +706,12 @@ async def start_edit(
     if not (isinstance(edited, Mapping) and isinstance(previous, Mapping)):
         return None
     author = _text(edited.get("user"))
-    text = _text(edited.get("text"))
+    text = SlackContent.message(edited)
     if (
         not author
         or author != _text(previous.get("user"))
         or edited.get("bot_id")
-        or text == _text(previous.get("text"))
+        or SlackContent.body(edited) == SlackContent.body(previous)
     ):
         return None
     _, held = slack_prompt.dispatched_context(await thread.get_state())

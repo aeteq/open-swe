@@ -237,7 +237,7 @@ Go to **GitHub Settings → Developer settings → [GitHub Apps](https://github.
 - **Callback URL**: `<URL>/dashboard/api/auth/callback`.
   GitHub Apps take several, one per line; for [local development](DEVELOPMENT.md) add `http://localhost:2024/dashboard/api/auth/callback`.
 - **Request user authorization (OAuth) during installation**: off
-- **Webhook URL**: the MDA deployment's `<deployment-url>/channels/github/events`, which `mda deploy` sets ([mda/README.md](../mda/README.md#github)), **Webhook secret**: the output of `openssl rand -hex 32`, which `mda deploy` hands the deployment (`MDA_GITHUB_WEBHOOK_SECRET`)
+- **Webhook URL**: the MDA deployment's `<deployment-url>/channels/github/events`, which `langsmith mda deploy` sets ([mda/README.md](../mda/README.md#github)), **Webhook secret**: the output of `openssl rand -hex 32`, which `langsmith mda deploy` hands the deployment (`MDA_GITHUB_WEBHOOK_SECRET`)
 - **Repository permissions**:
   - Contents: Read & write
   - Pull requests: Read & write
@@ -409,6 +409,12 @@ Existing installations must add the scope in **OAuth & Permissions** and reinsta
 
 Slack verifies the events Request URL the first time it can reach it; if the backend is not up yet when you create the app, use **Retry** under **Event Subscriptions** after step 7.
 
+### December 2026 holiday icon
+
+A Slack app owner can upload the [holiday icon](../desktop/resources/holiday-icon.png) under **Basic Information → Display Information** in [Slack app settings](https://api.slack.com/apps).
+Save a copy of the current icon before changing it, then restore that icon at midnight Eastern on January 1, 2027 (05:00 UTC).
+The app manifest cannot set or expire the Slack icon.
+
 ## 6. Set the environment variables
 
 ```bash
@@ -437,13 +443,13 @@ CONFIGURED_ADMINS=""                  # GitHub logins or emails, comma-separated
 MDA_RUNTIME_URL=""                    # the Managed Deep Agents deployment of mda/; required
 MDA_RUNTIME_API_KEY=""                # LangSmith key to call it with; defaults to LANGSMITH_API_KEY
 MDA_WORKSPACE_ID=""                   # its LangSmith workspace; defaults to this backend's
-MDA_DEPLOYMENT_ID=""                  # its deployment id, once `mda deploy` registered the Slack app: the bot token is then read from Agent Auth, not SLACK_BOT_TOKEN
+MDA_DEPLOYMENT_ID=""                  # its deployment id, once `langsmith mda deploy` registered the Slack app: the bot token is then read from Agent Auth, not SLACK_BOT_TOKEN
 MDA_LANGSMITH_PROJECT=""              # its LangSmith project (the deployment name); defaults to LANGSMITH_PROJECT
 REMOTE_RUNTIME_TOKEN_SECRET=""        # openssl rand -hex 32     (signs the run tokens it calls back with); required
 ```
 
 Every Robin thread runs its model loop on a [Managed Deep Agents](https://docs.langchain.com/langsmith/python/managed-deep-agents-overview) deployment of the project in `mda/`, and the backend refuses to start without one.
-Deploy it with `mda deploy` as [mda/README.md](../mda/README.md#build-and-deploy) describes, with `OPEN_SWE_BACKEND_URL` set to this deployment's URL.
+Deploy it with `langsmith mda deploy` as [mda/README.md](../mda/README.md#build-and-deploy) describes, with `OPEN_SWE_BACKEND_URL` set to this deployment's URL.
 
 On LangGraph Platform, set them under the deployment's environment variables; saving rolls out a new revision.
 With Docker, put them in the file you pass as `--env-file`.
@@ -614,7 +620,7 @@ The dashboard shows these threads read-only: continue them in Linear.
 
 1. Pick a secret (`openssl rand -hex 32`) and set it as `MDA_SERVICE_SECRET` in both `mda/.env` and the backend's environment.
    The deployment signs each Linear event it hands the backend with it, as Standard Webhooks does, and the backend answers only calls whose signature it verifies.
-1. Run `mda deploy` in `mda/`.
+1. Run `langsmith mda deploy` in `mda/`.
    Deploy sets up the Linear app, which takes a Linear workspace admin: it opens Linear's new-app page filled in with the app's name, redirect URI, webhook URL and events, then asks for the app's client ID, client secret and webhook signing secret, and the admin approves the install.
    The deployment checks each delivery's signature with that secret; the backend needs no Linear secret.
 1. Set the global default repository under **Defaults**.
@@ -775,6 +781,8 @@ When both are configured, they form a union: dashboard login accepts an explicit
 Organization membership is verified server-side with the installation token and fails closed on any API error; install the App in every listed organization and grant **Organization → Members: Read-only**.
 A GitHub or Linear webhook is accepted if the repo's org is in `ALLOWED_GITHUB_ORGS` **or** the `owner/repo` is in `ALLOWED_GITHUB_REPOS`; both repository allowlists empty allows every installed repository.
 For Slack and dashboard requests, `ALLOWED_GITHUB_ORGS` also adds a prompt-level guard: editing a repository outside those orgs requires the user to name it with its full `https://github.com/<owner>/<repo>` URL.
+The guard is lifted for private owner-run threads whose Robin-managed sandbox uses the owner's linked GitHub account.
+Shared threads, event-triggered automations, and threads without a linked GitHub account keep the guard.
 When team LangSmith credentials are connected, every active member of a listed organization can use the read-only LangSmith trace tools, so only list organizations whose full membership may see team-level trace data.
 
 **Users.**
@@ -815,7 +823,7 @@ Before upgrading a deployment that predates those imports, run an earlier releas
   A new webhook or signing secret takes effect only after the deployment restarts with it; deliveries in between are rejected as `Invalid signature`, and Slack then needs **Retry** on its Request URL under **Event Subscriptions**.
 - Enable the right events: Issue comment and the pull request review events for GitHub, `app_mention` for Slack.
   `mda deploy` subscribes the Linear app to the events its channel handles.
-- Webhook secrets are required: without `SLACK_SIGNING_SECRET` or `NOTION_WEBHOOK_SECRET` every request to `/webhooks/slack` is rejected with 401.
+- Webhook secrets are required: without `SLACK_SIGNING_SECRET`, every request to `/webhooks/slack` is rejected with 401.
   GitHub and Linear deliveries reach the backend only from the MDA deployment, which verifies them and signs its calls with `MDA_SERVICE_SECRET`, needed on both sides.
 
 ### Thread credential scope

@@ -66,6 +66,8 @@ _RUNNING_RUN: Final = (
     ("select", "run_id"),
     ("select", "kwargs"),
 )
+# A sandbox deployment (poorwill) names its one checkpoint after the thread's newest run.
+_NEWEST_RUN: Final = (("limit", "1"), ("select", "run_id"))
 _runs: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 
@@ -89,6 +91,8 @@ class _ClientEvents:
     """
 
     def __init__(self) -> None:
+        self.last_id: bytes | None = None
+        self.terminal = False
         self._pending = bytearray()
         # Where the search for the end of the pending event resumes, so a large event
         # arriving in many chunks is scanned once.
@@ -126,8 +130,7 @@ class _ClientEvents:
         self._searched = len(pending)
         return -1
 
-    @staticmethod
-    def _readable(event: bytes) -> bytes:
+    def _readable(self, event: bytes) -> bytes:
         data_at = event.find(b"data:")
         head = event if data_at < 0 else event[:data_at]
         name = next(
@@ -138,6 +141,10 @@ class _ClientEvents:
             ),
             b"",
         )
+        for line in event.splitlines():
+            if line.startswith(b"id:"):
+                self.last_id = line[3:].strip()
+        self.terminal |= name in (b"end", b"error")
         kind = name.partition(b"|")[0]
         if kind == b"messages":
             return _ClientEvents._message(event, name)
@@ -211,6 +218,25 @@ class _Head(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     checkpoint: _HeadCheckpoint | None = None
+
+
+class _NewestRun(BaseModel):
+    """A thread's newest run, whose id names a sandbox deployment's head checkpoint."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    run_id: str
+
+
+def _head_checkpoint_id(head: bytes, *, on_sandbox: bool) -> str | None:
+    """The thread's head checkpoint, as the thread page's state read names it, from
+    ``head``: a sandbox deployment's newest-run lookup, or an Agent Server's
+    ``select=checkpoint`` state read. ``None`` for a thread with no runs."""
+    if on_sandbox:
+        newest = _runs.validate_json(head)
+        return _NewestRun.model_validate(newest[0]).run_id if newest else None
+    checkpoint = _Head.model_validate_json(head).checkpoint
+    return checkpoint.checkpoint_id if checkpoint else None
 
 
 class _ServerInfo(BaseModel):
@@ -598,12 +624,18 @@ class ThreadOnRuntime:
         if self.thread.runtime != "mda":
             return Response(status_code=204)
         thread_path = f"/threads/{self.thread.thread_id}"
+        runtime = RUNTIMES.mda_runtime_for(self.thread.metadata)
         async with self._client(held=False) as client:
             try:
+                # A sandbox deployment refuses `select` on a state read, and its head is
+                # named after the thread's newest run, which a run lookup reads as fast.
+                on_sandbox = await runtime.on_sandbox()
                 running, head, (info_status, info, _) = await asyncio.gather(
                     client.get(f"{thread_path}/runs", params=_RUNNING_RUN),
-                    client.get(f"{thread_path}/state", params=[("select", "checkpoint")]),
-                    RUNTIMES.mda_runtime.info(),
+                    client.get(f"{thread_path}/runs", params=_NEWEST_RUN)
+                    if on_sandbox
+                    else client.get(f"{thread_path}/state", params=[("select", "checkpoint")]),
+                    runtime.info(),
                 )
             except httpx2.TransportError as exc:
                 raise HTTPException(502, _UNREACHABLE) from exc
@@ -614,7 +646,7 @@ class ThreadOnRuntime:
                 _RunningRun.model_validate(MdaRun.client_view(run))
                 for run in _runs.validate_json(running.content)
             ]
-            checkpoint = _Head.model_validate_json(head.content).checkpoint
+            checkpoint_id = _head_checkpoint_id(head.content, on_sandbox=on_sandbox)
             server = _ServerInfo.model_validate_json(info) if info_status == 200 else _ServerInfo()
         except ValidationError:
             # Without the error: it quotes the run's kwargs, whose context holds the run token.
@@ -626,7 +658,7 @@ class ThreadOnRuntime:
         if not runs:
             return Response(status_code=204)
         path = f"{thread_path}/runs/{runs[0].run_id}/stream"
-        query = runs[0].join_query(server, checkpoint.checkpoint_id if checkpoint else None)
+        query = runs[0].join_query(server, checkpoint_id)
         joined = await self.stream(
             path, query=query, last_event_id=request.headers.get("last-event-id")
         )
@@ -666,15 +698,48 @@ class ThreadOnRuntime:
             )
 
         async def events() -> AsyncIterator[bytes]:
-            readable = _ClientEvents()
             try:
-                async for chunk in response.aiter_bytes():
-                    if sent := readable.feed(chunk):
-                        yield sent
-                if rest := readable.rest():
-                    yield rest
+                for attempt in range(2):
+                    readable = _ClientEvents()
+                    try:
+                        if attempt:
+                            current = await client.send(
+                                client.build_request("GET", path, params=query, headers=headers),
+                                stream=True,
+                            )
+                        else:
+                            current = response
+                        try:
+                            if current.is_error:
+                                logger.warning(
+                                    "Run stream replay refused",
+                                    extra={"status": current.status_code},
+                                )
+                                return
+                            async for chunk in current.aiter_bytes():
+                                if sent := readable.feed(chunk):
+                                    yield sent
+                            if rest := readable.rest():
+                                yield rest
+                            return
+                        finally:
+                            await current.aclose()
+                    except httpx2.TransportError as exc:
+                        logger.info(
+                            "Upstream thread stream closed prematurely",
+                            extra={
+                                "thread_id": self.thread.thread_id,
+                                "path": path,
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+                        if attempt or "/runs/" not in path or readable.terminal:
+                            return
+                        if readable.last_id:
+                            headers["last-event-id"] = readable.last_id.decode("ascii")
+                        else:
+                            headers.setdefault("last-event-id", "-")
             finally:
-                await response.aclose()
                 await client.aclose()
 
         return StreamingResponse(
@@ -686,7 +751,7 @@ class ThreadOnRuntime:
         costs every read: a run's start made sure of its thread, a run can't be on a thread
         MDA lacks, and the thread page's ``/state`` read makes the backend's own again."""
         if self.thread.runtime == "mda":
-            mda = RUNTIMES.mda_runtime
+            mda = RUNTIMES.mda_runtime_for(self.thread.metadata)
             return mda.stream_http if held else mda.read_http
         # Threads from before MDA, which this deployment's Agent Server keeps.
         return httpx2.AsyncClient(

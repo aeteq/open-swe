@@ -59,7 +59,10 @@ from runtime_api.loop import (
     INBOX_RECEIVED,
     MODEL_FAILED,
     MODEL_RESULT,
+    MODEL_ROUTE_KEY,
+    MODEL_SWITCH_KEY,
     PREPARE,
+    REPLY_MODEL_ID_KEY,
     REPLY_ON_BEHALF,
     RUN_ENDED,
     RUN_STARTED,
@@ -103,6 +106,7 @@ from runtime_api.provenance import Provenance
 from runtime_api.reports import REPORTED, REPORTS, Reports, ReportsTaken
 from runtime_api.skills import SKILLS, RunSkills, SkillsRequest
 from runtime_api.slack import (
+    AUTOMATIC_TURN,
     SLACK_MOVE,
     SLACK_MOVED,
     SlackMoved,
@@ -110,6 +114,7 @@ from runtime_api.slack import (
     SlackMoveRequest,
     SlackMoveResult,
 )
+from runtime_api.team_review import TEAM_REVIEW_ASSIGNMENTS, TeamReviewAssignments
 from runtime_api.tool_search import (
     LATE_TOOLS,
     RESOLVE,
@@ -172,6 +177,7 @@ from openswe.schedules.delivery_outcomes import AutomationRunDelivery
 from openswe.server import AgentMcpCatalog, code_name
 from openswe.slack.blocks import block_payload, section
 from openswe.slack.channel_moves import prepare_channel_move, record_channel_move
+from openswe.slack.human_first import SlackHumanFirst
 from openswe.slack.run_timing import REPLY_TOOL, SlackRunTimeline
 from openswe.slack.tools.reply import send_slack_reply
 from openswe.threads.attachments import InlineImage, PendingAttachment
@@ -363,6 +369,7 @@ class TokenRun:
     async def model_result(self, request: ModelResult) -> Done:
         """Let usage see the response MDA's model gave."""
         response = messages_from_dict(request.response)
+        self._log_model_switches(response)
         observers = [m for m in self.kind.reporters if isinstance(m, _MODEL_OBSERVERS)]
 
         async def respond(_request: ModelRequest) -> ModelResponse:
@@ -399,6 +406,32 @@ class TokenRun:
             # Only the agent's own replies time a send; a subagent's come after them.
             await self._time_send(self._replied(response, first=not request.mid_turn))
         return Done()
+
+    def _log_model_switches(self, response: Sequence[BaseMessage]) -> None:
+        """Log each reply whose model differs from the conversation's previous reply's."""
+        for reply in response:
+            if not isinstance(reply, AIMessage):
+                continue
+            metadata = reply.response_metadata
+            switch = metadata.get(MODEL_SWITCH_KEY)
+            if not isinstance(switch, Mapping):
+                continue
+            usage = reply.usage_metadata or {}
+            details = usage.get("input_token_details") or {}
+            logger.info(
+                "Agent model changed",
+                extra={
+                    "agent_thread_id": self.run.thread_id,
+                    "invocation_id": metadata.get("open_swe_invocation_id"),
+                    "reply_id": reply.id,
+                    "previous_model": switch.get("previous"),
+                    "model_id": metadata.get(REPLY_MODEL_ID_KEY),
+                    "switch_reason": switch.get("reason"),
+                    "model_route": metadata.get(MODEL_ROUTE_KEY),
+                    "input_tokens": usage.get("input_tokens", 0),
+                    "cache_read_tokens": details.get("cache_read") or 0,
+                },
+            )
 
     async def _replied(self, response: Sequence[BaseMessage], *, first: bool) -> None:
         """Record what the agent's reply reached of the send that started the run."""
@@ -442,16 +475,27 @@ class TokenRun:
         """
         from openswe.agent_api.client import StartedRun
 
-        invocation_id = RunConfig.from_config(self.config).invocation_id
+        cfg = RunConfig.from_config(self.config)
+        invocation_id = cfg.invocation_id
         inflight_route = (
             StartedRun.take_inflight_route(invocation_id) if invocation_id is not None else None
         )
+        trigger = self.run.metadata.get(AUTOMATIC_TURN)
+        if (
+            type(trigger) is int
+            and (listening := SlackHumanFirst.of_run(cfg)) is not None
+            and not await listening.starts(trigger, self.run_id)
+        ):
+            if inflight_route is not None:
+                inflight_route.cancel()
+            return Prepared(jump_to="end")
         bind_later = request.in_sandbox and request.bind_later
         preparation = await self.kind.preparation(
             self.config,
             self.run.settings,
             sandbox_id=request.sandbox_id,
             sandbox_pending=bind_later,
+            memory_guidance=request.memory_guidance,
         )
         if request.in_sandbox and not bind_later:
             # MDA opened the sandbox before preparing; the thread is bound to it from here on.
@@ -489,14 +533,15 @@ class TokenRun:
                 logger.debug("In-flight route pre-classification failed", exc_info=True)
                 decision = None
             if decision is not None and decision.route is not None:
-                result = result.model_copy(
-                    update={
-                        "preclassified_route": decision.route,
-                        "preclassified_persist": decision.persist,
-                        "preclassified_answers": dict(decision.answers),
-                    }
-                )
+                result = result.model_copy(update=decision.preclassified())
         return await self._asked_ahead(request, result)
+
+    async def team_review_assignments(self, _request: RunRequest) -> TeamReviewAssignments:
+        if self.kind.assistant_id != "reviewer":
+            return TeamReviewAssignments()
+        from openswe.review.team_review import TeamReviewPlanner
+
+        return await TeamReviewPlanner.plan(self.run.thread_id, RunConfig.from_config(self.config))
 
     async def _asked_ahead(self, request: Prepare, prepared: Prepared) -> Prepared:
         """``prepared``, with the inbox read ``request`` asks for the run's first model call,
@@ -894,8 +939,12 @@ class TokenRun:
     async def _mark_unread(self, run_id: str | None, replies: Sequence[BaseMessage]) -> None:
         """Leave the run's last reply unread for the person who asked for it from the dashboard."""
         reply_id = replies[-1].id if replies else None
-        if run_id and reply_id:
-            await THREAD_READ_STATES.record_reply(self.run.thread_id, run_id, reply_id)
+        if (
+            run_id
+            and reply_id
+            and await THREAD_READ_STATES.record_reply(self.run.thread_id, run_id, reply_id)
+        ):
+            await THREADS.unarchive(self.run.thread_id)
 
     def _automation_delivery(self) -> AutomationRunDelivery | None:
         return AutomationRunDelivery.of(RunConfig.from_config(self.config), self.run_id)
@@ -1013,6 +1062,7 @@ CALLS.serve(BIND_SANDBOX, TokenRun.bind_sandbox)
 CALLS.serve(BROWSER, TokenRun.browser)
 CALLS.serve(SKILLS, TokenRun.skills)
 CALLS.serve(TOOL_SPECS, TokenRun.tool_specs)
+CALLS.serve(TEAM_REVIEW_ASSIGNMENTS, TokenRun.team_review_assignments)
 CALLS.serve(RESOLVE, TokenRun.resolve_tool)
 CALLS.serve(TOOL_SET, TokenRun.tool_set)
 CALLS.serve(LATE_TOOLS, TokenRun.late_tools)
