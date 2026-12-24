@@ -184,7 +184,7 @@ export function PullRequestPage({
                 />
               )}
             </div>
-            <h1 className="mt-space-1 wrap-anywhere text-xl font-semibold tracking-tight text-primary">
+            <h1 className="mt-space-1 text-xl font-semibold tracking-tight wrap-anywhere text-primary">
               {title}
             </h1>
           </div>

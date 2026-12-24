@@ -554,7 +554,7 @@ function PullRequestResult({
         to={to}
         aria-label={pr.title + ", " + identifier}
         className={cn(
-          "group min-w-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus",
+          "group min-w-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-inset",
           compact && "flex-1 basis-52"
         )}
       >
@@ -589,7 +589,7 @@ function PullRequestResult({
               </Badge>
             )}
           </div>
-          <h2 className="line-clamp-2 wrap-anywhere text-sm font-semibold text-primary underline-offset-4 group-hover:underline">
+          <h2 className="line-clamp-2 text-sm font-semibold wrap-anywhere text-primary underline-offset-4 group-hover:underline">
             {pr.title}
           </h2>
         </div>

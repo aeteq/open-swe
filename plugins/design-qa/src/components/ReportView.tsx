@@ -143,7 +143,7 @@ export function ReportView({
               <nav aria-label="Jump to comparison">
                 <ul className="flex flex-wrap gap-x-space-4 gap-y-space-1">
                   {comparisons.map(({ id, label }) => (
-                    <li key={id} className="min-w-0 max-w-full wrap-anywhere">
+                    <li key={id} className="max-w-full min-w-0 wrap-anywhere">
                       <Link
                         href={`#${id}`}
                         variant="xs"
@@ -227,7 +227,7 @@ function CaptureNotice({
 
   if (secondary) {
     return run.error ? (
-      <details className="max-w-prose wrap-anywhere text-xs text-secondary">
+      <details className="max-w-prose text-xs wrap-anywhere text-secondary">
         <summary className="w-fit cursor-pointer">{label}</summary>
         <p className="mt-space-1">{run.error}</p>
       </details>
@@ -364,7 +364,7 @@ function ScenarioCard({
         <div className="min-w-0">
           <h3
             id={`${id}-title`}
-            className="wrap-anywhere text-sm font-semibold"
+            className="text-sm font-semibold wrap-anywhere"
           >
             {label}
           </h3>
