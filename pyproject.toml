@@ -8,8 +8,8 @@ license = { text = "MIT" }
 dependencies = [
     "deepagents==0.7.53",
     # The types of the event endpoint requests the MDA deployment's channels send (mda/),
-    # from the SDK commit the deployment runs, pinned below as mda/ pins it (vendor/README.md).
-    "managed-deepagents>=0.10.4",
+    # from the SDK the deployment runs.
+    "managed-deepagents==0.11.2",
     # Verifies the signature MDA puts on those requests (MDA_SERVICE_SECRET).
     "standardwebhooks>=1.1.0",
     "fastapi>=0.141.1",
@@ -65,8 +65,6 @@ dev = [
 # Shared with mda/: the contract between the backend and its MDA runtime.
 [tool.uv.sources]
 open-swe-runtime-api = { path = "packages/runtime-api", editable = true }
-# The SDK as it is in this checkout of langchainplus, as mda/ installs it (vendor/README.md).
-managed-deepagents = { path = "../sdks/managed-deepagents/packages/pypi", editable = true }
 
 [tool.uv]
 constraint-dependencies = [

@@ -1,4 +1,4 @@
-.PHONY: all format format-check lint typecheck mda-typecheck mda-test robin-slack-test test tests prompt-budget integration_tests help run dev dev-mda dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
+.PHONY: all format format-check lint typecheck mda-typecheck mda-test robin-slack-test test tests prompt-budget integration_tests help run dev dev-mda mda-cli dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
 
 # Default target executed when no arguments are given to make.
 all: help
@@ -28,8 +28,24 @@ LANGSMITH_MDA := ../../scripts/langsmith-mda
 dev-mda: export MDA_LANGGRAPH_API_VERSION = $(shell cat mda/langgraph-api-version 2>/dev/null)
 dev-mda: export FF_TRANSCRIPT_API = true
 dev-mda: export MDA_EXPERIMENTAL_FEATURES = media_offload
-dev-mda:
-	cd mda && uv run --locked $(LANGSMITH_MDA) dev --port 2025 --no-browser
+dev-mda: mda-cli
+	cd mda && uv run --locked mda dev --port 2025 --no-browser
+
+# The `mda` CLI, built from the vendored SDK (vendor/README.md) into the runtime
+# package mda/ installs, where its `mda` command runs it from. Rebuilt only when its
+# sources change: the vendored build script, missing its .git, always reruns.
+# The binary is replaced by renaming a fresh copy over it: overwriting it in place
+# leaves macOS its old cached code signature, and the kernel kills the new build
+# on launch (exit 137).
+MDA_SDK := vendor/managed-deepagents-sdk
+MDA_CLI := $(MDA_SDK)/packages/pypi/src/managed_deepagents/_binaries/mda
+mda-cli: $(MDA_CLI)
+$(MDA_CLI): $(MDA_SDK)/Cargo.toml $(MDA_SDK)/Cargo.lock $(MDA_SDK)/UPSTREAM $(shell find $(MDA_SDK)/crates -type f)
+	MDA_GIT_SHA=$$(cut -d' ' -f1 $(MDA_SDK)/UPSTREAM) MDA_GIT_DATE=$$(cut -d' ' -f2 $(MDA_SDK)/UPSTREAM) \
+		cargo build --locked --release --manifest-path $(MDA_SDK)/Cargo.toml
+	mkdir -p $(@D)
+	cp $(MDA_SDK)/target/release/mda $@.tmp
+	mv -f $@.tmp $@
 
 postgres:
 	docker compose up -d --wait postgres
@@ -129,8 +145,7 @@ integration_tests:
 
 PYTHON_FILES=.
 
-# These locks record ../sdks/managed-deepagents's pyproject.toml, dependency groups included,
-# so an edit there fails this until they are relocked (CI runs it on SDK changes too).
+# These locks record the vendored SDK's pyproject.toml, so an edit there fails this until they are relocked.
 lint:
 	uv lock --check
 	uv lock --project mda --check
@@ -169,6 +184,7 @@ help:
 	@echo '----'
 	@echo 'dev                          - run LangGraph dev server (starts the local PostgreSQL container unless POSTGRES_URI is set)'
 	@echo 'dev-mda                      - Managed Deep Agents dev server on :2025, where every agent run goes'
+	@echo 'mda-cli                      - build the mda CLI from the vendored SDK (needs cargo)'
 	@echo 'dev-ui                       - Vite, LangGraph, and MDA in one terminal (UI hot reload on :2024)'
 	@echo 'postgres                     - start the local PostgreSQL container on 127.0.0.1:5433'
 	@echo 'migration m="..."            - create the next database migration'
