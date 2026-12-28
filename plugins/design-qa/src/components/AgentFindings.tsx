@@ -51,7 +51,7 @@ export function AgentFindings({
       ) : (
         <div
           role="status"
-          className="flex flex-col gap-space-2 wrap-anywhere text-sm text-secondary"
+          className="flex flex-col gap-space-2 text-sm wrap-anywhere text-secondary"
         >
           <p>
             {report?.ai_review_status === "running"
@@ -167,7 +167,7 @@ function FindingCard({
       : undefined
   return (
     <Card className="min-w-0 overflow-hidden p-0">
-      <div className="flex flex-wrap items-center gap-space-2 wrap-anywhere px-space-4 py-space-3">
+      <div className="flex flex-wrap items-center gap-space-2 px-space-4 py-space-3 wrap-anywhere">
         <StatusBadge variant={severity}>
           {severity === "error" ? "Violation" : "Warning"}
         </StatusBadge>
@@ -183,7 +183,7 @@ function FindingCard({
           />
         </div>
       )}
-      <div className="flex max-w-prose flex-col gap-space-2 wrap-anywhere px-space-4 pb-space-3">
+      <div className="flex max-w-prose flex-col gap-space-2 px-space-4 pb-space-3 wrap-anywhere">
         {!shots?.before && !shots?.after && (
           <p className="text-xs text-secondary">
             {comparison

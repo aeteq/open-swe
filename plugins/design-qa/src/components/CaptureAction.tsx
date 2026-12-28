@@ -181,7 +181,7 @@ export function CaptureAction({
         {children}
       </div>
       {showAttempt && (outcome.reason || !outcomeMatchesStatus) && (
-        <div className="max-w-prose wrap-anywhere text-xs text-secondary">
+        <div className="max-w-prose text-xs wrap-anywhere text-secondary">
           {outcome.reason ? (
             <details>
               <summary className="w-fit cursor-pointer">

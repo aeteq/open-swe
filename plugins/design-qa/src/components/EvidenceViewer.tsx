@@ -96,7 +96,7 @@ function Screenshot({
             "block h-auto w-full rounded-none border-0 p-0",
             onClose
               ? "cursor-inherit"
-              : "cursor-zoom-in in-[[data-pannable]]:cursor-inherit"
+              : "in-[[data-pannable]]:cursor-inherit cursor-zoom-in"
           )}
           onClick={
             onClose ??

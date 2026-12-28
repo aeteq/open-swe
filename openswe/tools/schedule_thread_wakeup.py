@@ -22,7 +22,6 @@ from openswe.input_messages import RunInput, build_run_input
 from openswe.jobs import WAKE_THREAD_JOB, queue
 from openswe.merge_queue.diagnosis import REPAIR_WAKEUP_LIMIT, ConflictRepair
 from openswe.prompts import prompt
-from openswe.run_auth import RunPerson
 from openswe.run_config import RunConfig
 from openswe.slack.client import get_active_slack_thread
 from openswe.threads.wake_budget import THREAD_WAKEUPS
@@ -290,10 +289,13 @@ async def schedule_thread_wakeup(
         "origin",
         "slack_thread",
         "linear_issue",
+        "notion_page",
+        "github_login",
+        "user_email",
         "schedule_id",
     )
     dumped = cfg.dump()
-    wakeup_configurable: dict[str, Any] = {"thread_id": thread_id, **RunPerson.carried(cfg)}
+    wakeup_configurable: dict[str, Any] = {"thread_id": thread_id}
     for key in passthrough_keys:
         value = dumped.get(key)
         if value is not None:

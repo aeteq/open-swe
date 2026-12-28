@@ -36,13 +36,6 @@ export type DesktopUpdateState = {
   version?: string
 }
 
-export type LocalAccessMode = "ask" | "auto" | "full"
-
-export type LocalAccessModeState = {
-  enabled: boolean
-  mode: LocalAccessMode
-}
-
 declare global {
   const __OPEN_SWE_BUNDLE_COMMIT__: string | null
   const __OPEN_SWE_BUNDLE_BUILT_AT__: string
@@ -67,9 +60,6 @@ declare global {
       getDesktopTabsPreference?: () => Promise<boolean>
       setDesktopTabsPreference?: (enabled: boolean) => Promise<void>
       openThreadTab?: (href: string) => Promise<void>
-      openThreadWindow?: (href: string) => Promise<void>
-      focusExistingThread?: (href: string) => Promise<boolean>
-      onThreadFocus?: (callback: (href: string) => void) => () => void
       onShowParentThread?: (callback: (pathname: string) => void) => () => void
       onCommand: (callback: (commandId: DesktopCommandId) => void) => () => void
       /**
@@ -112,14 +102,6 @@ declare global {
        * names as `local_access_bridge_id`.
        */
       ensureLocalAccessBridge?: () => Promise<string>
-      /** How this desktop app approves local actions on this device. */
-      getLocalAccessMode?: () => Promise<LocalAccessMode | LocalAccessModeState>
-      /** Legacy desktop builds only; unlocks the old local-access-modes flag before changing mode. */
-      setLocalAccessModesEnabled?: (enabled: boolean) => Promise<boolean>
-      setLocalAccessMode?: (mode: LocalAccessMode) => Promise<LocalAccessMode>
-      onLocalAccessModeChanged?: (
-        callback: (state: LocalAccessMode | LocalAccessModeState) => void
-      ) => () => void
       /** Whether `~/.claude` and `~/.codex` exist on this machine; nothing in them is read. */
       detectAgentSetups?: () => Promise<{ claude: boolean; codex: boolean }>
       /** Folders (`~/…` under home) this thread may act in without asking, and until when (ms, or null until revoked). */
@@ -135,8 +117,6 @@ declare global {
           kind: "read" | "write" | "import" | "export" | "list" | "execute"
           concern: string | null
           createdAt: number
-          /** Whether the desktop's approval panel has it on screen now. */
-          shown?: boolean
         }>
       >
       pendingLocalAccessThreads?: () => Promise<string[]>
@@ -145,7 +125,7 @@ declare global {
         bounds: { x: number; y: number; width: number; height: number } | null
       ) => Promise<boolean>
       /** Opens the desktop's own approval panel on a request; only it can decide. */
-      reviewLocalAccessRequest?: (id: string) => Promise<boolean | void>
+      reviewLocalAccessRequest?: (id: string) => Promise<void>
       onLocalAccessRequestsChanged?: (callback: () => void) => () => void
       setAppearance: (
         appearance: "light" | "dark" | "system"

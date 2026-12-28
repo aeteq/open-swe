@@ -20,8 +20,8 @@
   "dependencies": {
     "@expo/ui": "~58.1.2",
     "@langchain/core": "^1.4.1",
-    "@langchain/langgraph-sdk": "1.18.0",
-    "@langchain/react": "2.0.0",
+    "@langchain/langgraph-sdk": "1.18.0-rc.6",
+    "@langchain/react": "2.0.0-rc.6",
     "@legendapp/list": "^3.9.1",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-native-masked-view/masked-view": "0.3.2",
