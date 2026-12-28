@@ -235,6 +235,63 @@ def xai_reasoning_for(profile_effort: str | None) -> OpenAIReasoning | None:
     return None
 
 
+@dataclass(frozen=True)
+class ProviderModelOptions:
+    kwargs: ModelKwargs
+    reasoning_effort: str | None
+
+    @classmethod
+    def build(
+        cls,
+        model_id: str,
+        profile_effort: str | None,
+        *,
+        max_tokens: int = DEFAULT_LLM_MAX_TOKENS,
+        openai_reasoning_default: OpenAIReasoning | None = None,
+    ) -> Self:
+        kwargs = model_request_defaults(model_id)
+        kwargs["max_tokens"] = max_tokens
+        reasoning_effort: str | None = None
+        if model_id.startswith("openai:"):
+            reasoning = openai_reasoning_for(profile_effort) or openai_reasoning_default
+            if reasoning is not None:
+                kwargs["reasoning"] = reasoning
+                reasoning_effort = reasoning.get("effort")
+        elif model_id.startswith("anthropic:"):
+            thinking = anthropic_thinking_for(profile_effort)
+            if thinking is not None:
+                kwargs["thinking"] = thinking
+            elif model_id in SUPPORTED_MODEL_IDS:
+                # Claude 5 thinks by default even on fallback calls without an effort.
+                kwargs["thinking"] = {"type": "adaptive"}
+            effort = anthropic_effort_for(profile_effort)
+            if effort is not None:
+                kwargs["effort"] = effort
+                reasoning_effort = effort
+        elif supports_google_thinking_level(model_id):
+            thinking_level = google_thinking_level_for(profile_effort, model_id=model_id)
+            if thinking_level is not None:
+                kwargs["thinking_level"] = thinking_level
+                reasoning_effort = thinking_level
+            # Without thought summaries Gemini streams nothing until it has finished
+            # thinking, often a minute on high effort.
+            kwargs["include_thoughts"] = True
+        elif model_id.startswith("fireworks:"):
+            effort = fireworks_reasoning_effort_for(profile_effort)
+            if effort is not None:
+                kwargs["model_kwargs"] = {"reasoning_effort": effort}
+                reasoning_effort = effort
+        elif model_id.startswith("baseten:") and profile_effort in ("low", "high", "max"):
+            kwargs["reasoning_effort"] = profile_effort
+            reasoning_effort = profile_effort
+        elif model_id.startswith("xai:"):
+            reasoning = xai_reasoning_for(profile_effort)
+            if reasoning is not None:
+                kwargs["reasoning"] = reasoning
+                reasoning_effort = reasoning.get("effort")
+        return cls(kwargs, reasoning_effort)
+
+
 def provider_model_kwargs(
     model_id: str,
     profile_effort: str | None,
@@ -243,39 +300,12 @@ def provider_model_kwargs(
     openai_reasoning_default: OpenAIReasoning | None = None,
 ) -> ModelKwargs:
     """Build provider-specific kwargs for ``make_model`` from a model id and effort."""
-    kwargs = model_request_defaults(model_id)
-    kwargs["max_tokens"] = max_tokens
-    if model_id.startswith("openai:"):
-        reasoning = openai_reasoning_for(profile_effort)
-        if reasoning is not None:
-            kwargs["reasoning"] = reasoning
-        elif openai_reasoning_default is not None:
-            kwargs["reasoning"] = openai_reasoning_default
-    elif model_id.startswith("anthropic:"):
-        thinking = anthropic_thinking_for(profile_effort)
-        if thinking is not None:
-            kwargs["thinking"] = thinking
-        effort = anthropic_effort_for(profile_effort)
-        if effort is not None:
-            kwargs["effort"] = effort
-    elif supports_google_thinking_level(model_id):
-        thinking_level = google_thinking_level_for(profile_effort, model_id=model_id)
-        if thinking_level is not None:
-            kwargs["thinking_level"] = thinking_level
-        # Without thought summaries Gemini streams nothing until it has finished
-        # thinking, often a minute on high effort.
-        kwargs["include_thoughts"] = True
-    elif model_id.startswith("fireworks:"):
-        effort = fireworks_reasoning_effort_for(profile_effort)
-        if effort is not None:
-            kwargs["model_kwargs"] = {"reasoning_effort": effort}
-    elif model_id.startswith("baseten:") and profile_effort in ("low", "high", "max"):
-        kwargs["reasoning_effort"] = profile_effort
-    elif model_id.startswith("xai:"):
-        reasoning = xai_reasoning_for(profile_effort)
-        if reasoning is not None:
-            kwargs["reasoning"] = reasoning
-    return kwargs
+    return ProviderModelOptions.build(
+        model_id,
+        profile_effort,
+        max_tokens=max_tokens,
+        openai_reasoning_default=openai_reasoning_default,
+    ).kwargs
 
 
 # --- LangSmith LLM Gateway --------------------------------------------------------------------
@@ -311,6 +341,7 @@ _GATEWAY_PROVIDER_PATHS: Final[Mapping[str, str]] = {
     "fireworks": "/fireworks",
     "google_genai": "/vertex",
     "xai": "/xai/v1",
+    "langsmith": "/langchain/v1",
 }
 
 
@@ -410,6 +441,7 @@ _TIMEOUT_PROVIDER_PREFIXES: Final = (
     "google_genai:",
     "fireworks:",
     "xai:",
+    "langsmith:",
 )
 
 
@@ -475,9 +507,23 @@ def model_init_kwargs(
 
     if model_id.startswith(("openai:", "xai:")):
         _configure_openai_responses_kwargs(model_kwargs)
+    elif model_id.startswith("anthropic:"):
+        thinking = model_kwargs.get("thinking")
+        if isinstance(thinking, Mapping) and thinking.get("type") == "adaptive":
+            # Per-call memory and summarization can change the prefix Claude signed.
+            model_kwargs["thinking"] = {
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                **thinking,
+            }
+            beta = "thinking-binding-controls-2026-08-01"
+            betas = model_kwargs.get("betas")
+            if betas is None:
+                model_kwargs["betas"] = [beta]
+            elif isinstance(betas, list) and beta not in betas:
+                model_kwargs["betas"] = [*betas, beta]
 
     init_model_id = model_id
-    if model_id.startswith(("baseten:", "xai:")):
+    if model_id.startswith(("baseten:", "xai:", "langsmith:")):
         init_model_id = model_id.split(":", 1)[1]
         model_kwargs["model_provider"] = "openai"
 
@@ -543,10 +589,13 @@ class FallbackModels:
 
     chosen: Mapping[str, str | None] = field(default_factory=dict)
     deployment: str | None = None
+    reasoning_efforts: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def of(cls, models: RunModels) -> Self:
-        return cls(models.fallback_models, models.fallback_model_id)
+        return cls(
+            models.fallback_models, models.fallback_model_id, models.fallback_reasoning_efforts
+        )
 
     @classmethod
     def none(cls) -> Self:
@@ -605,16 +654,24 @@ class FallbackModels:
             or model_id.startswith(DISABLED_MODEL_PREFIXES)
         ):
             return None
-        kwargs = provider_model_kwargs(model_id, None, max_tokens=DEFAULT_LLM_MAX_TOKENS)
+        effort = self.reasoning_efforts.get(provider)
+        if provider not in self.chosen or (effort and not model_supports_effort(model_id, effort)):
+            effort = None
+        options = ProviderModelOptions.build(model_id, effort)
         return ModelSpec(
             model_id=model_id,
-            kwargs=_json_object.validate_python(dict(kwargs)),
+            kwargs=_json_object.validate_python(dict(options.kwargs)),
             reads_images=model_supports_images(model_id),
+            reasoning_effort=options.reasoning_effort,
         )
 
 
 def model_spec(
-    model_id: str, kwargs: Mapping[str, object], *, fallbacks: FallbackModels | None = None
+    model_id: str,
+    kwargs: Mapping[str, object],
+    *,
+    fallbacks: FallbackModels | None = None,
+    reasoning_effort: str | None = None,
 ) -> ModelSpec:
     """``model_id`` as the runtime calls it: whether it reads images, and its fallback."""
     return ModelSpec(
@@ -622,6 +679,7 @@ def model_spec(
         kwargs=_json_object.validate_python(dict(kwargs)),
         reads_images=model_supports_images(model_id),
         fallback=(fallbacks or FallbackModels()).spec(model_id),
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -629,10 +687,13 @@ def chosen_model(
     model_id: str, effort: object, *, fallbacks: FallbackModels | None = None
 ) -> ModelSpec:
     """A model the run calls by id, such as one a person asked for, at ``effort``."""
-    kwargs = provider_model_kwargs(
-        model_id, effort if isinstance(effort, str) else None, max_tokens=DEFAULT_LLM_MAX_TOKENS
+    options = ProviderModelOptions.build(model_id, effort if isinstance(effort, str) else None)
+    return model_spec(
+        model_id,
+        dict(options.kwargs),
+        fallbacks=fallbacks,
+        reasoning_effort=options.reasoning_effort,
     )
-    return model_spec(model_id, kwargs, fallbacks=fallbacks)
 
 
 def model_for(models: RunModels, held: Mapping[str, object]) -> ModelSpec:

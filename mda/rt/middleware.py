@@ -75,7 +75,14 @@ from langsmith import trace
 from managed_deepagents import ManagedRuntime
 from memory import INTERNAL_CHANNEL_PROVIDER
 from pydantic import BaseModel, JsonValue, TypeAdapter
-from runtime_api.catalog import JOINED_TASK_CONTEXT, ROUTES, Catalog, InboxSpec, kept_route
+from runtime_api.catalog import (
+    JOINED_TASK_CONTEXT,
+    ROUTES,
+    Catalog,
+    InboxSpec,
+    ModelSpec,
+    kept_route,
+)
 from runtime_api.endpoint import call
 from runtime_api.loop import (
     INBOX,
@@ -87,6 +94,7 @@ from runtime_api.loop import (
     MODEL_SELECTION_KEY,
     MODEL_SWITCH_KEY,
     PREPARE,
+    REPLY_MODEL_EFFORT_KEY,
     REPLY_MODEL_ID_KEY,
     RUN_ATTEMPT_KEY,
     RUN_STARTED,
@@ -112,6 +120,7 @@ from runtime_api.workers import LAUNCH_WORKER, WORKER_LAUNCHED, Launch, Launched
 
 from rt.backend import (
     BackendCallError,
+    ListedSpecs,
     OpenSweBackend,
     RunContext,
     RunLocal,
@@ -124,7 +133,7 @@ from rt.backend import (
 )
 from rt.context_window import RoutedContextOverflowError, routing_from
 from rt.first_output import FirstOutput
-from rt.gateway import RUN_GATEWAY
+from rt.gateway import RUN_GATEWAY, model_route
 from rt.git_evidence import turn_git
 from rt.input_messages import dynamic_context_hash, dynamic_context_hashes_from_messages
 from rt.loop import RunLoop, visible_messages
@@ -138,7 +147,6 @@ from rt.sandbox_binding import SandboxBinding
 from rt.sandbox_setup import sandbox_setup
 from rt.team_review import TeamReview
 from rt.tools import STATE_KEY, run_id, tool_report
-from rt.tracing import MIDDLEWARE_TRACE_POLICY
 
 logger = logging.getLogger(__name__)
 
@@ -322,8 +330,6 @@ class DescribedToolsMiddleware(AgentMiddleware):
     which binds the request's tools to ``eval`` before this rewrites them.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(self, backend: OpenSweBackend) -> None:
         self._backend = backend
         self._tools = OfferedTools(backend)
@@ -378,7 +384,7 @@ _ANSWERED: Final = RunLocal(_Answered)
 # Set while the fallback model is attempting a planned call, so the inner reply report
 # can stamp the reply it answers with.
 _ON_FALLBACK: Final[ContextVar[ModelFallback | None]] = ContextVar("on_fallback", default=None)
-_REPLY_MODEL_ID: Final[ContextVar[str | None]] = ContextVar("reply_model_id", default=None)
+_REPLY_MODEL: Final[ContextVar[ModelSpec | None]] = ContextVar("reply_model", default=None)
 
 
 class _PreparedInbox:
@@ -529,8 +535,6 @@ def with_summary_failures(model: BaseChatModel) -> BaseChatModel:
 
 class BackendRunMiddleware(AgentMiddleware[RunState]):
     """Prepare the run on the backend, read its inbox, and run its loop around each model call."""
-
-    trace_policy = MIDDLEWARE_TRACE_POLICY
 
     state_schema = RunState
 
@@ -892,8 +896,17 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
         )
 
     async def _load_tool_specs(self) -> None:
-        async with trace("tool_specs.load", run_type="chain"):
-            await self._backend.run.load_tool_specs(run_id())
+        async with trace("tool_specs.load", run_type="chain") as span:
+            run = self._backend.run
+            source = await run.load_tool_specs(run_id())
+            if source is not None:
+                key = ListedSpecs.key(run.catalog)
+                span.add_metadata(
+                    {
+                        "tool_specs_from": source,
+                        "tool_specs_kept_by": None if key is None else key[0],
+                    }
+                )
 
     async def _proxied(self, runtime: Runtime, opened: OpenedSandbox) -> OpenedSandbox:
         """``opened``, once it has booted with the run's proxy config written there; or why it
@@ -1134,9 +1147,12 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
                 if not pending:
                     if not task.cancelled():
                         task.result()
+                    await TeamReview.publish(self._backend, invocation_run)
                     return
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if not cancel:
+                await TeamReview.publish(self._backend, invocation_run)
 
     def _labeled(self) -> AbstractContextManager[None]:
         """Tag the call made inside with the person, repo and branch."""
@@ -1173,17 +1189,17 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
     ) -> ModelResponse:
         trace = self._backend.run.trace
         own = self._own_model()
-        own_model_id: str | None = None
+        own_spec: ModelSpec | None = None
         if own is not None:
             # The run's own model, unless the loop names another for this call.
             request = request.override(model=own)
             models = self._backend.run.catalog.models
             if models is not None:
-                own_model_id = models.model.model_id
-                trace.record_model(own_model_id)
+                own_spec = models.model
+                trace.record_model(own_spec.model_id)
         raw = request.state.get("open_swe_call")
         if not isinstance(raw, Mapping):
-            with _REPLY_MODEL_ID.set(own_model_id):
+            with _REPLY_MODEL.set(own_spec):
                 return await handler(request)
         planned = ModelCall.model_validate(raw)
         model = (
@@ -1194,7 +1210,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
             trace.record_model(model.model_id)
         fallback = planned.fallback
         trace.record_configured_fallback(fallback.model_id if fallback is not None else None)
-        planned_model_id = model.model_id if model is not None else own_model_id
+        planned_spec = model or own_spec
+        planned_model_id = planned_spec.model_id if planned_spec is not None else None
         fell_back: ModelFallback | None = (
             {"planned": planned_model_id, "answered": fallback.model_id}
             if fallback is not None and planned_model_id is not None
@@ -1211,8 +1228,8 @@ class BackendRunMiddleware(AgentMiddleware[RunState]):
 
         async def attempt(attempt_request: ModelRequest) -> ModelResponse:
             answering = fell_back if on_fallback_now else None
-            model_id = fallback.model_id if on_fallback_now and fallback else planned_model_id
-            with _ON_FALLBACK.set(answering), _REPLY_MODEL_ID.set(model_id):
+            spec = fallback if on_fallback_now else planned_spec
+            with _ON_FALLBACK.set(answering), _REPLY_MODEL.set(spec):
                 response = await handler(attempt_request)
             if answering is not None:
                 trace.record_fallback(answering["planned"], answering["answered"])
@@ -1308,8 +1325,6 @@ class ReportRepliesMiddleware(AgentMiddleware):
     counts it by, and the report goes out in line behind the tool calls it follows.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(self, backend: OpenSweBackend) -> None:
         self._backend = backend
 
@@ -1340,7 +1355,9 @@ class ReportRepliesMiddleware(AgentMiddleware):
         invocation_id = self._backend.invocation_id
         fell_back = _ON_FALLBACK.get()
         inside = namespace()
-        model_id = _REPLY_MODEL_ID.get() if not inside else None
+        model = _REPLY_MODEL.get() if not inside else None
+        model_id = model.model_id if model is not None else None
+        effort = model.reasoning_effort if model is not None else None
         selection = held.get(MODEL_SELECTION_KEY) if not inside else None
         attempt = _run_attempt() if not inside else None
         switch = (
@@ -1355,6 +1372,7 @@ class ReportRepliesMiddleware(AgentMiddleware):
                     **({MODEL_FALLBACK_KEY: dict(fell_back)} if fell_back else {}),
                     **({MODEL_SWITCH_KEY: dict(switch)} if switch else {}),
                     **({REPLY_MODEL_ID_KEY: model_id} if model_id else {}),
+                    **({REPLY_MODEL_EFFORT_KEY: effort} if effort else {}),
                     **({MODEL_SELECTION_KEY: selection} if selection is not None else {}),
                     **({RUN_ATTEMPT_KEY: attempt} if attempt is not None else {}),
                     **({} if inside else {RUN_STARTED_AT_KEY: self._backend.run.started_at_ms}),
@@ -1494,8 +1512,6 @@ class RuntimeToolsMiddleware(AgentMiddleware):
     is around the checks it applies; ``reported_elsewhere`` names them.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(self, backend: OpenSweBackend, reported_elsewhere: Collection[str]) -> None:
         self._backend = backend
         self._served = frozenset(reported_elsewhere)
@@ -1569,8 +1585,6 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
     becomes the worker, the other refused and stopped.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(self, backend: OpenSweBackend) -> None:
         self._backend = backend
         self._tools = OfferedTools(backend)
@@ -1619,6 +1633,8 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
             model_id=model_id,
             effort=effort,
             user_requested=args.get("user_requested") is True,
+            inherits_auto=model_id is None
+            and model_route(request.state, self._backend.run) == "auto",
         )
         request = request.override(
             tool_call={
@@ -1675,7 +1691,11 @@ class AsyncWorkerLaunchMiddleware(AgentMiddleware):
             if (launched := _launched_task(result)) is not None:
                 # Registered on the model the backend resolved, as the worker's grant is.
                 resolved = launch.model_copy(
-                    update={"model_id": reply.model_id, "effort": reply.effort}
+                    update={
+                        "model_id": reply.model_id,
+                        "effort": reply.effort,
+                        "inherits_auto": reply.inherits_auto,
+                    }
                 )
                 return await self._register(resolved, launched, tool_call_id)
             if any(map(_transient, errors)) and (wait := next(waits, None)) is not None:

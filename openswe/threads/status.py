@@ -47,7 +47,7 @@ async def refresh_thread_status(
     having started.
     """
     thread = await index.get(thread_id)
-    if thread is None:
+    if thread is None or thread.runtime != "mda":
         return None
     runtime = RUNTIMES.runs_on(thread.runtime, thread.metadata)
     if channel_of(thread.metadata) is not None:
@@ -90,6 +90,9 @@ async def refresh_thread_status(
                 if latest is not None:
                     expected_run_id = latest.run_id
                     metadata_update["latest_run_id"] = latest.run_id
+                    metadata_update["latest_run_started_at_ms"] = int(
+                        latest.created_at.timestamp() * 1000
+                    )
                     metadata_update["latest_run_status"] = latest.status
                     raw_project = latest.metadata.get(TRACE_PROJECT_KEY)
                     metadata_update[LATEST_RUN_TRACE_PROJECT_KEY] = (
@@ -122,8 +125,8 @@ async def refresh_thread_status(
 async def thread_run_error(thread_id: str) -> str | None:
     """Why the thread's latest run failed, as its runtime recorded it; the index keeps no state."""
     thread = await index.get(thread_id)
-    if thread is None:
-        return await RUNTIMES.local.run_error(thread_id)
+    if thread is None or thread.runtime != "mda":
+        return None
     return await RUNTIMES.runs_on(thread.runtime, thread.metadata).run_error(thread_id)
 
 

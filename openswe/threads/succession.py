@@ -2,8 +2,8 @@
 
 A ``local`` thread takes no new activity. Work whose state lives on its thread, such
 as a pull request's reviewer or an incident, continues on the thread's successor,
-which starts with its metadata. The predecessor stays readable and records its
-successor, so listings can show one thread per piece of work.
+which starts with its metadata. The predecessor keeps its metadata and records its
+successor so future work finds the same thread.
 """
 
 from typing import Final
@@ -24,6 +24,7 @@ SUCCEEDED_BY_KEY: Final = "succeeded_by"
 RUN_KEYS: Final = frozenset(
     {
         "latest_run_id",
+        "latest_run_started_at_ms",
         "latest_run_status",
         LATEST_RUN_TRACE_PROJECT_KEY,
         LATEST_RUN_TRACE_PROJECT_RUN_ID_KEY,

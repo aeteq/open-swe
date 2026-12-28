@@ -3,7 +3,7 @@
 import asyncio
 import importlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Final
 
@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 from starlette.routing import Route
 
+from openswe.acp.routes import router as acp_router
 from openswe.agent_api import server as agent_api_server
 from openswe.api.github_errors import add_github_error_handlers
 from openswe.api.health import router as health_router
@@ -48,6 +49,7 @@ from openswe.utils.dashboard_ui import mount_dashboard_ui
 from openswe.utils.event_loop import GcPauses, pin_single_event_loop, watch_for_stalls
 from openswe.utils.held_streams import SERVER_EXIT
 from openswe.utils.http_pool import close_pool as close_http_pool
+from openswe.utils.process_stats import ProcessStats
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +60,26 @@ pin_single_event_loop()
 AGENT_MCP = agent_mcp_server.build_mount()
 
 # Imported on first use by the requests and jobs that follow a deploy, each holding the
-# loop for up to a second and a half in production: LangSmith's runs API, which loads
-# every resource the SDK has, and the OpenAI chat models behind model profiles.
-_FIRST_USE_IMPORTS: Final = ("langsmith.resources", "langchain_openai")
+# loop for up to three seconds in production: LangSmith's runs API, which loads every
+# resource the SDK has, the OpenAI chat models behind model profiles, and the GitHub App
+# calls. GitHub's SDK keeps each model in a module of its own, renumbered by a schema
+# release and imported when a call first reads the model, so those are named by model.
+_FIRST_USE_IMPORTS: Final[Mapping[str, tuple[str, ...]]] = {
+    "langsmith.resources": (),
+    "langchain_openai": (),
+    "githubkit_schemas.v2022_11_28.rest.apps": (),
+    "githubkit_schemas.v2022_11_28.models": (
+        "AppInstallationsInstallationIdAccessTokensPostBody",
+        "BasicError",
+        "Installation",
+        "InstallationRepositoriesGetResponse200",
+        "InstallationToken",
+        "UserInstallationsGetResponse200",
+        "UserInstallationsInstallationIdRepositoriesGetResponse200",
+        "ValidationError",
+        "ValidationErrorSimple",
+    ),
+}
 _WARM_MDA_CONNECTIONS: Final = 8
 _WARM_CONNECTIONS_SECONDS: Final = 10.0
 
@@ -69,6 +88,7 @@ _WARM_CONNECTIONS_SECONDS: Final = 10.0
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     from openswe import database
     from openswe.agent_api.client import validate_mda_startup_config
+    from openswe.analytics.segment import TOOL_ACTIVITY
     from openswe.analytics.worker import start_worker, stop_worker
     from openswe.bridge import listener as bridge_listener
     from openswe.dashboard.admin import configured_admins
@@ -81,6 +101,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     from openswe.jobs.worker import WorkerShutdown
     from openswe.plugins.rooms import ROOMS as PLUGIN_ROOMS
     from openswe.review.styles import delete_analyzer_crons
+    from openswe.sandboxes.providers.langsmith import SANDBOX_CLIENTS
     from openswe.sandboxes.providers.registry import validate_sandbox_startup_config
     from openswe.slack.http import validate_slack_startup_config
     from openswe.threads.local_writes import LOCAL_WRITES
@@ -133,6 +154,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     LISTENER.start()
     JOB_WORKER.start(first=start_jobs)
     SEGMENT_WORKER.start()
+    TOOL_ACTIVITY.start()
     RUN_GITHUB_CALLS.start()
     try:
         from openswe.server import warm_agent_build
@@ -141,9 +163,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         # Runs still build whatever is missing on first use, just more slowly.
         logger.warning("Warming the agent build failed", exc_info=True)
-    for module in _FIRST_USE_IMPORTS:
+    for module, names in _FIRST_USE_IMPORTS.items():
         try:
-            importlib.import_module(module)
+            imported = importlib.import_module(module)
+            for name in names:
+                getattr(imported, name)
         except Exception:  # noqa: BLE001
             logger.warning(
                 "Importing a module ahead of use failed",
@@ -162,6 +186,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             stack.enter_context(watch_for_stalls())
             stack.enter_context(SERVER_EXIT.watch())
             stack.enter_context(GcPauses.watch())
+            await stack.enter_async_context(ProcessStats.watch())
             if AGENT_MCP is not None:
                 for mcp_app in AGENT_MCP.apps:
                     await stack.enter_async_context(mcp_app.lifespan(mcp_app))
@@ -170,12 +195,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             yield
     finally:
         await asyncio.gather(SEGMENT_WORKER.stop(), JOB_WORKER.stop())
+        await TOOL_ACTIVITY.stop()
         await RUN_GITHUB_CALLS.stop()
         await HUB.stop()
         await bridge_listener.stop()
         await PLUGIN_ROOMS.stop()
         await LISTENER.stop()
         await stop_worker()
+        await SANDBOX_CLIENTS.close()
         await close_http_pool()
         await database.close()
         # Spans still queued at exit would miss the LangSmith client's own flush.
@@ -239,6 +266,7 @@ def create_app() -> FastAPI:
     app.add_exception_handler(ClientDisconnect, _client_disconnected)
     app.add_exception_handler(SandboxCommandUnconfirmed, _sandbox_unconfirmed)
     app.include_router(dashboard_router)
+    app.include_router(acp_router)
     app.include_router(plan_router)
     app.include_router(workflow_approval_router)
     app.include_router(langsmith_channel_router)

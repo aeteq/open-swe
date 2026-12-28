@@ -21,22 +21,19 @@ from langchain.agents.middleware.types import (
 )
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from rt.backend import since_last_reply
-from rt.tracing import MIDDLEWARE_TRACE_POLICY
 
 CREATED_AT: Final = "created_at"
 
 
 class MessageTimesMiddleware(AgentMiddleware):
-    """Stamps each message the conversation gains with when it was sent."""
+    """Stamps each message the conversation gains with when it was sent.
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
-    async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict[str, object] | None:  # noqa: ARG002
-        return await self.stamp_before_model(state)
+    It adds no ``before_model`` node of its own: a node the graph already runs before
+    the model calls ``stamp_before_model``.
+    """
 
     async def stamp_before_model(self, state: AgentState) -> dict[str, object] | None:
         """Time what the model is about to read for the first time, as of now."""
@@ -97,9 +94,3 @@ class MessageTimesMiddleware(AgentMiddleware):
     @staticmethod
     def _now() -> str:
         return datetime.now(UTC).isoformat()
-
-
-class FoldedMessageTimesMiddleware(MessageTimesMiddleware):
-    """MessageTimesMiddleware whose ``before_model`` stamping runs inside another node."""
-
-    abefore_model = AgentMiddleware.abefore_model

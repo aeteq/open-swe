@@ -11,13 +11,17 @@ from langsmith.sandbox import AsyncSandboxClient, ResourceNotFoundError
 
 from openswe.sandboxes.providers import langsmith as langsmith_provider
 from openswe.sandboxes.providers.langsmith import (
+    SANDBOX_CLIENTS,
     LangSmithCreateOptions,
     LangSmithProvider,
+    TimeoutLangSmithSandbox,
     _create_sandbox_with_retry,
     _reuse_existing_sandbox,
     capture_snapshot_with_tag,
+    connect_async_langsmith_sandbox,
     create_langsmith_sandbox,
     create_workspace_service_url,
+    sandbox_exists,
 )
 from openswe.sandboxes.providers.registry import SandboxGoneError
 
@@ -34,16 +38,13 @@ async def test_create_langsmith_sandbox_derives_partial_cpu_memory_overrides(
     overrides: dict[str, int],
     expected_vcpus: int | None,
     expected_mem_bytes: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = MagicMock()
     provider.get_or_create = AsyncMock(return_value=AsyncMock())
-    with (
-        patch(
-            "openswe.sandboxes.providers.langsmith._get_sandbox_snapshot_config",
-            return_value=(100, 2, 200, 300, 400),
-        ),
-        patch("openswe.sandboxes.providers.langsmith.LangSmithProvider", return_value=provider),
-    ):
+    monkeypatch.setenv("DEFAULT_SANDBOX_VCPUS", "2")
+    monkeypatch.setenv("DEFAULT_SANDBOX_MEM_BYTES", "200")
+    with patch("openswe.sandboxes.providers.langsmith.LangSmithProvider", return_value=provider):
         await create_langsmith_sandbox(
             mem_bytes=overrides.get("mem_bytes"),
             vcpus=overrides.get("vcpus"),
@@ -157,24 +158,24 @@ def test_mount_config_argument_drops_only_nulls() -> None:
         assert SandboxCreate.mount_config_argument(kept) == kept
 
 
-def test_create_options_take_create_params_ttls_and_reject_other_keys() -> None:
-    with patch(
-        "openswe.sandboxes.providers.langsmith._get_sandbox_snapshot_config",
-        return_value=(100, 2, 200, 300, 400),
-    ):
-        options = LangSmithCreateOptions.resolve(
-            create_params={"idle_ttl_seconds": 600, "preserve_memory_on_stop": True}
-        )
-        assert (options.idle_ttl_seconds, options.delete_after_stop_seconds) == (600, 400)
-        assert options.extra_fields == {"preserve_memory_on_stop": True}
-        # A null TTL keeps the deployment's default.
-        options = LangSmithCreateOptions.resolve(
-            create_params={"idle_ttl_seconds": None, "delete_after_stop_seconds": None}
-        )
-        assert (options.idle_ttl_seconds, options.delete_after_stop_seconds) == (300, 400)
-        assert options.extra_fields == {}
-        with pytest.raises(ValueError, match="create_params cannot set region"):
-            LangSmithCreateOptions.resolve(create_params={"region": "us"})
+def test_create_options_take_create_params_ttls_and_reject_other_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEFAULT_SANDBOX_IDLE_TTL_SECONDS", "300")
+    monkeypatch.setenv("DEFAULT_SANDBOX_DELETE_AFTER_STOP_SECONDS", "400")
+    options = LangSmithCreateOptions.resolve(
+        create_params={"idle_ttl_seconds": 600, "preserve_memory_on_stop": True}
+    )
+    assert (options.idle_ttl_seconds, options.delete_after_stop_seconds) == (600, 400)
+    assert options.extra_fields == {"preserve_memory_on_stop": True}
+    # A null TTL keeps the deployment's default.
+    options = LangSmithCreateOptions.resolve(
+        create_params={"idle_ttl_seconds": None, "delete_after_stop_seconds": None}
+    )
+    assert (options.idle_ttl_seconds, options.delete_after_stop_seconds) == (300, 400)
+    assert options.extra_fields == {}
+    with pytest.raises(ValueError, match="create_params cannot set region"):
+        LangSmithCreateOptions.resolve(create_params={"region": "us"})
 
 
 @pytest.mark.asyncio
@@ -366,3 +367,139 @@ async def test_sandboxes_are_created_in_the_sandbox_workspace(
             "headers": {"X-Tenant-Id": "hosted-workspace"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_provider_reuses_async_and_sync_sandbox_clients_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async_clients: list[_AsyncClient] = []
+    sync_clients: list[_SyncClient] = []
+    to_sync_clients: list[object] = []
+
+    class _SyncClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+            self.closed = 0
+            sync_clients.append(self)
+
+        def to_async(self) -> object:
+            raise AssertionError("backend must reuse the existing AsyncSandbox")
+
+        def close(self) -> None:
+            self.closed += 1
+
+    class _SyncSandbox:
+        def __init__(self, name: str, client: _SyncClient) -> None:
+            self.name = name
+            self._client = client
+
+    class _AsyncSandbox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.status = "ready"
+            self.writes: list[tuple[str, bytes]] = []
+
+        def to_sync(self, *, client: _SyncClient | None = None) -> _SyncSandbox:
+            to_sync_clients.append(client)
+            assert client is not None
+            return _SyncSandbox(self.name, client)
+
+        async def write(self, path: str, content: bytes) -> None:
+            self.writes.append((path, content))
+
+    class _AsyncClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+            self.closed = 0
+            async_clients.append(self)
+
+        async def get_sandbox(self, *, name: str) -> _AsyncSandbox:
+            return _AsyncSandbox(name)
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setenv("LANGSMITH_SANDBOX_ENDPOINT", "https://dev.api.smith.langchain.com")
+    monkeypatch.delenv("LANGSMITH_SANDBOX_WORKSPACE_ID", raising=False)
+    monkeypatch.setattr(langsmith_provider, "AsyncSandboxClient", _AsyncClient)
+    monkeypatch.setattr(langsmith_provider, "SandboxClient", _SyncClient)
+
+    try:
+        first = await LangSmithProvider(api_key="pool-key-1").get_or_create(sandbox_id="sb-1")
+        second = await LangSmithProvider(api_key="pool-key-1").get_or_create(sandbox_id="sb-2")
+
+        assert len(async_clients) == 1
+        assert len(sync_clients) == 1
+        assert async_clients[0].closed == 0
+        assert sync_clients[0].closed == 0
+        assert to_sync_clients == [sync_clients[0], sync_clients[0]]
+
+        assert isinstance(first, TimeoutLangSmithSandbox)
+        assert isinstance(second, TimeoutLangSmithSandbox)
+        write_result = await first.awrite("/workspace/hello.txt", "hi")
+        assert write_result.error is None
+        assert len(async_clients) == 1
+
+        # Closing an individual backend must leave the shared AsyncSandboxClient open.
+        await first.aclose()
+        assert async_clients[0].closed == 0
+
+        # Distinct credentials get their own pooled clients.
+        await LangSmithProvider(api_key="pool-key-2").get_or_create(sandbox_id="sb-3")
+        assert len(async_clients) == 2
+        assert len(sync_clients) == 2
+
+        await SANDBOX_CLIENTS.close()
+        assert [c.closed for c in async_clients] == [1, 1]
+        assert [c.closed for c in sync_clients] == [1, 1]
+
+        # Closing evicts the pool so subsequent calls construct fresh clients.
+        await LangSmithProvider(api_key="pool-key-1").get_or_create(sandbox_id="sb-4")
+        assert len(async_clients) == 3
+        assert len(sync_clients) == 3
+    finally:
+        await SANDBOX_CLIENTS.close()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_helpers_reuse_shared_client_without_closing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[_AsyncClient] = []
+
+    class _AsyncSandbox:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.status = "ready"
+
+    class _AsyncClient:
+        def __init__(self, **_: object) -> None:
+            self.closed = 0
+            created.append(self)
+
+        async def get_sandbox(self, *, name: str) -> _AsyncSandbox:
+            if name == "missing":
+                raise ResourceNotFoundError("not found")
+            return _AsyncSandbox(name)
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setenv("LANGSMITH_SANDBOX_ENDPOINT", "https://dev.api.smith.langchain.com")
+    monkeypatch.setenv("LANGSMITH_SANDBOX_API_KEY", "helper-key")
+    monkeypatch.delenv("LANGSMITH_SANDBOX_WORKSPACE_ID", raising=False)
+    monkeypatch.setattr(langsmith_provider, "AsyncSandboxClient", _AsyncClient)
+
+    try:
+        assert await sandbox_exists("sb-1") is True
+        assert await sandbox_exists("missing") is False
+        connected = await connect_async_langsmith_sandbox("sb-1")
+        assert connected.name == "sb-1"
+        assert len(created) == 1
+        assert created[0].closed == 0
+
+        await SANDBOX_CLIENTS.close()
+        assert created[0].closed == 1
+    finally:
+        await SANDBOX_CLIENTS.close()

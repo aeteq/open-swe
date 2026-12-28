@@ -15,7 +15,6 @@ from openswe.dashboard.settings import Settings
 from openswe.mcp.runtime import MCPTools
 from openswe.sandboxes.state import SANDBOX_BACKENDS
 from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels, ToolSurface
-from openswe.schedules.policy import AutomationPolicy
 from openswe.server import PrepareAgentRunMiddleware, _registered_tool_name, agent_catalog
 from openswe.threads import index
 from openswe.threads.index import IndexedThread
@@ -146,12 +145,7 @@ async def test_tool_experiment_enrolls_only_new_human_threads(
     config = _base_config()
     config["configurable"].update(source=source, schedule_id=schedule)
     config["metadata"] = {"human_input": human}
-    with patch(
-        "openswe.server.AutomationPolicy.for_schedule",
-        new_callable=AsyncMock,
-        return_value=AutomationPolicy(None),
-    ):
-        planned = await _agent_catalog(config, thread_settings=stored)
+    planned = await _agent_catalog(config, thread_settings=stored)
     surface = cast(ToolSurface, planned["surface"])
     assert (surface.tool_mode is not None) == enrolled
     if "tool_mode" in stored:
@@ -275,6 +269,45 @@ def _models(agent: dict[str, object]) -> SurfaceModels:
 
 def _main_model(agent: dict[str, object]) -> ModelChoice:
     return _models(agent).main
+
+
+async def test_auto_worker_keeps_its_model_until_a_person_picks_one() -> None:
+    await index.create("thread-ctx", runtime="mda", metadata={"worker_inherits_auto": True})
+    config = _base_config()
+    config["configurable"].update(
+        source="dashboard",
+        model_selection="explicit",
+        agent_model_id=TestModels.PERFORMANCE,
+        agent_effort=TestModels.PERFORMANCE_EFFORT,
+    )
+    with (
+        patch("openswe.server.TaskCoordinationMiddleware.is_worker", new=True),
+        patch("openswe.server.TaskCoordinationMiddleware.coordinator_thread_id", new="parent"),
+    ):
+        worker = await _agent_catalog(config)
+        assert _main_model(worker).model_id == TestModels.PERFORMANCE
+        loop = cast(ToolSurface, worker["surface"]).loop
+        assert loop.inherited_auto
+        assert loop.routing is not None and loop.routing.mode is None
+
+        initial = await index.get("thread-ctx")
+        assert initial and isinstance(stale := initial.metadata["agent_settings"], dict)
+        config["configurable"].update(
+            model_selection_changed=True,
+            agent_model_id=TestModels.DEFAULT,
+            agent_effort=TestModels.DEFAULT_EFFORT,
+        )
+        picked = await _agent_catalog(config)
+        assert _main_model(picked).model_id == TestModels.DEFAULT
+        assert not cast(ToolSurface, picked["surface"]).loop.inherited_auto
+
+        thread = await index.get("thread-ctx")
+        assert thread and thread.metadata["worker_auto_overridden"] is True
+        config["configurable"].pop("model_selection_changed")
+        followup = await _agent_catalog(config, thread_settings=stale)
+        assert not cast(ToolSurface, followup["surface"]).loop.inherited_auto
+        updated = await index.get("thread-ctx")
+        assert updated and updated.metadata["worker_auto_overridden"] is True
 
 
 @pytest.mark.asyncio
@@ -436,12 +469,7 @@ async def test_followup_clears_neon_opt_in_when_no_route_uses_neon() -> None:
     )
 
 
-async def test_a_personal_automation_runs_on_auto_without_limits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        AutomationPolicy, "for_schedule", AsyncMock(return_value=AutomationPolicy(None))
-    )
+async def test_automation_runs_on_auto_unless_model_is_selected() -> None:
     config = _base_config()
     config["configurable"].update(source="schedule", schedule_id="schedule-1")
     with patch("openswe.server.store_thread_settings", new_callable=AsyncMock):
@@ -451,16 +479,32 @@ async def test_a_personal_automation_runs_on_auto_without_limits(
         )
 
     surface = cast(ToolSurface, agent["surface"])
-    # It runs as its creator and is billed to them, so like their own threads it is
-    # routed on Auto, may use subagents, and has no token budget of its own.
     assert surface.loop.routing is not None and surface.loop.routing.mode == "auto"
     assert surface.subagents
+
+    pinned = _base_config()
+    pinned["configurable"].update(
+        source="schedule",
+        schedule_id="schedule-1",
+        model_selection="explicit",
+        agent_model_id=TestModels.ALT,
+        agent_effort="high",
+    )
+    with patch("openswe.server.store_thread_settings", new_callable=AsyncMock):
+        pinned_agent = await _agent_catalog(
+            pinned,
+            settings=Settings({**_MODEL_DEFAULTS, "model_routing_split": False}),
+        )
+
+    assert _main_model(pinned_agent).model_id == TestModels.ALT
+    pinned_loop = cast(ToolSurface, pinned_agent["surface"]).loop
+    assert pinned_loop.model_experiment is None
+    assert pinned_loop.routing is not None and pinned_loop.routing.mode is None
 
 
 @pytest.mark.parametrize(
     "configurable",
     [
-        {"source": "schedule", "schedule_id": "schedule-1"},
         {"source": "api"},
         {"source": "slack", "slack_thread": {"channel_id": "C1", "triggering_bot_id": "B1"}},
     ],
@@ -469,10 +513,6 @@ async def test_an_automated_thread_is_left_out_of_the_experiment(
     configurable: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("openswe.server.RoutingArm.tier", lambda _: "performance")
-    # A system automation keeps the global default; a personal one runs on Auto.
-    monkeypatch.setattr(
-        AutomationPolicy, "for_schedule", AsyncMock(return_value=AutomationPolicy(None, True))
-    )
     config = _base_config()
     config["configurable"].update(configurable)
     with patch("openswe.server.store_thread_settings", new_callable=AsyncMock) as store:
@@ -574,13 +614,13 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     from openswe.tools import execute_database_sql, read_only_sql
 
     monkeypatch.setenv("OPENSWE_ENV", "preview")
-    from openswe.tools.manage_feature_flags import manage_feature_flags
+    from openswe.tools.manage_model_defaults import manage_model_defaults
 
     captured = await _agent_catalog()
     tools = _tool_names(captured["tools"])
     assert read_only_sql.__name__ not in tools
     assert execute_database_sql.__name__ not in tools
-    assert manage_feature_flags.__name__ not in tools
+    assert manage_model_defaults.__name__ not in tools
 
     monkeypatch.setenv("CONFIGURED_ADMINS", "octocat")
     config = _base_config()
@@ -591,7 +631,7 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     tools = _tool_names(captured["tools"])
     assert read_only_sql.__name__ in tools
     assert execute_database_sql.__name__ in tools
-    assert manage_feature_flags.__name__ in tools
+    assert manage_model_defaults.__name__ in tools
     subagents = captured["subagents"]
     assert isinstance(subagents, list)
     general_purpose = next(item for item in subagents if item.name == "general-purpose")
@@ -599,7 +639,7 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     # SQL needs the parent; the subagent keeps the rest.
     assert read_only_sql.__name__ not in general_purpose.tools
     assert execute_database_sql.__name__ not in general_purpose.tools
-    assert manage_feature_flags.__name__ in general_purpose.tools
+    assert manage_model_defaults.__name__ in general_purpose.tools
 
     configurable["source"] = "slack"
     configurable["slack_thread"] = {
@@ -612,7 +652,7 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     tools = _tool_names(captured["tools"])
     assert read_only_sql.__name__ in tools
     assert execute_database_sql.__name__ in tools
-    assert manage_feature_flags.__name__ in tools
+    assert manage_model_defaults.__name__ in tools
 
     assert all(tool.__name__ in tools for tool in ADMIN_TOOLS)
 
@@ -621,7 +661,7 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     tools = _tool_names(captured["tools"])
     assert read_only_sql.__name__ not in tools
     assert execute_database_sql.__name__ not in tools
-    assert manage_feature_flags.__name__ not in tools
+    assert manage_model_defaults.__name__ not in tools
     assert all(tool.__name__ not in tools for tool in ADMIN_TOOLS)
 
     configurable["github_login"] = "octocat"
@@ -630,7 +670,7 @@ async def test_agent_includes_sql_only_on_private_admin_surfaces(
     tools = _tool_names(captured["tools"])
     assert read_only_sql.__name__ not in tools
     assert execute_database_sql.__name__ not in tools
-    assert manage_feature_flags.__name__ not in tools
+    assert manage_model_defaults.__name__ not in tools
 
 
 SLACK_TOOL_NAMES = {
@@ -1059,12 +1099,7 @@ async def test_only_a_person_watching_their_pinned_model_goes_without_a_fallback
     run_metadata: dict[str, object],
     pinned_thread: str | None,
     falls_back: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Even a person's own automation runs unwatched.
-    monkeypatch.setattr(
-        AutomationPolicy, "for_schedule", AsyncMock(return_value=AutomationPolicy(None))
-    )
     config = _base_config()
     config["configurable"].update(configurable)
     config["metadata"] = dict(run_metadata)

@@ -108,7 +108,7 @@ Every call is authenticated with the run token.
 - **State:** graph state preparation and the loop write that MDA does not know rides in `open_swe_state` and goes back with every call.
   Custom stream events the backend emits are re-emitted here, so the UI gets them too.
 - **MDA-native behaviour:** model-call shaping stays MDA's own: retries, the fallback model the backend names, call limits, caching, and automatic summarization.
-  Innermost around every model call, subagents' included, `rt/model_calls.py` sends a history the provider accepts on replay (parallel tool results in call order, no empty Anthropic thinking blocks, no unresolvable OpenAI reasoning ids, no legacy Fireworks `function_call`) and fails an attempt that outlives 15 minutes, its retries included, with `ModelCallTimeoutError`.
+  Innermost around every model call, subagents' included, `rt/model_calls.py` sends a history the provider accepts on replay (no empty Anthropic thinking blocks, no unresolvable OpenAI reasoning ids, no legacy Fireworks `function_call`) and fails an attempt that outlives 15 minutes, its retries included, with `ModelCallTimeoutError`.
   `rt/model_retries.py` owns up to five transient-error retries for OpenAI, Anthropic, Fireworks and Google GenAI; `rt/models.py` disables their SDK retries (Google counts total attempts, so receives one).
   A main-agent attempt on OpenAI that outlives 150 seconds, or whose stream goes 90 seconds without text, a reasoning summary or a tool call (`OPENAI_ATTEMPT_NO_OUTPUT_SECONDS`; a separate first-output window is capped by the overall attempt deadline), or whose tool call's streamed arguments end in 1,000 characters of whitespace, fails with `ModelCallTimeoutError` and logs what its callbacks delivered (`model_attempt_cut`).
   A streaming OpenAI or Anthropic attempt that sends no events at all for 120 seconds fails with the integration's `StreamChunkTimeoutError` (`stream_chunk_timeout`); any provider event restarts that clock, including ones the integration drops without output, so it does not end a stream that keeps sending events but no output.
@@ -119,7 +119,7 @@ Every call is authenticated with the run token.
   An agent's call that still fails transiently (a timeout, a dropped connection, 429, 5xx, an overload) goes again, alternating between its model and the fallback model with waits of 0, 5, 15, 30 and 45 seconds, all within 45 minutes; once every attempt failed, the run ends with a message saying so.
   Each retry or failover marks the failed attempt's streamed message ids superseded, so the dashboard discards its partial text and unexecuted tool calls; failed attempts never enter graph history, and completed tools are never replayed.
   An error another attempt would repeat ends the run at once, after telling the backend why (`model_failed`), so the failure reply names it; a model the deployment may not use answers with that instead.
-  A subagent has no fallback: its timed-out call becomes its answer, which its `task` call hands back to the agent that delegated it.
+  A subagent has no fallback: its call that still fails raises, and its `task` call hands the failure back to the agent that delegated it as a tool error.
   A call to a model that reads no images (`reads_images` in the catalog's `RunModels`) goes to the catalog's vision model once the conversation holds an image.
 
 - **One graph per graph and models:** `agent` is a `shared_factory` (`vendor/mda-changes/2026-10-27-shared-factory.md`).

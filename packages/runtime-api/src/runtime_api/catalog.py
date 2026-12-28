@@ -7,6 +7,7 @@ subagents it may delegate to, the models it calls, the sandbox its file and shel
 run in, and what its middleware does around each model call.
 """
 
+import hashlib
 from collections.abc import Mapping
 from typing import ClassVar, Final, Literal, Self, cast
 
@@ -31,6 +32,7 @@ class ModelSpec(BaseModel):
     reads_images: bool = True
     # Another provider's model, alternated with this one while a call fails transiently.
     fallback: ModelSpec | None = None
+    reasoning_effort: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunModels(BaseModel):
@@ -49,6 +51,9 @@ class RunModels(BaseModel):
     # other provider's default.
     fallback_models: dict[str, str | None] = {}
     fallback_model_id: str | None = None
+    fallback_reasoning_efforts: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     # False when a person started the run: a model they ask for in it is their pin, so it
     # goes without another provider's fallback.
     requested_falls_back: bool = True
@@ -400,6 +405,7 @@ class LoopRules(BaseModel):
     stop_when: list[str] = []
     # How the run picks each call's route; None: it picks none.
     routing: RoutingRules | None = None
+    inherited_auto: bool = False
     reply: ReplyRules | None = None
     # The task the thread may belong to, as its coordinator or a worker, as the run
     # started; None where it may not. A coordinator's first worker hands back the context
@@ -518,6 +524,11 @@ class Catalog(BaseModel):
     # once per process to search and resolve them itself (``runtime_api.tool_search``).
     # Every backend names one; a run with none finds nothing.
     tool_set: str | None = None
+    # A digest of the specs of the tools it names, in the order it names them and without
+    # their grants (``names_only``): the run keeps the specs it read by it, so runs that
+    # name the same specs read them once per process, whoever each acts for. None from a
+    # backend from before it, whose runs keep them by ``tool_set``.
+    tool_specs_digest: str | None = None
     # Pre-computed ``Prepared`` payload when the backend readied the turn during ``start_run``,
     # eliminating the separate ``/agent-api/prepare`` round trip from MDA.
     prepared: dict[str, JsonValue] | None = None
@@ -532,11 +543,24 @@ class Catalog(BaseModel):
             update={
                 "operations": [],
                 "tool_names": [tool.name for tool in self.operations],
+                "tool_specs_digest": self._specs_digest(),
                 "tool_grants": {
                     tool.name: tool.grant for tool in self.operations if tool.grant is not None
                 },
             }
         )
+
+    def _specs_digest(self) -> str | None:
+        """What tells its tools' specs from any others a run may be handed: every field of
+        each but its grant, the one field that differs between runs offered the same tool."""
+        if not self.operations:
+            return None
+        digest = hashlib.sha256()
+        for tool in self.operations:
+            digest.update(tool.model_dump_json(exclude={"grant"}).encode())
+            # Compact JSON holds no raw newline, so each spec ends where the next begins.
+            digest.update(b"\n")
+        return digest.hexdigest()
 
     @property
     def needs_tool_specs(self) -> bool:

@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
 from pathlib import Path
 from typing import Final, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -96,6 +97,7 @@ from rt.middleware import (
     with_summary_failures,
 )
 from rt.model_calls import MODEL_OUTAGE_MESSAGE, model_call_guards
+from rt.model_retries import ModelCallTimeoutError
 from rt.routing import Route, RouteClassifier
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
 from rt.sandbox_script import SandboxScript
@@ -125,6 +127,7 @@ from runtime_api.loop import (
     MODEL_SELECTION_KEY,
     MODEL_SWITCH_KEY,
     PREPARE,
+    REPLY_MODEL_EFFORT_KEY,
     REPLY_MODEL_ID_KEY,
     RUN_ATTEMPT_KEY,
     RUN_STARTED_AT_KEY,
@@ -152,6 +155,7 @@ from runtime_api.provenance import Provenance
 from runtime_api.reports import REPORTS, Reports, ReportsTaken
 from runtime_api.route_questions import TaskDecision
 from runtime_api.tool_messages import MessageView
+from runtime_api.tool_search import ToolSpecs
 from runtime_api.workers import LAUNCH_WORKER
 
 
@@ -223,6 +227,112 @@ def _answering(monkeypatch: pytest.MonkeyPatch, backend: OpenSweBackend, answer:
         return ReportsTaken(replies=replies).model_dump(mode="json")
 
     monkeypatch.setattr(backend, "post", post)
+
+
+def _offering(*descriptions: str, grant: str, tool_set: str | None = None) -> Catalog:
+    """A run's catalog as the backend holds it: a tool for each of ``descriptions``, with
+    the run's ``grant`` of it."""
+    return Catalog(
+        operations=[
+            ToolSpec(
+                name=f"tool_{index}",
+                description=description,
+                parameters={"type": "object", "properties": {"query": {"type": "string"}}},
+                grant=f"{grant}-{index}",
+            )
+            for index, description in enumerate(descriptions)
+        ],
+        tool_set=tool_set,
+    )
+
+
+async def _specs_read(
+    monkeypatch: pytest.MonkeyPatch, offered: Catalog, *, digested: bool = True
+) -> tuple[list[ToolSpec], bool]:
+    """The specs a run of ``offered`` ends up with, started as its context carries the
+    catalog, and whether it read them from the backend; a backend that is not
+    ``digested`` named its tools' specs by the run's whole tool set alone."""
+    carried = offered.names_only()
+    if not digested:
+        carried = carried.model_copy(update={"tool_specs_digest": None})
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    backend = _run_backend(catalog=carried)
+    asked: list[JsonValue] = []
+
+    async def answer(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        assert name == "tool_specs"
+        asked.append(body["names"])
+        return ToolSpecs(tools=offered.operations)
+
+    _answering(monkeypatch, backend, answer)
+    await backend.run.load_tool_specs("run-1")
+    assert asked in ([], [carried.tool_names])
+    return backend.run.catalog.operations, bool(asked)
+
+
+async def test_runs_that_name_the_same_specs_read_them_once_each_with_its_own_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two people's runs name different tool sets, their integrations differing, but the
+    same listed specs: the second reads none from the backend, and the model is handed
+    exactly what the backend would have answered it with, in the same order."""
+    ada = _offering("Search.", "Reply.", grant="ada", tool_set="ada-set")
+    grace = _offering("Search.", "Reply.", grant="grace", tool_set="grace-set")
+
+    _, read = await _specs_read(monkeypatch, ada)
+    assert read
+    specs, read = await _specs_read(monkeypatch, grace)
+
+    assert not read
+    assert [spec.model_dump_json() for spec in specs] == [
+        spec.model_dump_json() for spec in grace.operations
+    ]
+
+    # A run whose tool reads differently in any way shares nothing with them, though its
+    # tools go by the same names in the same tool set.
+    lin = _offering("Search.", "Reply in French.", grant="lin", tool_set="ada-set")
+    specs, read = await _specs_read(monkeypatch, lin)
+    assert read
+    assert specs == lin.operations
+
+
+async def test_runs_of_a_backend_that_names_no_spec_digest_share_specs_by_tool_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend deployed before the digest, or a run checkpointed before it, names only
+    the run's whole tool set, and its specs are kept by that, as they were."""
+
+    async def read(tool_set: str) -> tuple[list[ToolSpec], bool]:
+        offered = _offering("Search.", grant="ada", tool_set=tool_set)
+        return await _specs_read(monkeypatch, offered, digested=False)
+
+    _, first = await read("one-set")
+    specs, again = await read("one-set")
+    _, other = await read("other-set")
+
+    assert (first, again, other) == (True, False, True)
+    assert specs == _offering("Search.", grant="ada").operations
+
+
+async def test_the_specs_a_process_keeps_stay_within_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The least recently used listing gives way to a new one, and is read again."""
+
+    async def read(description: str) -> bool:
+        return (await _specs_read(monkeypatch, _offering(description, grant="ada")))[1]
+
+    # Tests keep two (``conftest.listed_specs``).
+    assert [await read(description) for description in ("First.", "Second.", "Third.")] == [
+        True,
+        True,
+        True,
+    ]
+    assert [await read(description) for description in ("Third.", "Second.", "First.")] == [
+        False,
+        False,
+        True,
+    ]
 
 
 def _models(model: ModelSpec) -> Catalog:
@@ -1541,12 +1651,13 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
 ) -> None:
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.middleware.run_id", lambda: "run-1")
-    vision = ModelSpec(model_id="anthropic:vision", kwargs={})
-    fallback = ModelSpec(model_id="anthropic:fallback", kwargs={})
+    vision = ModelSpec(model_id="anthropic:vision", kwargs={}, reasoning_effort="low")
+    fallback = ModelSpec(model_id="anthropic:fallback", kwargs={}, reasoning_effort="medium")
     primary = ModelSpec(model_id="anthropic:primary", kwargs={}, reads_images=selection != "vision")
     routed = ModelSpec(
         model_id="anthropic:routed",
         kwargs={},
+        reasoning_effort="high",
         fallback=fallback if selection == "fallback" else None,
     )
     built: dict[str, ChatAnthropic] = {
@@ -1612,6 +1723,11 @@ async def test_turn_model_tracks_the_selected_call_without_relabeling_llm_spans(
     assert root_metadata["model"] == expected[selection].model_id
     assert (
         result["messages"][-1].response_metadata[REPLY_MODEL_ID_KEY] == expected[selection].model_id
+    )
+    expected_effort = {"primary": None, "route": "high", "vision": "low", "fallback": "medium"}
+    assert (
+        result["messages"][-1].response_metadata.get(REPLY_MODEL_EFFORT_KEY)
+        == expected_effort[selection]
     )
     # Only a reply the fallback gave says so, on the reply and the turn's trace.
     reply_fallback = result["messages"][-1].response_metadata.get(MODEL_FALLBACK_KEY)
@@ -1820,19 +1936,15 @@ async def test_a_code_mode_call_paused_for_the_person_is_not_counted(
     assert started.call_count == finished.call_count == 1
 
 
-async def test_a_stalled_subagent_call_answers_with_the_timeout() -> None:
-    # Its `task` call hands this answer back; a raise would end the delegating run.
+async def test_a_stalled_subagent_call_raises_the_timeout() -> None:
+    # Its `task` call hands the failure back to the agent that delegated it (`rt.task_errors`).
     subagent = create_agent(
         model=_StalledAnthropic(model_name="claude-opus-5-5", api_key="test-key"),
         middleware=model_call_guards(timeout_seconds=0.05, subagent=True),
     )
 
-    result = await subagent.ainvoke({"messages": [HumanMessage("look into it")]})
-
-    answer = result["messages"][-1]
-    assert isinstance(answer, AIMessage)
-    assert "timed out" in answer.text
-    assert "ModelCallTimeoutError" in answer.text
+    with pytest.raises(ModelCallTimeoutError):
+        await subagent.ainvoke({"messages": [HumanMessage("look into it")]})
 
 
 async def test_a_failing_backend_hook_fails_the_run_with_what_it_raised(
@@ -2908,7 +3020,7 @@ async def test_execute_searches_through_the_shell_where_grep_and_glob_are_exclud
     backend = _run_backend(catalog=Catalog(excluded=excluded))
     tools = {tool.name: tool for tool in FilesystemMiddleware().tools}
     original = tools["execute"].description
-    assert "Instead use the grep, glob tools" in original
+    assert "The grep tool searches literal text." in original
     files = FileToolsMiddleware(backend, 300)
     request = ModelRequest(
         model=FakeListChatModel(responses=["done"]),
@@ -2929,9 +3041,9 @@ async def test_execute_searches_through_the_shell_where_grep_and_glob_are_exclud
             assert "`git grep -n`" in description
             assert "never on the repository root" in description
             assert "no separate grep/glob tools" in description
-            assert "Instead use the grep, glob tools" not in description
-            assert "Use glob tool instead" not in description
-            assert "Use grep tool instead" not in description
+            assert "The grep tool searches literal text." not in description
+            assert "The glob tool finds files by path pattern." not in description
+            assert description.count("Use read_file rather than cat/head/tail.") == 1
         else:
             assert description == original
 
@@ -3583,7 +3695,11 @@ async def _launch_worker(
                 "assignment": "Your assignment: Fix login",
             }
             if resolves_models:
-                reply.update(model_id=body["model_id"] or resolves_to, effort="high")
+                reply.update(
+                    model_id=body["model_id"] or resolves_to,
+                    effort="high",
+                    inherits_auto=body["inherits_auto"],
+                )
             return reply
         return {
             "worker": {"worker_thread_id": body["worker_thread_id"], "task_id": "task-1"},
@@ -3743,6 +3859,7 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
                 "model_id": None,
                 "effort": None,
                 "user_requested": False,
+                "inherits_auto": False,
             },
         ),
         (
@@ -3755,6 +3872,7 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
                 "worker_thread_id": "worker-thread",
                 "worker_run_id": "worker-run",
                 "user_requested": False,
+                "inherits_auto": False,
             },
         ),
     ]
@@ -3764,9 +3882,9 @@ async def test_a_launched_worker_carries_a_grant_never_its_coordinators_run_toke
     client.runs.create.assert_awaited_once()
 
 
-@pytest.mark.parametrize("picks", [True, False], ids=["picked", "inherited"])
+@pytest.mark.parametrize(("picks", "auto"), [(True, True), (False, True), (False, False)])
 async def test_a_workers_graph_runs_on_the_model_the_backend_resolved(
-    monkeypatch: pytest.MonkeyPatch, picks: bool
+    monkeypatch: pytest.MonkeyPatch, picks: bool, auto: bool
 ) -> None:
     from langchain_core.tools import BaseTool
     from runtime_api.models import DEFAULT_ROUTING_PERFORMANCE_MODEL, SUPPORTED_MODELS
@@ -3785,8 +3903,13 @@ async def test_a_workers_graph_runs_on_the_model_the_backend_resolved(
     )
     coordinator_model = ModelSpec(model_id=coordinator_model_id, kwargs={})
     catalog = COORDINATOR_CATALOG.model_copy(
-        update={"models": RunModels(model=coordinator_model, subagent_model=coordinator_model)}
+        update={
+            "models": RunModels(model=coordinator_model, subagent_model=coordinator_model),
+            "loop": LoopRules(model_experiment="performance" if auto else None),
+        }
     )
+    backend = _run_backend("coordinator-token", catalog=catalog)
+    backend.run.requested = False
 
     # Unpicked, the worker inherits the thread's model, which routing may have moved off
     # the one the coordinator's run started on.
@@ -3797,7 +3920,7 @@ async def test_a_workers_graph_runs_on_the_model_the_backend_resolved(
         if picks
         else {},
         offered=offered,
-        backend=_run_backend("coordinator-token", catalog=catalog),
+        backend=backend,
         resolves_to=worker_model_id,
     )
 
@@ -3813,6 +3936,7 @@ async def test_a_workers_graph_runs_on_the_model_the_backend_resolved(
     resolved = {"model_id": worker_model_id, "effort": "high", "user_requested": picks}
     asked = resolved if picks else {"model_id": None, "effort": None, "user_requested": False}
     assert [{k: body[k] for k in resolved} for _, body in calls] == [asked, resolved]
+    assert [body["inherits_auto"] for _, body in calls] == [auto and not picks] * 2
     # The worker's graph is built with its own model, which deepagents summarizes with.
     assert client.runs.create.await_args is not None
     catalog = client.runs.create.await_args.kwargs["context"]["__catalog"]
@@ -3917,6 +4041,7 @@ async def test_a_worker_launch_mda_failed_to_start_is_made_again_while_it_may_pa
             "model_id": None,
             "effort": None,
             "user_requested": False,
+            "inherits_auto": False,
         }
     ] * len(attempts)
     if launched:
@@ -4230,6 +4355,10 @@ async def test_shadow_review_does_not_block_the_primary_turn_and_has_bounded_tea
             stopped.set()
 
     monkeypatch.setattr("rt.middleware.TeamReview.run", shadow)
+    publish = AsyncMock(
+        side_effect=lambda *_: stopped.is_set() or pytest.fail("shadow still running")
+    )
+    monkeypatch.setattr("rt.middleware.TeamReview.publish", publish)
     state: RunState = {"messages": []}
     request = ModelRequest(model=FakeListChatModel(responses=["ok"]), messages=[], state=state)
     async with asyncio.timeout(2):
@@ -4237,11 +4366,13 @@ async def test_shadow_review_does_not_block_the_primary_turn_and_has_bounded_tea
             await middleware.awrap_model_call(request, AsyncMock())
             await started.wait()
             assert not stopped.is_set()
+            publish.assert_not_awaited()
             if shadow_completes:
                 release.set()
             await middleware.aafter_agent(state, Runtime())
             assert stopped.is_set()
             assert finished.is_set() is shadow_completes
+            publish.assert_awaited_once_with(context.run().backend, "review-run")
         finally:
             await middleware._finish_team_review(cancel=True)
 
@@ -4535,6 +4666,7 @@ async def test_backend_calls_carry_the_running_spans_trace_without_its_metadata(
     from managed_deepagents._managed_middleware import wrap_middleware_with_managed_runtime
     from rt.run_tools import RunModelCallLimit
 
+    import_module("agent")
     handed_off: list[object] = []
     default_hand_off = _aiter._default_aio_to_thread
 

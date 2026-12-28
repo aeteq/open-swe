@@ -123,7 +123,12 @@ async def api_list_threads(
         return await machine_threads(principal, limit=limit)
     if all and not principal.admin:
         raise HTTPException(403, "admin only")
-    return await list_dashboard_threads(principal.person, email=principal.email, include_all=all)
+    return await list_dashboard_threads(
+        principal.person,
+        email=principal.email,
+        include_all=all,
+        redact_other_private=all,
+    )
 
 
 @router.post("/threads", status_code=201, response_model=dict[str, str])
@@ -213,6 +218,7 @@ async def api_list_thread_repos(
         include_automations=include_automations,
         owned=owned,
         include_all=all,
+        redact_other_private=all,
         exclude_sources=frozenset(exclude_source or ()),
     )
 
@@ -312,6 +318,7 @@ async def api_list_threads_page(
         limit=limit,
         offset=offset,
         include_all=all,
+        redact_other_private=all,
         resolved=resolved,
         viewed=viewed,
         source=source,
@@ -404,7 +411,7 @@ async def api_set_thread_read_state(
     session: dict[str, str] = SESSION_DEP,
 ) -> ThreadReadState:
     thread = await THREADS.get(thread_id)
-    if thread is None:
+    if thread is None or thread.runtime != "mda":
         raise HTTPException(404, "thread not found")
     assert_thread_readable(thread.metadata, session["sub"], session.get("email"))
     latest = None
@@ -429,7 +436,12 @@ async def api_set_thread_read_state(
         or latest.status != thread.metadata.get("latest_run_status")
     ):
         await THREADS.update(
-            thread_id, {"latest_run_id": latest.run_id, "latest_run_status": latest.status}
+            thread_id,
+            {
+                "latest_run_id": latest.run_id,
+                "latest_run_started_at_ms": int(latest.created_at.timestamp() * 1000),
+                "latest_run_status": latest.status,
+            },
         )
     run_id = _thread_run_id(thread.metadata, latest.run_id if latest else None)
     position = ThreadReadPosition(thread.metadata, None, session["sub"], run_id)
@@ -908,7 +920,7 @@ async def api_get_thread_attachment(
 ) -> Response:
     """The bytes of one file attached to a message in this thread."""
     thread = await THREADS.get(thread_id)
-    if thread is None:
+    if thread is None or thread.runtime != "mda":
         raise HTTPException(404, "thread not found")
     principal.assert_can_read(thread.metadata)
     attachment = await attachments.load(thread_id, attachment_id)
@@ -976,7 +988,7 @@ async def api_get_thread_blob(
 ) -> Response:
     """An image MDA offloaded from the thread's state, which names it by its digest."""
     thread = await THREADS.get(thread_id)
-    if thread is None:
+    if thread is None or thread.runtime != "mda":
         raise HTTPException(404, "thread not found")
     principal.assert_can_read(thread.metadata)
     # A digest names its bytes for good, but access to the thread can end, so a browser keeps

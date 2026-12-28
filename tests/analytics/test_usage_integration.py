@@ -3,18 +3,15 @@
 import asyncio
 from datetime import datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from langchain.agents.middleware import ModelRequest
-from langchain_core.exceptions import ModelAuthenticationError
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import text
 
 from openswe import agent_cost
 from openswe.analytics import directory, emitter, health, ingestion, outbox, queries, usage
 from openswe.analytics.events import EventEnvelope
-from openswe.middleware.record_run_usage import record_run_usage
 from openswe.run_config import RunConfig
 from openswe.tools import usage as usage_tool
 from openswe.tools.access import Access
@@ -358,10 +355,6 @@ async def test_auth_failure_is_terminal_and_cost_coverage_uses_trace_evidence(
     _, transaction = analytics_db
     await _start()
     usage_storage[0] = DAY + timedelta(seconds=12)
-    monkeypatch.setattr(
-        "openswe.run_config.get_config",
-        lambda: {"configurable": {"thread_id": "thread", "invocation_id": "run"}},
-    )
     scheduled = AsyncMock(return_value=True)
     monkeypatch.setattr(agent_cost, "schedule_agent_cost_refresh", scheduled)
     messages = [HumanMessage(content="Current task")]
@@ -377,11 +370,13 @@ async def test_auth_failure_is_terminal_and_cost_coverage_uses_trace_evidence(
                 },
             )
         )
-    request = ModelRequest(model=MagicMock(), messages=messages, state={"messages": messages})
-    error = ModelAuthenticationError("Authentication rejected")
-    with pytest.raises(ModelAuthenticationError) as raised:
-        await record_run_usage.awrap_model_call(request, AsyncMock(side_effect=error))
-    assert raised.value is error
+    await agent_cost.finalize_agent_invocation_usage(
+        invocation_id="run",
+        thread_id="thread",
+        state={"messages": messages},
+        status="error",
+        failure_code="authentication_rejected",
+    )
     assert scheduled.await_count == 1
     await _deliver(transaction)
     async with transaction() as conn:
@@ -400,8 +395,9 @@ async def test_auth_failure_is_terminal_and_cost_coverage_uses_trace_evidence(
 
     snapshot = None if trace_cost is None else LangSmithThreadCost(trace_cost, DAY, DAY)
     monkeypatch.setattr(agent_cost, "get_langsmith_thread_cost", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(agent_cost.THREADS, "get", AsyncMock(return_value=None))
     result = await agent_cost.run_agent_cost_refresh(
-        {"thread_id": "thread", "invocation_id": "run", "attempt": 4}, client=MagicMock()
+        {"thread_id": "thread", "invocation_id": "run", "attempt": 4}
     )
     assert result["status"] == ("exhausted" if trace_cost is None else "updated")
     await _deliver(transaction)

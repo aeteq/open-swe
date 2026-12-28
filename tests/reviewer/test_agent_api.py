@@ -3,7 +3,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import Literal
 
 import jwt
@@ -13,7 +13,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import JsonValue
-from runtime_api.catalog import ModelSpec
+from runtime_api.catalog import ModelSpec, RunModels
 from runtime_api.operations import OPERATION, OperationResult, RunOperation
 from runtime_api.sandbox_setup import GitIdentity
 from starlette.types import Message, Receive, Scope, Send
@@ -992,21 +992,27 @@ async def test_remote_prompts_include_deployment_context(
 
 
 def test_every_model_a_run_starts_with_falls_back_to_its_providers_backup() -> None:
-    from runtime_api.models import PROVIDER_FALLBACK_MODELS, FallbackModels
+    from runtime_api.models import PROVIDER_FALLBACK_MODELS, FallbackModels, model_for
 
     from openswe.agent_api.run_catalog import RunCatalog
     from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
 
     surface = ToolSurface(
         models=SurfaceModels(
-            main=ModelChoice(TestModels.ANTHROPIC, {}),
-            subagent=ModelChoice(TestModels.OPENAI, {}),
-            routes={"fast": ModelChoice(TestModels.FIREWORKS, {})},
-            vision=ModelChoice(TestModels.ANTHROPIC_ALT, {}),
+            main=ModelChoice.for_effort(TestModels.ANTHROPIC, "high"),
+            subagent=ModelChoice.for_effort(TestModels.OPENAI, None),
+            routes={"fast": ModelChoice.for_effort(TestModels.FIREWORKS, "low")},
+            vision=ModelChoice.for_effort(TestModels.ANTHROPIC_ALT, "medium"),
         )
     )
     chosen = {"anthropic": None, "fireworks": TestModels.OPENAI}
-    models = RunCatalog(RunKind(), RUN, surface, {}, fallbacks=FallbackModels(chosen)).models()
+    models = RunCatalog(
+        RunKind(),
+        RUN,
+        surface,
+        {},
+        fallbacks=FallbackModels(chosen, reasoning_efforts={"fireworks": "high"}),
+    ).models()
 
     def fallback(spec: ModelSpec | None) -> str | None:
         return spec.fallback.model_id if spec and spec.fallback else None
@@ -1022,8 +1028,21 @@ def test_every_model_a_run_starts_with_falls_back_to_its_providers_backup() -> N
         "fast": TestModels.OPENAI,
         "vision": None,
     }
+    assert models.vision is not None
+    assert (
+        models.model.reasoning_effort,
+        models.subagent_model.reasoning_effort,
+        models.routes["fast"].reasoning_effort,
+        models.vision.reasoning_effort,
+    ) == ("high", "medium", "low", "medium")
     # So a model the run picks later, such as one a person asks for, falls back alike.
-    assert (models.fallback_models, models.fallback_model_id) == (chosen, None)
+    runtime_models = RunModels.model_validate_json(models.model_dump_json())
+    for spec in (
+        runtime_models.routes["fast"],
+        model_for(runtime_models, {"requested_model": TestModels.FIREWORKS}),
+    ):
+        assert spec.fallback is not None
+        assert spec.fallback.kwargs["reasoning"] == {"effort": "high", "summary": "auto"}
 
 
 def test_a_run_without_fallback_has_none_for_any_model_it_calls() -> None:
@@ -1619,6 +1638,13 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     )
     assert sorted(spec.name for spec in listed.tools) == sorted(names)
     assert all(RUN.granted(spec.name, spec.grant) for spec in listed.tools)
+    # Its context names those specs by what they hold, the kept set's copies included, so
+    # a runtime that read them for another run's need not read them again.
+    from runtime_api.catalog import Catalog
+
+    carried = started.catalog.names_only()
+    assert carried.tool_specs_digest is not None
+    assert carried.tool_specs_digest == Catalog(operations=listed.tools)._specs_digest()
     # The catalog names the set its token does, which the run reads to search it itself,
     # without grants, which stay the backend's to give.
     assert catalog["tool_set"] == started.settings.tools
@@ -1638,6 +1664,22 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
         "overridden_scopes": [],
     }
     assert json.dumps(expected, separators=(",", ":")) in match.description
+    # Each lookup says how it was answered, on its span and on the request's log lines.
+    from contextlib import contextmanager
+
+    from langgraph_api.logging import worker_config
+
+    from openswe.agent_api import run_calls
+
+    lookups: list[dict[str, object]] = []
+
+    @contextmanager
+    def lookup_span(name: str, tags: dict[str, object]) -> Generator[None]:
+        assert name == "agent_api.resolve_tool"
+        lookups.append(tags)
+        yield
+
+    monkeypatch.setattr(run_calls, "apm_span", lookup_span)
     looked_up = ResolvedTool.model_validate(
         await TokenRun.answer(
             parts,
@@ -1647,12 +1689,37 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
         )
     )
     assert looked_up.tool is not None and looked_up.tool.name == "mcp_search"
+    # This process read the run's set for ``tool_set`` above.
+    assert lookups == [{"resolve_tool.path": "memory", "resolve_tool.found": 1}]
+    assert (worker_config.get() or {})["resolve_tool_path"] == "memory"
     assert RUN.granted("mcp_search", looked_up.tool.grant)
     # Called directly, by its own name, it is the same operation.
     by_name = ResolvedTool.model_validate(
         await TokenRun.answer(parts, started_run, "resolve_tool", {"name": "mcp_search"})
     )
     assert by_name.tool == looked_up.tool
+    # A process that has not read the run's set answers the same without reading it:
+    # a lookup of one tool is not worth a megabyte of specs.
+    from openswe.agent_api import tool_sets
+
+    tool_sets._read.clear()
+    with pytest.MonkeyPatch.context() as unread:
+
+        async def read(_digest: str) -> None:
+            raise AssertionError("resolving one tool read the whole set")
+
+        unread.setattr(tool_sets.ToolSet, "kept", read)
+        for name in ("mcp_search", _UUID_NAMED, "excluded_tool"):
+            cold = await TokenRun.answer(parts, started_run, "resolve_tool", {"name": name})
+            found = ResolvedTool.model_validate(cold).tool
+            assert found == (by_name.tool if name == "mcp_search" else found)
+            assert (found and found.name) == (None if name == "excluded_tool" else name)
+            assert found is None or RUN.granted(name, found.grant)
+            assert lookups[-1] == {
+                "resolve_tool.path": "picked",
+                "resolve_tool.found": int(found is not None),
+            }
+            assert (worker_config.get() or {})["resolve_tool_path"] == "picked"
     # One code cannot call is found too, to be called directly by its own name.
     [uuid_match, *_] = [ToolIndex.match(tool) for tool in index.search(_UUID_NAMED)]
     assert (uuid_match.name, uuid_match.code_name) == (_UUID_NAMED, None)
@@ -1671,6 +1738,91 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     else:
         assert resolved is not None and resolved.name == "mcp_search"
     assert index.resolve("excluded_tool") is None
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_a_starting_run_tags_what_keeping_its_tool_set_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The span that times the tool set says where the time went, in numbers alone, and
+    the set kept is the one an unmeasured build describes."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.agent_api.tool_sets import ToolSet
+    from openswe.tools import fetch_url, http_request
+    from openswe.utils import ttl_cache
+
+    class Span:
+        def __init__(self) -> None:
+            self.tags: dict[str, object] = {}
+            self.open = True
+
+        def set_tag(self, key: str, value: object) -> None:
+            assert self.open
+            self.tags[key] = value
+
+        def __enter__(self) -> Span:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.open = False
+
+    spans: list[Span] = []
+
+    def trace(name: str, service: str, resource: str) -> Span:
+        spans.append(Span())
+        return spans[-1]
+
+    module = ModuleType("ddtrace.trace")
+    module.tracer = SimpleNamespace(trace=trace)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ddtrace", ModuleType("ddtrace"))
+    monkeypatch.setitem(sys.modules, "ddtrace.trace", module)
+    surface = ToolSurface(base_tools=[http_request, fetch_url])
+    await surface.prepare()
+    unmeasured = ToolSet(
+        RunCatalog.specs_for(surface.tools, surface.catalog(), {}, from_code=True),
+        RunCatalog(RunKind(), RUN, surface, {})._excluded(),
+    )
+
+    kept: list[object] = []
+    for forget in (False, False, True):
+        if forget:
+            ttl_cache.clear()
+        catalog = RunCatalog(RunKind(), RUN, surface, {})
+        assert await catalog._keep_tool_set() == unmeasured.digest
+        assert catalog.tool_set().tools == unmeasured.tools
+        kept.append(spans[-1].tags["tool_set.kept"])
+
+    assert (await ToolSet.kept(unmeasured.digest)).tools == unmeasured.tools
+    # Sent to the database once, then known to this process, then found kept by another.
+    assert kept == ["inserted", "known", "found"]
+    first = spans[0].tags
+    assert first["tool_set.tools"] == len(unmeasured.tools)
+    hits, misses = first["tool_set.spec_cache_hits"], first["tool_set.spec_cache_misses"]
+    assert isinstance(hits, int) and isinstance(misses, int)
+    assert hits + misses == len(unmeasured.tools)
+    assert first["tool_set.serialized_bytes"] == len(unmeasured._canonical())
+    assert {
+        "tool_set.blocking_ms",
+        "tool_set.blocking_cpu_ms",
+        "tool_set.gc_gen2",
+        "tool_set.describe_ms",
+        "tool_set.specs_ms",
+        "tool_set.hash_thread_ms",
+        "tool_set.mark_ms",
+        "tool_set.dump_thread_ms",
+        "tool_set.insert_ms",
+        "tool_set.keep_ms",
+    } <= first.keys()
+    # Counts, sizes and durations only: nothing of a tool or a person.
+    assert all(
+        type(value) in (int, float)
+        for tags in spans
+        for key, value in tags.tags.items()
+        if key != "tool_set.kept"
+    )
 
 
 @pytest.mark.usefixtures("registry_db")
@@ -1729,6 +1881,90 @@ async def test_a_kept_tool_set_is_read_from_postgres_once_per_digest() -> None:
     tool_sets._read.clear()
 
 
+@pytest.mark.usefixtures("registry_db")
+async def test_one_tool_of_an_unread_set_resolves_as_the_index_does() -> None:
+    from runtime_api.catalog import ToolSpec
+
+    from openswe.agent_api import tool_sets
+    from openswe.agent_api.tool_sets import ToolSet, ToolSetNotKeptError
+
+    def spec(name: str, code_name: str | None = None) -> ToolSpec:
+        parameters = {"type": "object", "properties": {"url": {"type": "string"}, "at": {}}}
+        return ToolSpec(name=name, description=name, parameters=parameters, code_name=code_name)
+
+    # Out of order, with a code name that is another tool's own name, and one excluded
+    # whose names a tool the run may call also goes by.
+    kept = ToolSet(
+        [
+            spec("zeta"),
+            spec("hidden", "alpha"),
+            spec("beta", "zeta"),
+            spec("alpha", "hiddenToo"),
+            spec("Zulu", "beta"),
+        ],
+        excluded=["hidden"],
+    )
+    digest = await kept.keep()
+    names = ["alpha", "beta", "zeta", "Zulu", "hidden", "hiddenToo", "zulu", "", "missing"]
+
+    tool_sets._read.clear()
+    with pytest.MonkeyPatch.context() as unread:
+        unread.setattr(ToolSet, "_from_stored", None)
+        resolved = await asyncio.gather(*(ToolSet.resolved(digest, name) for name in names))
+        assert digest not in tool_sets._read
+        with pytest.raises(ToolSetNotKeptError):
+            await ToolSet.resolved("0" * 64, "alpha")
+    assert resolved == [kept.resolve(name) for name in names]
+    assert [tool and tool.name for tool in resolved] == [
+        "alpha", "Zulu", "beta", "Zulu", None, "alpha", None, None, None
+    ]  # fmt: skip
+    # Once the process has read the set, for a search, it answers from what it read.
+    read = await ToolSet.kept(digest)
+    assert await ToolSet.resolved(digest, "zeta") is read.resolve("zeta")
+    tool_sets._read.clear()
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_the_tools_a_catalog_names_are_read_from_an_unread_set_as_the_set_lists_them() -> (
+    None
+):
+    from runtime_api.catalog import ToolSpec
+
+    from openswe.agent_api import tool_sets
+    from openswe.agent_api.tool_sets import ToolSet, ToolSetNotKeptError
+
+    def spec(name: str) -> ToolSpec:
+        # Declared in the tool's own argument order, which JSONB does not keep.
+        parameters = {"type": "object", "properties": {"url": {"type": "string"}, "at": {}}}
+        return ToolSpec(name=name, description=name, parameters=parameters, grant="g")
+
+    # Out of order, two by one name, and one the graph excludes, which a catalog may name.
+    kept = ToolSet(
+        [spec("zeta"), spec("hidden"), spec("beta"), spec("alpha"), spec("beta")],
+        excluded=["hidden"],
+    )
+    digest = await kept.keep()
+    names = ["zeta", "beta", "hidden", "missing"]
+
+    tool_sets._read.clear()
+    with pytest.MonkeyPatch.context() as unread:
+        unread.setattr(ToolSet, "_from_stored", None)
+        listed = await ToolSet.listed(digest, names)
+        assert digest not in tool_sets._read
+        assert await ToolSet.listed(digest, []) == []
+        with pytest.raises(ToolSetNotKeptError):
+            await ToolSet.listed("0" * 64, names)
+    assert [tool.name for tool in listed] == ["beta", "beta", "hidden", "zeta"]
+    assert [tool.model_dump_json() for tool in listed] == [
+        tool.model_dump_json() for tool in kept.specs(names)
+    ]
+    # Once the process has read the set, for a search, it answers from what it read.
+    read = await ToolSet.kept(digest)
+    again = await ToolSet.listed(digest, names)
+    assert all(a is b for a, b in zip(again, read.specs(names), strict=True))
+    tool_sets._read.clear()
+
+
 def test_a_tool_set_reads_the_same_whatever_order_its_schema_keys_arrive_in() -> None:
     from runtime_api.catalog import ToolSpec
 
@@ -1764,6 +2000,40 @@ def test_a_tool_set_reads_the_same_whatever_order_its_schema_keys_arrive_in() ->
     assert ToolSet([stored]).digest == ToolSet([built]).digest
     # Lists keep their order: it can mean something, as in ``enum``.
     assert stored.parameters["required"] == ["url", "method"]
+
+
+def test_a_catalog_names_its_specs_by_every_field_but_the_grant() -> None:
+    """Runs share the specs a runtime read only where no field the runtime or the model
+    reads differs; the grant alone is each run's own."""
+    from runtime_api.catalog import Catalog, ToolSpec
+    from runtime_api.connections import ConnectionRef
+    from runtime_api.tool_messages import MessageView
+
+    built = ToolSpec(name="lookup", description="Look it up.", parameters={"type": "object"})
+    differing: dict[str, object] = {
+        "name": "look_up",
+        "description": "Look it up for Ada.",
+        "parameters": {"type": "object", "required": ["query"]},
+        "reads": ["messages"],
+        "reads_all": True,
+        "message_view": MessageView.SENDER,
+        "code_name": "lookup",
+        "mcp_target": "a" * 64,
+        "seconds": 5.0,
+        "connections": [ConnectionRef(slug="open-swe-github", owner="user")],
+        "runtime_runs": True,
+        "runs_last": True,
+    }
+
+    def digest(spec: ToolSpec) -> str | None:
+        return Catalog(operations=[spec]).names_only().tool_specs_digest
+
+    assert set(differing) == set(ToolSpec.model_fields) - {"grant"}
+    for field, value in differing.items():
+        assert digest(built.model_copy(update={field: value})) != digest(built), field
+    assert digest(built.model_copy(update={"grant": "ada's"})) == digest(built)
+    # A catalog that names no tools has no specs to name.
+    assert Catalog().names_only().tool_specs_digest is None
 
 
 def test_search_tools_ranks_name_matches_above_long_descriptions() -> None:
@@ -2150,8 +2420,10 @@ async def test_only_a_body_unlike_its_request_is_refused_and_a_failure_inside_is
     assert "Agent API call failed" in caplog.text
 
 
+@pytest.mark.parametrize("model_id", [None, "openai:gpt-6.2-sol"])
 async def test_a_launch_grants_the_worker_the_model_its_coordinator_picked(
     monkeypatch: pytest.MonkeyPatch,
+    model_id: str | None,
 ) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
@@ -2172,20 +2444,20 @@ async def test_a_launch_grants_the_worker_the_model_its_coordinator_picked(
         Launch(
             tool_call_id="call-1",
             instructions="Review",
-            model_id="openai:gpt-6.2-sol",
+            model_id=model_id,
             user_requested=True,
+            inherits_auto=model_id is None,
         ),
     )
 
-    authorize.assert_awaited_once_with(
-        "actor", "call-1", "Review", model="openai:gpt-6.2-sol", effort=None
-    )
+    authorize.assert_awaited_once_with("actor", "call-1", "Review", model=model_id, effort=None)
     # The model as resolved, effort included, in the reply and the signed grant alike.
     assert (reply.model_id, reply.effort) == ("openai:gpt-6.2-sol", "high")
     assert reply.grant is not None
     grant = verify_worker_grant(reply.grant)
     assert (grant.model_id, grant.effort) == ("openai:gpt-6.2-sol", "high")
     assert grant.user_requested is True
+    assert grant.inherits_auto is (model_id is None)
 
 
 async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
@@ -2212,6 +2484,7 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
         model_id="google_genai:gemini-4-carbon",
         effort="high",
         user_requested=True,
+        inherits_auto=True,
     )
     register = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(async_workers.service, "register_async_worker", register)
@@ -2253,6 +2526,7 @@ async def test_an_adopted_worker_acts_as_its_own_thread_never_its_coordinator(
         model="google_genai:gemini-4-carbon",
         effort="high",
         user_requested=True,
+        inherits_auto=True,
     )
 
     # Re-adopting after a drain preserves invocation_id and allows empty instructions.

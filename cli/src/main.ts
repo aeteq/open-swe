@@ -2,6 +2,7 @@ import { parseArgs } from "node:util"
 import { randomUUID } from "node:crypto"
 
 import pkg from "../package.json"
+import { AcpRelay } from "./acp.ts"
 import {
   ApiClient,
   ApiError,
@@ -19,7 +20,7 @@ import { originRepo, repoFullName } from "./git.ts"
 import { composePrompt, readPipedStdin } from "./input.ts"
 import { errorMessage, type JsonObject } from "./json.ts"
 import { login } from "./login.ts"
-import { followTask, type RunStatus } from "./follow.ts"
+import { followTask, type RunStatus, type TaskOutcome } from "./follow.ts"
 
 const USAGE = `robin — start a cloud Robin agent and wait for it
 
@@ -28,6 +29,7 @@ Usage:
   robin logout                       Forget the session for the current backend
   robin auth status                  Show which credential is in use and check it
   robin run [options] [prompt...]    Start a cloud thread and wait for it to finish
+  robin acp                          Serve Robin to an Agent Client Protocol client on stdio
   robin --help | --version
 
 Run options:
@@ -252,7 +254,7 @@ async function runCommand(options: RunOptions): Promise<number> {
       .finally(() => process.exit(INTERRUPTED))
   })
 
-  let status: RunStatus
+  let outcome: TaskOutcome
   try {
     following = true
     const runId = await api.startRun(
@@ -262,7 +264,7 @@ async function runCommand(options: RunOptions): Promise<number> {
       tags.metadata
     )
     out(threadUrl)
-    status = await followTask(thread, runId, {
+    outcome = await followTask(thread, runId, {
       onRetry: (attempt, reason) =>
         note(
           `Lost the connection to the backend (${reason}); retrying, attempt ${attempt}`
@@ -281,6 +283,8 @@ async function runCommand(options: RunOptions): Promise<number> {
   }
 
   if (interrupts > 0) return INTERRUPTED
+  const { status, modelFailure } = outcome
+  if (modelFailure !== null) fail(modelFailure)
   if (status !== "completed") fail(`run ${status}; see ${threadUrl}`)
   return STATUS_EXIT[status]
 }
@@ -340,6 +344,9 @@ export async function main(argv: readonly string[]): Promise<number> {
         return await authStatusCommand()
       fail("usage: robin auth status")
       return 2
+    case "acp":
+      // Stdout carries only the protocol's messages.
+      return await new AcpRelay(readConfig, out, note).run(console)
     case "run":
       return await runCommand({
         thread: values.thread,

@@ -56,7 +56,6 @@ from rt.skills import SKILL_ROUTES
 from rt.subdir_agents import SubdirAgentsReadMiddleware
 from rt.tool_errors import ToolErrorMiddleware
 from rt.tools import run_id
-from rt.tracing import MIDDLEWARE_TRACE_POLICY
 from rt.validate_image_reads import ValidateImageReadsMiddleware
 
 logger = logging.getLogger(__name__)
@@ -121,8 +120,6 @@ class FileToolsMiddleware(AgentMiddleware):
     run, so each call reads them from the run in progress.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(
         self,
         backend: OpenSweBackend,
@@ -162,17 +159,14 @@ class FileToolsMiddleware(AgentMiddleware):
         description = tool.description
         if self._shell_search:
             description = description.replace(
-                "- You MUST avoid using search commands like find and grep. Instead use the grep, glob tools to search. Use read_file rather than cat/head/tail.\n"
-                "    - execute(command=\"find . -name '*.py'\")  # Use glob tool instead\n"
-                "    - execute(command=\"grep -r 'pattern' .\")  # Use grep tool instead",
-                "- Search repository contents through execute with `git grep -n`, which reads only "
+                "\n- The grep tool searches literal text.\n- The glob tool finds files by path pattern.",
+                "\n- Search repository contents through execute with `git grep -n`, which reads only "
                 "tracked files and skips dependency trees; list file names with `git ls-files`. "
                 "Use `grep -rn` only on specific source directories, never on the repository root "
                 "or a directory holding `node_modules`, `.venv` or other installed dependencies: "
                 "it walks every untracked file there (`--include` and `| grep -v` do not prevent "
                 "the walk) and can take minutes. There are no separate grep/glob tools. "
-                "Follow repository-specific search instructions, including restrictions on ripgrep. "
-                "Use read_file rather than cat/head/tail.",
+                "Follow repository-specific search instructions, including restrictions on ripgrep.",
             )
         if self._background_execute:
             description = description.replace(

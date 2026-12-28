@@ -48,6 +48,7 @@ from openswe.threads.store import THREADS
 from openswe.threads.summary import (
     _SANDBOX_CREATING_SENTINEL,
     DASHBOARD_SOURCE,
+    ThreadSummary,
     _assert_thread_postable,
     _assert_thread_promptable,
     _now_ms,
@@ -58,6 +59,7 @@ from openswe.threads.summary import (
     assert_thread_readable,
     thread_is_bot_triggered,
     thread_is_owner,
+    thread_is_private,
     thread_is_readable,
     thread_source,
 )
@@ -86,7 +88,7 @@ async def mark_review_session_viewed(review: ReviewSession) -> None:
         return
     # Settled first so a walkthrough the user is looking at is not recorded as newer than the view.
     thread = await settle_review_walkthrough(client, thread)
-    thread, _, latest_run_id, _ = await _refresh_latest_run_metadata(client, thread)
+    thread, _, latest_run_id, _, _ = await _refresh_latest_run_metadata(client, thread)
     await THREAD_READ_STATES.set(
         review.login,
         review.thread_id,
@@ -140,7 +142,7 @@ async def get_dashboard_thread(
     client = langgraph_client()
     with phase(record, "thread_get"):
         indexed = await THREADS.get(thread_id)
-    if indexed is None:
+    if indexed is None or indexed.runtime != "mda":
         raise HTTPException(404, "thread not found")
     assert_thread_readable(indexed.metadata, login, email)
 
@@ -151,7 +153,12 @@ async def get_dashboard_thread(
         thread, run = await THREADS.read_latest_run(indexed)
     with phase(record, "summary"):
         summary = await _thread_summary(
-            thread.as_langgraph(), viewer_login=login, trace_project=THREADS.trace_project_of(run)
+            thread.as_langgraph(),
+            latest_run_started_at=(
+                int(run.created_at.timestamp() * 1000) if run is not None else None
+            ),
+            viewer_login=login,
+            trace_project=THREADS.trace_project_of(run),
         )
     with phase(record, "subagents"):
         await attach_task_workers(
@@ -301,7 +308,11 @@ async def admin_cancel_dashboard_thread(
         metadata=_stopped_metadata(),
     )
     updated_thread = await client.threads.get(thread_id)
-    return await _thread_summary(updated_thread, viewer_login=login)
+    summary = await _thread_summary(updated_thread, viewer_login=login)
+    updated_metadata = thread_metadata(updated_thread)
+    if thread_is_private(updated_metadata) and not thread_is_owner(updated_metadata, login):
+        return ThreadSummary.redact_private(summary)
+    return summary
 
 
 async def delete_dashboard_thread(thread_id: str, login: str, *, email: str | None = None) -> None:
@@ -655,8 +666,24 @@ async def get_dashboard_thread_pull_request_status(
     tracked = (await TaskPullRequests.read(thread_id, metadata, login, email)).records
     if not tracked:
         return {"pullRequests": []}
+    from openswe import baby_sit
+
     async with GitHubClient.as_user(login) as github:
-        return {"pullRequests": await get_pull_request_statuses(github, tracked)}
+        statuses = await get_pull_request_statuses(github, tracked)
+    available = [
+        (item, repo, number)
+        for item in statuses
+        if item.get("statusAvailable") is True
+        and isinstance(repo := item.get("repoFullName"), str)
+        and isinstance(number := item.get("number"), int)
+    ]
+    summaries = await baby_sit.WATCHES.summaries_for([(r, n) for _, r, n in available])
+    for item in statuses:
+        item["autoFix"] = None
+    for item, repo, number in available:
+        if summary := summaries.get((repo.lower(), number)):
+            item["autoFix"] = summary.model_dump(mode="json", by_alias=True)
+    return {"pullRequests": statuses}
 
 
 async def get_dashboard_pull_request_checks(
@@ -709,7 +736,7 @@ async def get_dashboard_thread_state(
     record = timings if timings is not None else {}
     with phase(record, "thread_get"):
         thread = await THREADS.get(thread_id)
-    if thread is None:
+    if thread is None or thread.runtime != "mda":
         raise HTTPException(404, "thread not found")
     if principal is not None:
         principal.assert_can_read(thread.metadata)

@@ -10,7 +10,7 @@ import secrets
 import shlex
 from collections.abc import AsyncIterator
 from typing import Any, Literal, Self
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisconnect
 from langsmith.sandbox import AsyncCommandHandle, AsyncSandbox, SandboxOperationError
@@ -20,7 +20,7 @@ from openswe.audit_logs.middleware import audit_endpoint
 from openswe.dashboard.deps import SESSION_DEP
 from openswe.dashboard.oauth import decode_terminal_ticket, issue_terminal_ticket
 from openswe.threads.handlers import get_dashboard_terminal_sandbox
-from openswe.utils.thread_ops import langgraph_url
+from openswe.utils.thread_ops import LangGraphOrigin
 
 logger = logging.getLogger(__name__)
 
@@ -134,19 +134,9 @@ class TerminalCommand(BaseModel):
 
 
 def _cloud_terminal_websocket_url(thread_id: str) -> str:
-    parsed = urlsplit(langgraph_url())
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise HTTPException(500, "invalid LangGraph URL for cloud terminal")
-    path = f"{parsed.path.rstrip('/')}/dashboard/api/threads/{quote(thread_id, safe='')}/terminal"
-    scheme = "wss" if parsed.scheme == "https" else "ws"
-    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+    return LangGraphOrigin.websocket_url(
+        f"/dashboard/api/threads/{quote(thread_id, safe='')}/terminal"
+    )
 
 
 def _cloud_terminal_session(websocket: WebSocket, thread_id: str) -> dict[str, Any]:
@@ -192,6 +182,7 @@ class _TerminalShell:
     A tab without a key gets a shell that ends with its websocket.
     """
 
+    _DEFAULT_CWD = "/workspace"
     _IDLE_TIMEOUT = 30 * 60
     _PID_DIR = "/tmp/robin-terminal"
     _MAX_SESSION_KEY = 128
@@ -245,6 +236,10 @@ class _TerminalShell:
                 offset = None
         return session_key, offset
 
+    @classmethod
+    def cwd_for(cls, repo_name: str | None) -> str:
+        return posixpath.join(cls._DEFAULT_CWD, repo_name) if repo_name else cls._DEFAULT_CWD
+
     @staticmethod
     def command_id_for(thread_id: str, login: str, session_key: str | None) -> str | None:
         if not session_key:
@@ -256,15 +251,20 @@ class _TerminalShell:
         return posixpath.join(self._PID_DIR, f"{self.command_id}.pid")
 
     def _command(self) -> str:
+        prefix = (
+            f"cd -- {shlex.quote(self.cwd)} 2>/dev/null || true; "
+            if self.cwd != self._DEFAULT_CWD
+            else ""
+        )
         if self.command is not None:
             if self.command_marker is not None:
-                return self.command.interactive_shell(self.command_marker)
-            return self.command.shell
+                return f"{prefix}{self.command.interactive_shell(self.command_marker)}"
+            return f"{prefix}{self.command.shell}"
         if self.command_id is None:
-            return _CLOUD_TERMINAL_SHELL
+            return f"{prefix}{_CLOUD_TERMINAL_SHELL}"
         # A reattached handle has no pid, so the shell records its own for resizing.
         return (
-            f"mkdir -p {self._PID_DIR} && echo $$ > {shlex.quote(self._pid_file())}; "
+            f"{prefix}mkdir -p {self._PID_DIR} && echo $$ > {shlex.quote(self._pid_file())}; "
             f"{_CLOUD_TERMINAL_SHELL}"
         )
 
@@ -314,7 +314,7 @@ class _TerminalShell:
         await self._attach(
             await self.sandbox.run(
                 self._command(),
-                cwd=self.cwd,
+                cwd=self._DEFAULT_CWD,
                 timeout=0,
                 command_id=self.command_id,
                 idle_timeout=-1 if self.command_id is None else self._IDLE_TIMEOUT,
@@ -442,7 +442,7 @@ async def _cloud_terminal(websocket: WebSocket, thread_id: str, session: dict[st
         return
 
     await websocket.accept(subprotocol=_CLOUD_TERMINAL_SUBPROTOCOL)
-    client = shell = None
+    shell = None
     # Pending command handshakes count toward the same limit as running terminals.
     try:
         await asyncio.wait_for(_CLOUD_TERMINAL_SLOTS.acquire(), timeout=0.01)
@@ -474,13 +474,10 @@ async def _cloud_terminal(websocket: WebSocket, thread_id: str, session: dict[st
         from openswe.sandboxes.providers.langsmith import connect_async_langsmith_sandbox
 
         session_key, offset = (None, None) if command_mode else _TerminalShell.requested(websocket)
-        client, sandbox = await connect_async_langsmith_sandbox(sandbox_id)
-        cwd = posixpath.join("/workspace", repo_name) if repo_name else "/workspace"
-        if not (await sandbox.run(f"test -d {shlex.quote(cwd)}")).success:
-            cwd = "/workspace"
+        sandbox = await connect_async_langsmith_sandbox(sandbox_id)
         shell = _TerminalShell(
             sandbox,
-            cwd,
+            _TerminalShell.cwd_for(repo_name),
             _TerminalShell.command_id_for(thread_id, session["sub"], session_key),
             command=command,
             keep_shell=keep_shell,
@@ -574,11 +571,7 @@ async def _cloud_terminal(websocket: WebSocket, thread_id: str, session: dict[st
             if shell is not None:
                 await shell.release()
         finally:
-            try:
-                if client is not None:
-                    await client.aclose()
-            finally:
-                _CLOUD_TERMINAL_SLOTS.release()
+            _CLOUD_TERMINAL_SLOTS.release()
 
 
 @router.websocket("/threads/{thread_id}/terminal")

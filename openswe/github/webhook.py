@@ -15,7 +15,8 @@ from langgraph_sdk.errors import NotFoundError
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, JsonValue, ValidationError
 
 from openswe import event_claims
-from openswe.baby_sit import handle_ci_webhook
+from openswe.baby_sit import WATCHES as BABY_SIT_WATCHES
+from openswe.baby_sit import handle_ci_webhook, watch_key
 from openswe.dashboard.settings_cache import cached_settings
 from openswe.dispatch import channel_of
 from openswe.expedited_review.reviews import REVIEW_BODY_PREFIX
@@ -431,6 +432,7 @@ async def _dispatch_first_review_from_pr_payload(payload: dict[str, Any], *, sou
                             pr_number,
                         )
                         return
+                    thread_id = await succession.succeed(thread_id)
                     if review_id := await assessment.approve(reviewer_thread_id=thread_id):
                         await common.set_reviewer_thread_metadata(
                             thread_id, extra={"review_assessment_id": review_id}
@@ -925,6 +927,9 @@ async def _process_github_head_update(
             )
             return
         initial_head = metadata.get("head_sha")
+        # A newer push may have moved this review to a successor since the first
+        # read, so the freshness check reads the thread this delivery writes to.
+        thread_id = await succession.succeed(thread_id)
         latest_metadata = await common.get_thread_metadata_safe(thread_id)
         latest_head = latest_metadata.get("head_sha") if isinstance(latest_metadata, dict) else None
         latest_reviewed = (
@@ -1946,9 +1951,13 @@ async def untagged_agent_pr_thread_id(payload: dict[str, Any], event_type: str) 
         return None
     if event_type == "issue_comment" and target.pull_request is None:
         return None
-    pull_request = await PullRequest.get(
-        event.repository.owner.login, event.repository.name, target.number
-    )
+    owner, repo = event.repository.owner.login, event.repository.name
+    watch = await BABY_SIT_WATCHES.get(watch_key(owner, repo, target.number))
+    if watch is not None and watch.handles_comments():
+        pr_author = _PrAuthorEvent.author_of(payload)
+        if not pr_author or event.sender.login.lower() != pr_author.lower():
+            return None
+    pull_request = await PullRequest.get(owner, repo, target.number)
     return pull_request.agent_thread_id if pull_request is not None else None
 
 

@@ -9,7 +9,7 @@ and replayed once a parent span exists.
 import logging
 import time
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -45,8 +45,11 @@ _CURRENT: ContextVar[tuple[str, str] | None] = ContextVar("startup_phase", defau
 @contextmanager
 def apm_span(name: str, tags: dict[str, Any]) -> Iterator[None]:
     """Open a Datadog APM span (a no-op without ddtrace), timing it into any
-    ``RequestTimings`` being logged, since traces are sampled and logs are not."""
-    span: AbstractContextManager[object] = nullcontext()
+    ``RequestTimings`` being logged, since traces are sampled and logs are not.
+
+    ``tags`` is read again as the block ends, so the block can add what it learns.
+    """
+    traced = None
     try:
         from ddtrace.trace import tracer  # pyright: ignore[reportMissingImports]
     except ImportError:
@@ -59,11 +62,17 @@ def apm_span(name: str, tags: dict[str, Any]) -> Iterator[None]:
         for key, value in tags.items():
             if value is not None:
                 traced.set_tag(key, value)
-        span = traced
+    opened = len(tags)
     start = time.perf_counter()
     try:
-        with span:
-            yield
+        with traced if traced is not None else nullcontext():
+            try:
+                yield
+            finally:
+                if traced is not None and len(tags) > opened:
+                    for key, value in list(tags.items())[opened:]:
+                        if value is not None:
+                            traced.set_tag(key, value)
     finally:
         RequestTimings.record(name, (time.perf_counter() - start) * 1000)
 
@@ -97,10 +106,17 @@ def _close(phase: _Phase | None, error: BaseException | None) -> None:
 
 
 @asynccontextmanager
-async def aphase(thread_id: str | None, name: str, **metadata: Any) -> AsyncIterator[None]:
-    """Time a startup step for later replay into the trace."""
+async def aphase(
+    thread_id: str | None, name: str, **metadata: Any
+) -> AsyncIterator[dict[str, Any]]:
+    """Time a startup step for later replay into the trace.
+
+    The block is handed a dict: what it puts there (where its time went, what it found)
+    is recorded with the step as it ends, beside the ``metadata`` it opened with.
+    """
+    learned: dict[str, Any] = {}
     if not thread_id:
-        yield
+        yield learned
         return
     phase = _open(thread_id, name, metadata)
     token = _CURRENT.set((thread_id, name))
@@ -109,7 +125,14 @@ async def aphase(thread_id: str | None, name: str, **metadata: Any) -> AsyncIter
             f"startup.{key}": value for key, value in {"thread_id": thread_id, **metadata}.items()
         }
         with apm_span(f"agent.startup.{name}", tags):
-            yield
+            try:
+                yield learned
+            finally:
+                found = {key: value for key, value in learned.items() if value is not None}
+                # Added after the opening tags, which is how the span tells them apart.
+                tags.update({f"startup.{key}": value for key, value in found.items()})
+                if phase is not None:
+                    phase.metadata.update(found)
     except BaseException as exc:
         _close(phase, exc)
         raise

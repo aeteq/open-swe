@@ -234,6 +234,12 @@ const keyboardShortcuts = new KeyboardShortcuts(
   path.join(app.getPath("userData"), "keyboard-shortcuts.json"),
   desktopTabs.enabled,
 );
+const closeConfirmation = new CloseConfirmation(
+  app,
+  dialog,
+  appRuntime.name,
+  path.join(app.getPath("userData"), "confirm-quit.json"),
+);
 
 let shortcutCapture: {
   contents: Electron.WebContents;
@@ -605,6 +611,14 @@ function configureDesktopIpc() {
   ipcMain.handle("desktop:set-tabs-preference", (event, enabled: unknown) => {
     appTabIpc.requireTab(event, true);
     desktopTabs.set(enabled);
+  });
+  ipcMain.handle("desktop:get-confirm-quit", (event) => {
+    appTabIpc.requireTab(event);
+    return closeConfirmation.confirmQuit;
+  });
+  ipcMain.handle("desktop:set-confirm-quit", (event, enabled: unknown) => {
+    appTabIpc.requireTab(event, true);
+    closeConfirmation.setConfirmQuit(enabled);
   });
   ipcMain.handle("desktop:get-keyboard-shortcuts", (event) => {
     appTabIpc.requireTab(event);
@@ -1112,24 +1126,21 @@ function environmentMenuItem() {
 class DesktopIcon {
   static readonly holidayExpiresAt = Date.parse("2027-01-01T00:00:00-05:00");
 
+  static resourcePath(name: string, source = `../resources/${name}`) {
+    return app.isPackaged
+      ? path.join(process.resourcesPath, name)
+      : path.resolve(__dirname, source);
+  }
+
   static path(holiday = Date.now() < DesktopIcon.holidayExpiresAt) {
-    if (app.isPackaged) {
-      return path.join(
-        process.resourcesPath,
-        holiday ? "holiday-icon.png" : "icon.png",
-      );
-    }
-    return path.resolve(
-      __dirname,
-      holiday
-        ? "../resources/holiday-icon.png"
-        : "../../ui/public/logo-mark.png",
-    );
+    return holiday
+      ? DesktopIcon.resourcePath("holiday-icon.png")
+      : DesktopIcon.resourcePath("icon.png", "../../ui/public/logo-mark.png");
   }
 
   static applyHolidayIcon() {
     if (Date.now() >= DesktopIcon.holidayExpiresAt) return;
-    app.dock?.setIcon(DesktopIcon.path(true));
+    app.dock?.setIcon(DesktopIcon.resourcePath("holiday-dock-icon.png"));
 
     let timer: ReturnType<typeof setTimeout>;
     const refresh = () => {
@@ -1378,8 +1389,6 @@ async function loadApp(tab: Tab, url = APP_URL) {
   }
 }
 
-const closeConfirmation = new CloseConfirmation(app, dialog, appRuntime.name);
-
 function createMenu() {
   const backendSettingsItem = {
     label: "Backend URL…",
@@ -1464,7 +1473,17 @@ function createMenu() {
                   ),
               },
             ]
-          : [keyboardShortcuts.role("quit", "quit")]),
+          : [
+              {
+                label: `Quit ${app.name}`,
+                accelerator: keyboardShortcuts.accelerators("quit")[0],
+                click: () =>
+                  void closeConfirmation.request(
+                    "quit",
+                    BaseWindow.getFocusedWindow(),
+                  ),
+              },
+            ]),
       ],
     },
     {
@@ -2470,6 +2489,14 @@ app.on("continue-activity", (event, type, _userInfo, details) => {
   if (type !== "NSUserActivityTypeBrowsingWeb" || !details.webpageURL) return;
   event.preventDefault();
   desktopLinks.receive(details.webpageURL);
+});
+
+// A link another program hands to the app by name (`open -b <bundle id> <url>`
+// on macOS), such as a terminal client opening the thread it is showing. It is
+// held to the same rules as a Universal Link.
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  desktopLinks.receive(url);
 });
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();

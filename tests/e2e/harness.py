@@ -80,7 +80,7 @@ _SLACK_USERS["W123BOB"] = _SLACK_USERS["U_BOB"]
 _SLACK_USERS["W123ALICE"] = _SLACK_USERS["U_ALICE"]
 
 from langgraph_sdk import get_client  # noqa: E402
-from langgraph_sdk.errors import NotFoundError  # noqa: E402
+from langgraph_sdk.errors import ConflictError, NotFoundError  # noqa: E402
 
 from openswe.api.app import app  # noqa: E402
 from openswe.dashboard.oauth import COOKIE_NAME, issue_session  # noqa: E402
@@ -173,7 +173,16 @@ async def _cancel_inflight_runs() -> None:
         try:
             for status in ("pending", "running"):
                 for run in await client.runs.list(thread_id, status=status, limit=100):
-                    await client.runs.cancel(thread_id, run["run_id"], wait=True)
+                    # Not cancel(wait=True), which a sandbox deployment refuses: cancel, then
+                    # wait for the run to end.
+                    try:
+                        await client.runs.cancel(thread_id, run["run_id"])
+                    except ConflictError:
+                        logger.info(
+                            "Run ended before the reset cancelled it",
+                            extra={"run_id": run["run_id"]},
+                        )
+                    await client.runs.join(thread_id, run["run_id"])
         except NotFoundError:
             # Deleted since the search, so nothing of it is left running. Raising
             # here aborted the reset before it cleared the durable PR state.
@@ -958,6 +967,20 @@ async def control_login(request: Request) -> JSONResponse:
     return resp
 
 
+@app.post("/control/robin-session")
+async def control_robin_session(request: Request) -> JSONResponse:
+    """Mint the Robin session ``robin login`` would store for a test user, so a spec
+    can run the ``robin`` CLI as that person."""
+    from openswe.dashboard.oauth import issue_session
+
+    form = await request.json()
+    login = str(form.get("login", "dev-user"))
+    email = str(form.get("email", "dev@example.com"))
+    user = await _signed_in(login, email)
+    session = issue_session(login=login, email=email, avatar_url=None, user_id=str(user.id))
+    return JSONResponse({"session": session})
+
+
 @app.post("/control/langsmith")
 async def control_langsmith(request: Request) -> JSONResponse:
     """Authenticate LangSmith credentials against another LangSmith, such as the one
@@ -1144,12 +1167,21 @@ for _i, _route in enumerate(app.router.routes):
 
 oauth_providers = OAuthProviders(BASE_URL)
 oauth_providers.install(app)
-os.environ["LANGSMITH_CONNECTION_URL"] = oauth_providers.issuer
-os.environ["LANGSMITH_OAUTH_CLIENT_ID"] = "e2e-langsmith"
-os.environ["LANGSMITH_OAUTH_CLIENT_SECRET"] = "e2e-langsmith-secret"
 os.environ["LANGSMITH_DESKTOP_OAUTH_CLIENT_ID"] = OAuthProviders.DESKTOP_CLIENT_ID
-os.environ["LANGSMITH_ENDPOINT"] = oauth_providers.issuer
-os.environ["LANGSMITH_API_KEY"] = "e2e-deployment-key"
+if real_langsmith := os.environ.get("E2E_LANGSMITH_ISSUER"):
+    # A real LangSmith (smith-frontend/robin-e2e/langsmith/), where the job registered
+    # Robin's application and key: people sign in, and keep managed tools, there.
+    os.environ["LANGSMITH_CONNECTION_URL"] = real_langsmith
+    os.environ["LANGSMITH_OAUTH_CLIENT_ID"] = os.environ["E2E_LANGSMITH_OAUTH_CLIENT_ID"]
+    os.environ["LANGSMITH_OAUTH_CLIENT_SECRET"] = os.environ["E2E_LANGSMITH_OAUTH_CLIENT_SECRET"]
+    os.environ["LANGSMITH_ENDPOINT"] = os.environ["E2E_LANGSMITH_API_URL"]
+    os.environ["LANGSMITH_API_KEY"] = os.environ["E2E_LANGSMITH_API_KEY"]
+else:
+    os.environ["LANGSMITH_CONNECTION_URL"] = oauth_providers.issuer
+    os.environ["LANGSMITH_OAUTH_CLIENT_ID"] = "e2e-langsmith"
+    os.environ["LANGSMITH_OAUTH_CLIENT_SECRET"] = "e2e-langsmith-secret"
+    os.environ["LANGSMITH_ENDPOINT"] = oauth_providers.issuer
+    os.environ["LANGSMITH_API_KEY"] = "e2e-deployment-key"
 os.environ["TOKEN_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
 
 if os.environ.get("E2E_OAUTH"):
@@ -1171,7 +1203,7 @@ async def control_account_recovery_thread() -> JSONResponse:
     user = await _signed_in(login, email)
     thread = await index.create(
         str(uuid.uuid4()),
-        runtime="local",
+        runtime="mda",
         metadata={
             "title": "Account recovery history",
             "owner_login": login,

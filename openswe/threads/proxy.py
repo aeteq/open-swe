@@ -363,7 +363,7 @@ class ThreadSend:
             sent = await self._follow_up(
                 message,
                 metadata,
-                enqueue=self.request.multitask_strategy == "enqueue",
+                steer=self.request.asks_to_steer,
                 offloading=offloading,
             )
             mentions.dispatch()
@@ -431,14 +431,16 @@ class ThreadSend:
             recent_ids = ThreadHistory.with_message_id(metadata, built.message_id)
 
             def _post_run_metadata(started_run_id: str) -> Mapping[str, JsonValue]:
+                now_ms = _now_ms()
                 return {
                     "latest_run_id": started_run_id,
+                    "latest_run_started_at_ms": now_ms,
                     # Later runs inherit the send's run metadata; its timing is this run's.
                     DashboardRunTimeline.STARTED_RUNS_KEY: DashboardRunTimeline.started(
                         metadata, received_at_ms=self.received_at_ms, run_id=started_run_id
                     ),
                     "latest_run_status": "pending",
-                    "updated_at_ms": _now_ms(),
+                    "updated_at_ms": now_ms,
                     **(
                         {ThreadHistory.RECENT_IDS_KEY: recent_ids} if recent_ids is not None else {}
                     ),
@@ -554,12 +556,12 @@ class ThreadSend:
         message: dict[str, JsonValue],
         metadata: dict[str, JsonValue],
         *,
-        enqueue: bool,
+        steer: bool,
         offloading: bool,
     ) -> SentRun:
         """Queue a message sent while a run is live as a run of its own behind it.
 
-        Unless its sender asked it to wait for the live run to end (``enqueue``), the
+        When its sender asked it to steer (:attr:`StartRequest.asks_to_steer`), the
         live run takes it into its next model call, or once it has answered: MDA's
         steering takes a queued run the same principal started. One it doesn't take,
         such as a teammate's on a channel's thread, runs next on its own.
@@ -571,7 +573,7 @@ class ThreadSend:
         if self.principal.machine:
             raise HTTPException(409, "thread is already running")
         # One the live run could never take waits for a run of its own.
-        takes = not enqueue and await self._live_run_takes(metadata)
+        takes = steer and await self._live_run_takes(metadata)
         built = await self._build(message, None, metadata, creating=False)
         built.follow_up = "steer" if takes else "wait"
         # Only its sender may withdraw it (``proxy_dashboard_thread_run_cancel``).
@@ -699,7 +701,7 @@ class ThreadSend:
         return await self._follow_up(
             self.request.as_command(relayed_from=self.relayed_from),
             dict(thread.metadata),
-            enqueue=self.request.multitask_strategy == "enqueue",
+            steer=self.request.asks_to_steer,
             offloading=False,
         )
 
@@ -744,23 +746,13 @@ async def proxy_dashboard_thread_history(
     if not any(payload.get(key) for key in ("before", "checkpoint", "metadata")):
         payload["limit"] = min(limit, _DISCOVERY_HISTORY_LIMIT)
     with phase(record, "history"):
-        if thread.runtime == "mda":
-            mda = RUNTIMES.mda_runtime_for(thread.metadata)
-            if channel_of(thread.metadata) is None:
-                # The channel created its threads there; the backend's own may need it.
-                await mda.ensure_remote_thread(thread_id)
-            async with mda.read_http as client:
-                # MDA's read pool never times a read out, so this one gives up as the loopback did.
-                response = await client.post(
-                    f"/threads/{thread_id}/history", json=payload, timeout=_PROXY_REQUEST_TIMEOUT
-                )
-        else:
-            url = f"{langgraph_url().rstrip('/')}/threads/{thread_id}/history"
-            headers = langgraph_proxy_headers(content_type=content_type)
-            async with httpx2.AsyncClient(
-                transport=pooled_transport(), timeout=_PROXY_REQUEST_TIMEOUT
-            ) as client:
-                response = await client.post(url, json=payload, headers=headers)
+        mda = RUNTIMES.mda_runtime_for(thread.metadata)
+        if channel_of(thread.metadata) is None:
+            await mda.ensure_remote_thread(thread_id)
+        async with mda.read_http as client:
+            response = await client.post(
+                f"/threads/{thread_id}/history", json=payload, timeout=_PROXY_REQUEST_TIMEOUT
+            )
     media_type = response.headers.get("content-type")
     return response.status_code, response.content, media_type
 

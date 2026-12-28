@@ -59,7 +59,6 @@ from rt.sandbox_use import TOOL_RESULT_INLINE_CHARS
 from rt.search_tools import McpToolsPendingError, RunToolSearch, resolve_tool, run_tool_index
 from rt.slack_move import MOVE_TOOL, SlackMoveMiddleware
 from rt.tools import backend_tool, operation_tool, run_id
-from rt.tracing import MIDDLEWARE_TRACE_POLICY
 from rt.turn_order import TurnOrder
 
 logger = logging.getLogger(__name__)
@@ -95,7 +94,6 @@ _LISTED_BRIEFLY: Final = frozenset(
         "bind_repository",
         "bind_slack_channel",
         "bind_slack_channel_prefix",
-        "configure_execution_defaults",
         "create_automation",
         "create_project",
         "delete_automation",
@@ -111,13 +109,8 @@ _LISTED_BRIEFLY: Final = frozenset(
         "list_projects",
         "list_slack_bots",
         "listen_events",
-        "manage_feature_flags",
         "manage_model_defaults",
-        "manage_review_approval_mode",
         "manage_review_apps",
-        "manage_review_repos",
-        "manage_review_shadow",
-        "manage_sandbox_github_budget",
         "merge_expedited_pr",
         "output_iframe",
         "patch_settings",
@@ -126,7 +119,6 @@ _LISTED_BRIEFLY: Final = frozenset(
         "propose_review_comment",
         "publish_app",
         "publish_execution_image",
-        "read_execution_defaults",
         "read_execution_image",
         "read_settings",
         "read_usage",
@@ -136,7 +128,6 @@ _LISTED_BRIEFLY: Final = frozenset(
         "remove_slack_bot",
         "reorder_sidebar_threads",
         "reorder_thread_pins",
-        "report_platform_issue",
         "request_human_review",
         "request_pr_review",
         "request_rollout_check",
@@ -466,8 +457,6 @@ class RunToolsMiddleware(AgentMiddleware):
     the catalog leaves out.
     """
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(
         self,
         toolsets: RunToolsets,
@@ -665,8 +654,6 @@ class RunToolsMiddleware(AgentMiddleware):
 class RunSubagentMiddleware(AgentMiddleware):
     """Give subagent ``name`` the system prompt and model the run's catalog gives it."""
 
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
     def __init__(self, toolsets: RunToolsets, name: str) -> None:
         self._toolsets = toolsets
         self._name = name
@@ -724,8 +711,6 @@ class RunCodeInterpreter(CodeInterpreterMiddleware):
     prompt: they differ from person to person and from run to run, and a changed system
     prompt misses the provider's cache for everything after it.
     """
-
-    trace_policy = MIDDLEWARE_TRACE_POLICY
 
     def __init__(
         self,
@@ -922,8 +907,6 @@ class RunCodeInterpreter(CodeInterpreterMiddleware):
 
 class RunModelCallLimit(ModelCallLimitMiddleware):
     """End a run at its catalog's limit on model calls, or at ``default`` for a catalog without one."""
-
-    trace_policy = MIDDLEWARE_TRACE_POLICY
 
     def __init__(self, backend: OpenSweBackend, default: int) -> None:
         self._run_backend = backend

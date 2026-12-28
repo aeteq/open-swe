@@ -10,6 +10,7 @@ import functools
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from types import CodeType
 from typing import Annotated, cast, get_args, get_origin, get_type_hints
 
 from langchain.tools import ToolRuntime
@@ -37,7 +38,8 @@ from openswe.bridge.local_access_policy import LocalReviews
 from openswe.middleware.client_tools import ClientToolsMiddleware
 from openswe.sandboxes.tool_runtime import tool_parameters
 
-_json = TypeAdapter(JsonValue)
+# A tool message's content: text, or a list of content blocks.
+_content = TypeAdapter(str | list[JsonValue])
 
 
 def _marker[T](annotation: object, kind: type[T]) -> T | type[T] | None:
@@ -65,9 +67,21 @@ class Injections:
     # The argument that takes the tool runtime, if any.
     runtime: str | None = None
 
+    @staticmethod
+    def _function(tool: BaseTool) -> Callable[..., object] | None:
+        return getattr(tool, "coroutine", None) or getattr(tool, "func", None)
+
+    @classmethod
+    def code(cls, tool: BaseTool) -> CodeType | None:
+        """The compiled code of the function whose signature ``of`` reads, if it has any:
+        tools built by one definition share it, and with it their arguments' names and
+        the annotations as written."""
+        code = getattr(cls._function(tool), "__code__", None)
+        return code if isinstance(code, CodeType) else None
+
     @classmethod
     def of(cls, tool: BaseTool) -> Injections:
-        function = getattr(tool, "coroutine", None) or getattr(tool, "func", None)
+        function = cls._function(tool)
         if function is None:
             return cls({})
         # Every run's start reads every tool's, and resolving type hints is slow enough
@@ -201,7 +215,7 @@ class Operation:
         self.tool = tool
         self.request = request
 
-    def _rejection(self, tool: BaseTool) -> str | None:
+    def rejection(self, tool: BaseTool) -> str | None:
         """Why the call's arguments don't fit ``tool``'s schema, naming what it accepts instead."""
         schema = tool_parameters(tool)
         additional = schema.get("additionalProperties")
@@ -242,7 +256,7 @@ class Operation:
         if not isinstance(message, ToolMessage):
             raise TypeError("An operation answered with no result")
         return OperationResult(
-            content=_json.validate_python(message.content),
+            content=_content.validate_python(message.content),
             status=message.status,
             artifact=jsonable(message.artifact),
             message_id=message.id,
@@ -268,7 +282,7 @@ class Operation:
             return OperationResult(
                 content=f"{request.name} is not one of this run's operations", status="error"
             )
-        if rejection := self._rejection(tool):
+        if rejection := self.rejection(tool):
             return OperationResult(content=rejection, status="error")
         if client is not None and (
             pending := await client.pending_result(

@@ -19,7 +19,7 @@ def _configurable() -> tuple[RunConfig, Mapping[str, Any]]:
     return RunConfig.from_config(config), config if isinstance(config, Mapping) else {}
 
 
-def _source_context(cfg: RunConfig) -> SourceContext:
+def source_context_for(cfg: RunConfig) -> SourceContext:
     dumped = cfg.dump()
     return SourceContext.parse(
         {
@@ -124,7 +124,7 @@ async def manage_baby_sit(
             installation_id=installation_id,
             thread_id=thread_id,
             run_config=cfg.wake_config(thread_id, source_installation_id),
-            source_context=_source_context(cfg),
+            source_context=source_context_for(cfg),
         )
     except Exception as exc:
         return {"success": False, "error": f"Could not start baby-sit watch: {exc}"}

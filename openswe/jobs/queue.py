@@ -9,6 +9,7 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Final, Self
@@ -95,7 +96,25 @@ class Job(BaseModel):
                 segments.append(segment)
             fields[index] = ",".join(segments)
         local = moment.astimezone(ZoneInfo(self.timezone))
-        return croniter(" ".join(fields), local).get_next(datetime).astimezone(UTC)
+        return (
+            croniter(self._preserve_day_wildcards(fields), local).get_next(datetime).astimezone(UTC)
+        )
+
+    @staticmethod
+    def _preserve_day_wildcards(fields: list[str]) -> str:
+        """Keep croniter 7's full-day-range behavior alongside wildcard steps."""
+        expression = " ".join(fields)
+        if len(fields) < 5:
+            return expression
+        month_day, week_day = fields[2], fields[4]
+        if "*" in (month_day, week_day) or not ("*" in month_day or "*" in week_day):
+            return expression
+        expanded, nth_weekdays = croniter.expand(expression)
+        if "*" in week_day and expanded[2] == list(range(1, 32)):
+            fields[2] = "*"
+        if "*" in month_day and not nth_weekdays and expanded[4] == list(range(7)):
+            fields[4] = "*"
+        return " ".join(fields)
 
     async def hold(self) -> Hold:
         """Renew this run's claim, unless the job was replaced or cancelled meanwhile."""
@@ -173,9 +192,9 @@ class Job(BaseModel):
                 },
             )
 
-    async def finish(self) -> None:
+    async def finish(self, *, conn: AsyncConnection | None = None) -> None:
         """Finish a live one-shot claim, or move a cron job to its next fire time."""
-        async with transaction() as conn:
+        async with transaction() if conn is None else nullcontext(conn) as conn:
             # A job queued again while this ran holds no claim of this run's, and stays.
             if self.cron is None:
                 # Made due again while it ran (``coalesce``): run once more instead.
@@ -218,10 +237,12 @@ class Job(BaseModel):
                 {"id": self.id, "token": self.claim_token},
             )
 
-    async def retry_later(self) -> None:
+    async def retry_later(
+        self, *, minimum_delay: timedelta = timedelta(), conn: AsyncConnection | None = None
+    ) -> None:
         """After a failure: back off a one-shot job, or skip a cron job to its next fire time."""
         if self.cron is not None:
-            await self.finish()
+            await self.finish(conn=conn)
             return
         attempts = self.attempts + 1
         if attempts >= MAX_ATTEMPTS:
@@ -229,10 +250,10 @@ class Job(BaseModel):
                 "Job gave up after repeated failures",
                 extra={"job_id": str(self.id), "job_kind": self.kind, "attempts": attempts},
             )
-            await self.finish()
+            await self.finish(conn=conn)
             return
-        delay = min(_RETRY_BASE * 2 ** (attempts - 1), _RETRY_CAP)
-        async with transaction() as conn:
+        delay = max(minimum_delay, min(_RETRY_BASE * 2 ** (attempts - 1), _RETRY_CAP))
+        async with transaction() if conn is None else nullcontext(conn) as conn:
             await conn.execute(
                 text(
                     "UPDATE job SET due_at = clock_timestamp() + CAST(:delay AS interval), "
@@ -397,8 +418,8 @@ async def find(metadata: Mapping[str, JsonValue], *, limit: int = 100) -> list[J
         return [Job.from_row(row) for row in rows]
 
 
-async def get(key: str) -> Job | None:
-    async with transaction() as conn:
+async def get(key: str, *, conn: AsyncConnection | None = None) -> Job | None:
+    async with transaction() if conn is None else nullcontext(conn) as conn:
         row = (
             (await conn.execute(text(f"SELECT {_COLUMNS} FROM job WHERE key = :key"), {"key": key}))
             .mappings()

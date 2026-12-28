@@ -16,6 +16,7 @@ class ModelOption(TypedDict):
     supports_images: bool
     context_window: int
     can_be_default: NotRequired[bool]
+    can_be_personal_default: NotRequired[bool]
     can_be_routed: NotRequired[bool]
     hidden: NotRequired[bool]
 
@@ -23,6 +24,22 @@ class ModelOption(TypedDict):
 NEON_MODEL_ID: Final[str] = "google_genai:gemini-4-neon"
 
 _ALL_MODELS: list[ModelOption] = [
+    {
+        "id": "anthropic:claude-opus-5-6",
+        "label": "Opus 5.6",
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_effort": "high",
+        "supports_images": True,
+        "context_window": 1_000_000,
+    },
+    {
+        "id": "anthropic:claude-sonnet-5-6",
+        "label": "Sonnet 5.6",
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_effort": "high",
+        "supports_images": True,
+        "context_window": 1_000_000,
+    },
     {
         "id": "anthropic:claude-opus-5-5",
         "label": "Opus 5.5",
@@ -107,6 +124,7 @@ _ALL_MODELS: list[ModelOption] = [
     },
     {
         "id": NEON_MODEL_ID,
+        "can_be_personal_default": True,
         "can_be_routed": True,
         "label": "Gemini 4 Neon",
         "efforts": ["low", "medium", "high", "xhigh"],

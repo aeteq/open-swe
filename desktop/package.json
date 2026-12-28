@@ -1,6 +1,6 @@
 {
   "name": "open-swe-desktop",
-  "version": "0.3.29",
+  "version": "0.3.30",
   "private": true,
   "description": "Experimental Robin desktop client",
   "main": "build/main.cjs",
@@ -62,6 +62,12 @@
     ],
     "mac": {
       "icon": "../mobile/assets/icon.icon",
+      "extraResources": [
+        {
+          "from": "resources/holiday-dock-icon.png",
+          "to": "holiday-dock-icon.png"
+        }
+      ],
       "category": "public.app-category.developer-tools",
       "artifactName": "Robin-${version}-${arch}-mac.${ext}",
       "hardenedRuntime": true,
@@ -99,7 +105,7 @@
   "homepage": "https://github.com/langchain-ai/open-swe",
   "devDependencies": {
     "@types/node": "26.6.3",
-    "electron": "44.9.1",
+    "electron": "44.13.3",
     "electron-builder": "26.15.3",
     "typescript": "7.0.2"
   },

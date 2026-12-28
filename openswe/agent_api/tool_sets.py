@@ -15,16 +15,18 @@ from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from functools import cached_property
+from time import perf_counter
 from typing import Final, Self, cast
 from uuid import UUID, uuid7
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from runtime_api.catalog import ToolSpec
 from runtime_api.tool_search import ToolIndex
-from sqlalchemy import ForeignKey, delete, func, select, update
-from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy import ForeignKey, Select, String, bindparam, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by, insert
 from sqlalchemy.orm import Mapped, mapped_column
 
+from openswe.agent_api.tool_set_build import ToolSetBuild
 from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.users.models import User
@@ -65,6 +67,31 @@ class KeptToolSet(Base):
         ForeignKey(User.id, ondelete="SET NULL"), default=None
     )
 
+    @classmethod
+    def listing(cls) -> Select[tuple[list[JsonValue]]]:
+        """One row for the set kept under ``digest``, with those of its tools that go by
+        one of ``names``, in the order the set keeps them."""
+        listed = (
+            func.jsonb_array_elements(cls.tools)
+            .table_valued("value", with_ordinality="position", name="listed")
+            .render_derived()
+        )
+        named = listed.c.value.op("->>")("name") == func.any(
+            bindparam("names", type_=ARRAY(String))
+        )
+        tools = (
+            select(
+                func.coalesce(
+                    func.jsonb_agg(aggregate_order_by(listed.c.value, listed.c.position)),
+                    func.jsonb_build_array(),
+                )
+            )
+            .where(named)
+            .correlate(cls)
+            .scalar_subquery()
+        )
+        return select(tools.label("tools")).where(cls.digest == bindparam("digest"))
+
 
 class _Digested(BaseModel):
     """What a digest is taken over."""
@@ -93,8 +120,16 @@ class ToolSet:
     def _canonical(self) -> bytes:
         return _Digested(tools=self.tools, excluded=self.excluded).model_dump_json().encode()
 
-    def _hash(self) -> str:
-        return hashlib.sha256(self._canonical()).hexdigest()
+    def _hash(self, build: ToolSetBuild | None = None) -> str:
+        start = perf_counter()
+        canonical = self._canonical()
+        serialized = perf_counter()
+        digest = hashlib.sha256(canonical).hexdigest()
+        if build is not None:
+            build.took("serialize", serialized - start)
+            build.took("hash", perf_counter() - serialized)
+            build.counted("serialized_bytes", len(canonical))
+        return digest
 
     @cached_property
     def _index(self) -> ToolIndex:
@@ -124,46 +159,58 @@ class ToolSet:
             return cached
         return self._remember_digest(key, self._hash())
 
-    async def keep(self) -> str:
+    async def keep(self, build: ToolSetBuild | None = None) -> str:
         """Keep this set, and return the digest a run's token names it by.
 
         Most runs start with a set already kept, which costs only marking it as still
-        in use; only a new set is sent to the database.
+        in use; only a new set is sent to the database. ``build`` takes what each step cost.
         """
-        key, cached = self._cached_digest()
-        digest = (
-            cached
-            if cached is not None
-            else self._remember_digest(key, await asyncio.to_thread(self._hash))
-        )
+        build = build if build is not None else ToolSetBuild()
+        with build.blocking(), build.step("digest_lookup"):
+            key, cached = self._cached_digest()
+        build.counted("digest_cached", int(cached is not None))
+        if cached is not None:
+            digest = cached
+        else:
+            # Longer than serializing and hashing took: the rest is the wait for a thread.
+            with build.step("hash_thread"):
+                digest = self._remember_digest(key, await asyncio.to_thread(self._hash, build))
 
         async def _persist() -> str:
             cls = KeptToolSet
-            async with postgres.transaction() as conn:
-                marked = await conn.execute(
-                    update(cls)
-                    .where(cls.digest == digest, cls.updated_at < func.now() - _MARKED_WITHIN)
-                    .values(updated_at=NOW)
-                )
-                kept = marked.rowcount > 0 or await conn.scalar(
-                    select(cls.id).where(cls.digest == digest)
-                )
-            if not kept:
-                dumped = await asyncio.to_thread(_specs.dump_python, self.tools, mode="json")
+            with build.step("mark"):
                 async with postgres.transaction() as conn:
-                    await conn.execute(
-                        insert(cls)
-                        .values(
-                            id=uuid7(),
-                            digest=digest,
-                            tools=dumped,
-                            excluded=self.excluded,
-                        )
-                        .on_conflict_do_nothing(index_elements=[cls.digest])
+                    marked = await conn.execute(
+                        update(cls)
+                        .where(cls.digest == digest, cls.updated_at < func.now() - _MARKED_WITHIN)
+                        .values(updated_at=NOW)
                     )
+                    kept = marked.rowcount > 0 or await conn.scalar(
+                        select(cls.id).where(cls.digest == digest)
+                    )
+            build.kept = "marked" if marked.rowcount > 0 else "found"
+            if not kept:
+                build.kept = "inserted"
+                with build.step("dump_thread"):
+                    dumped = await asyncio.to_thread(_specs.dump_python, self.tools, mode="json")
+                with build.step("insert"):
+                    async with postgres.transaction() as conn:
+                        await conn.execute(
+                            insert(cls)
+                            .values(
+                                id=uuid7(),
+                                digest=digest,
+                                tools=dumped,
+                                excluded=self.excluded,
+                            )
+                            .on_conflict_do_nothing(index_elements=[cls.digest])
+                        )
             return digest
 
-        return await ttl_cache.cached(f"tool-set-kept:{digest}", _LOCAL_KEPT_TTL_SECONDS, _persist)
+        with build.step("keep"):
+            return await ttl_cache.cached(
+                f"tool-set-kept:{digest}", _LOCAL_KEPT_TTL_SECONDS, _persist
+            )
 
     @classmethod
     def _from_stored(cls, tools: list[JsonValue], excluded: list[str]) -> Self:
@@ -194,6 +241,53 @@ class ToolSet:
             _read.popitem(last=False)
         return kept
 
+    @classmethod
+    def read_here(cls, digest: str) -> bool:
+        """Whether this process has read the set kept under ``digest``."""
+        return digest in _read
+
+    @classmethod
+    async def resolved(cls, digest: str, name: str) -> ToolSpec | None:
+        """The tool a run calls as ``name`` in the set kept under ``digest``, as ``resolve``
+        finds it, without reading the set for it.
+
+        A run's lookups land on whichever process answers, and most find one that has not
+        read the run's set; reading a megabyte of specs and indexing them for search to
+        return one would cost each of those lookups what a search costs once. PostgreSQL
+        picks the tool out of the kept set instead, and only that one is read.
+        """
+        read = _read.get(digest)
+        if read is not None:
+            _read.move_to_end(digest)
+            return read.resolve(name)
+        async with postgres.reads() as conn:
+            row = (await conn.execute(_RESOLVED, {"digest": digest, "name": name})).one_or_none()
+        if row is None:
+            raise ToolSetNotKeptError(digest)
+        return None if row.tool is None else ToolSpec.model_validate(row.tool)
+
+    @classmethod
+    async def listed(cls, digest: str, names: Sequence[str]) -> list[ToolSpec]:
+        """The tools by ``names`` in the set kept under ``digest``, as ``specs`` answers
+        them, without reading the set for them.
+
+        A run reads the specs its catalog names as it starts, from whichever process
+        answers, and most have not read the run's set: every integration's tools come to
+        megabytes to read, validate and index for search, where the catalog names about a
+        tenth of them. PostgreSQL picks those out of the kept set instead.
+        """
+        read = _read.get(digest)
+        if read is not None:
+            _read.move_to_end(digest)
+            return read.specs(names)
+        async with postgres.reads() as conn:
+            row = (
+                await conn.execute(_LISTED, {"digest": digest, "names": list(names)})
+            ).one_or_none()
+        if row is None:
+            raise ToolSetNotKeptError(digest)
+        return cls(_specs.validate_python(row.tools)).specs(names)
+
     def specs(self, names: Iterable[str]) -> list[ToolSpec]:
         """The tools by ``names``, as a run's catalog names them."""
         wanted = set(names)
@@ -210,6 +304,40 @@ class ToolSet:
 
 # The sets this process read, least recently used first.
 _read: OrderedDict[str, ToolSet] = OrderedDict()
+
+
+def _resolved() -> Select[tuple[JsonValue | None]]:
+    """One row for a kept set, with the tool ``ToolIndex.resolve`` finds by ``name`` or NULL.
+
+    As the index does: the first tool, in the order the set keeps them, that goes by the
+    name as its own or as its code name, among those the graph does not exclude.
+    """
+    cls = KeptToolSet
+    listed = (
+        func.jsonb_array_elements(cls.tools)
+        .table_valued("value", with_ordinality="position", name="listed")
+        .render_derived()
+    )
+    name = bindparam("name")
+    own = listed.c.value.op("->>")("name")
+    tool = (
+        select(listed.c.value)
+        .where(
+            or_(own == name, listed.c.value.op("->>")("code_name") == name),
+            ~func.jsonb_exists(cls.excluded, own),
+        )
+        .order_by(listed.c.position)
+        .limit(1)
+        .correlate(cls)
+        .scalar_subquery()
+    )
+    return select(tool.label("tool")).where(cls.digest == bindparam("digest"))
+
+
+_RESOLVED: Final = _resolved()
+
+
+_LISTED: Final = KeptToolSet.listing()
 
 
 async def purge_tool_sets() -> int:

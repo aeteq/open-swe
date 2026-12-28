@@ -28,17 +28,9 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from functools import partial
-from typing import Final, cast
+from typing import Final, Literal
 from uuid import UUID
 
-from langchain.agents.middleware.types import (
-    AgentMiddleware,
-    AgentState,
-    ModelRequest,
-    ModelResponse,
-)
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -46,7 +38,9 @@ from langchain_core.messages import (
     messages_from_dict,
 )
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.runtime import Runtime
+from langsmith.run_helpers import get_current_run_tree
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from runtime_api.catalog import JOINED_TASK_CONTEXT
 from runtime_api.endpoint import Handlers
@@ -114,7 +108,12 @@ from runtime_api.slack import (
     SlackMoveRequest,
     SlackMoveResult,
 )
-from runtime_api.team_review import TEAM_REVIEW_ASSIGNMENTS, TeamReviewAssignments
+from runtime_api.team_review import (
+    TEAM_REVIEW_ASSIGNMENTS,
+    TEAM_REVIEW_PUBLICATION,
+    TeamReviewAssignments,
+    TeamReviewPublication,
+)
 from runtime_api.tool_search import (
     LATE_TOOLS,
     RESOLVE,
@@ -162,7 +161,6 @@ from openswe.execution import ExecutionProfile
 from openswe.mcp.runtime import MCPTools
 from openswe.middleware.notify_step_limit import notify_step_limit
 from openswe.middleware.plugin_chat import PluginChatTools
-from openswe.middleware.record_run_usage import RecordRunUsageMiddleware
 from openswe.middleware.settle_review_check import settle_review_check
 from openswe.middleware.stale_execution import StaleExecutionReporter
 from openswe.middleware.task_coordination import TaskCoordinationMiddleware
@@ -174,7 +172,7 @@ from openswe.sandboxes.errors import SandboxUnreachableError
 from openswe.sandboxes.lifecycle import take_stale_boot
 from openswe.sandboxes.tool_runtime import ToolSurface
 from openswe.schedules.delivery_outcomes import AutomationRunDelivery
-from openswe.server import AgentMcpCatalog, code_name
+from openswe.server import AgentMcpCatalog, code_name, integration_tools
 from openswe.slack.blocks import block_payload, section
 from openswe.slack.channel_moves import prepare_channel_move, record_channel_move
 from openswe.slack.human_first import SlackHumanFirst
@@ -190,16 +188,19 @@ from openswe.threads.subagents import ThreadSubagents
 from openswe.trace_metadata import RunOrigin
 from openswe.users.models import User
 from openswe.utils.model_usage_metrics import ModelUsageMetrics
+from openswe.utils.startup_trace import apm_span
 from openswe.utils.thread_reads import shared_thread_reads
 
 logger = logging.getLogger(__name__)
 
-_MODEL_OBSERVERS: Final = (RecordRunUsageMiddleware,)
 _json_object = TypeAdapter(dict[str, JsonValue])
 _json_list = TypeAdapter(list[JsonValue])
 # Operations that can make the run's thread a task's coordinator mid-run, after its catalog
 # was planned without the task: their answer hands the run the task's context.
 _JOINS_TASK: Final = frozenset({"manage_baby_sit"})
+# How a tool lookup was answered: from the set this process has read, by PostgreSQL picking
+# the one tool out of the kept set, or by waiting on MCP discovery that outlasted startup.
+type _LookupPath = Literal["memory", "picked", "late_mcp"]
 
 
 class _CarriedEvents(BaseModel):
@@ -215,44 +216,14 @@ def _carried_events(config: RunnableConfig) -> list[UUID]:
         return []
 
 
-def _observed_request(state: Mapping[str, object], runtime: Runtime) -> ModelRequest:
-    """The call MDA made, as the observers of its response read it."""
-    return ModelRequest(
-        model=FakeListChatModel(responses=[""]),
-        messages=as_list(state.get("messages")),
-        state=cast(AgentState, dict(state)),
-        runtime=runtime,
-        tools=[],
-        model_settings={},
-    )
-
-
-def _chain(
-    middleware: Sequence[AgentMiddleware],
-    terminal: Callable[[ModelRequest], Awaitable[ModelResponse]],
-) -> Callable[[ModelRequest], Awaitable[ModelResponse]]:
-    """``middleware`` around ``terminal``, the first outermost, as a graph composes them."""
-    handler = terminal
-    for m in reversed(middleware):
-        handler = partial(_wrap, m, handler)
-    return handler
-
-
-async def _wrap(
-    middleware: AgentMiddleware,
-    handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    request: ModelRequest,
-) -> ModelResponse:
-    result = await middleware.awrap_model_call(request, handler)
-    if isinstance(result, ModelResponse):
-        return result
-    if isinstance(result, AIMessage):
-        return ModelResponse(result=[result])
-    # An ExtendedModelResponse carries the response alongside a state command.
-    model_response = getattr(result, "model_response", None)
-    if isinstance(model_response, ModelResponse):
-        return model_response
-    raise TypeError(f"{type(middleware).__name__} returned no model response")
+def _tag_trace(metadata: Mapping[str, object]) -> None:
+    """Add ``metadata`` to the trace run this is called in, when there is one."""
+    try:
+        run_tree = get_current_run_tree()
+        if run_tree is not None:
+            run_tree.metadata.update(metadata)
+    except Exception:  # noqa: BLE001
+        logger.debug("Could not tag the trace", exc_info=True)
 
 
 class TokenRun:
@@ -352,14 +323,12 @@ class TokenRun:
         record: Callable[[dict[str, object], Runtime], Awaitable[T]],
         *,
         messages: Sequence[BaseMessage] = (),
-        **held: object,
     ) -> T:
         """``record`` the report as the run.
 
-        A report carries only what it is about: the ``messages`` it adds and the run
-        state (``held``) its recorders read.
+        A report carries only what it is about: the ``messages`` it adds.
         """
-        state: dict[str, object] = {**held, "messages": list(messages)}
+        state: dict[str, object] = {"messages": list(messages)}
 
         async def reported(runtime: Runtime) -> T:
             return await record(state, runtime)
@@ -370,22 +339,14 @@ class TokenRun:
         """Let usage see the response MDA's model gave."""
         response = messages_from_dict(request.response)
         self._log_model_switches(response)
-        observers = [m for m in self.kind.reporters if isinstance(m, _MODEL_OBSERVERS)]
-
-        async def respond(_request: ModelRequest) -> ModelResponse:
-            return ModelResponse(result=response)
-
-        async def observe(state: dict[str, object], runtime: Runtime) -> list[BaseMessage]:
-            observed = await _chain(observers, respond)(_observed_request(state, runtime))
-            return observed.result
-
         humans = messages_from_dict(request.humans)
-        await self._reporting(
-            "model_result",
-            observe,
-            messages=humans,
-            model_route=request.model_route,
-        )
+
+        async def tag(_runtime: Runtime) -> None:
+            # The only place a trace carries the route a call ran on.
+            if request.model_route:
+                _tag_trace({MODEL_ROUTE_KEY: request.model_route})
+
+        await in_graph_context({**self.config, "run_name": "model_result"}, tag)
         if request.mid_turn and request.run_id and self.kind.assistant_id == "agent":
             RunInterjections(self.run.thread_id, request.run_id).steered(humans)
         # Once recorded: a report that failed is delivered again.
@@ -543,6 +504,15 @@ class TokenRun:
 
         return await TeamReviewPlanner.plan(self.run.thread_id, RunConfig.from_config(self.config))
 
+    async def team_review_publication(self, request: TeamReviewPublication) -> Done:
+        if self.kind.assistant_id == "reviewer":
+            from openswe.review.team_publication import TeamPublication
+
+            await TeamPublication.enqueue(
+                self.run.thread_id, RunConfig.from_config(self.config), request
+            )
+        return Done()
+
     async def _asked_ahead(self, request: Prepare, prepared: Prepared) -> Prepared:
         """``prepared``, with the inbox read ``request`` asks for the run's first model call,
         asked once the turn is ready, as the run itself would ask next."""
@@ -666,6 +636,22 @@ class TokenRun:
         await self.activity.tool_executed(request, is_error=result.status == "error")
         return Done()
 
+    async def _listed_now(self, tool: BaseTool, request: RunOperation) -> BaseTool | None:
+        """``tool``, or the one of its name as its server lists it now when ``tool`` would
+        turn the call's arguments away.
+
+        This replica may have served ``tool`` from a listing older than the one the run was
+        shown its parameters from, which a parameter the server has added since is not in.
+        """
+        if Operation(tool, request).rejection(tool) is None:
+            return tool
+        try:
+            return (await integration_tools(self.config, current=True)).get(request.name)
+        except Exception:  # noqa: BLE001
+            # The call is turned away as it was going to be.
+            logger.warning("Listing MCP tools again for a refused call failed", exc_info=True)
+            return tool
+
     async def operation(self, request: RunOperation) -> OperationResult:
         """Do the work of one of the run's tools: its arguments in, its result out."""
         if not self.run.granted(request.name, request.grant):
@@ -691,6 +677,8 @@ class TokenRun:
                         status="error",
                     )
         tool = offered or await self.kind.tool(self.config, request.name)
+        if offered is None and tool is not None and MCPTools.target(tool) is not None:
+            tool = await self._listed_now(tool, request)
         # A warm replica may have listed a replacement server under the same name.
         # A cold replica may never have seen the one this run was offered.
         target = self.run.mcp_target(request.grant)
@@ -752,14 +740,21 @@ class TokenRun:
         self.kind.restore(state)
         return state
 
-    async def _tool_set(self) -> ToolSet:
-        if self.run.settings.tools is None:
+    @property
+    def _kept_tools(self) -> str:
+        """The digest the run's token names its tool set by."""
+        digest = self.run.settings.tools
+        if digest is None:
             raise ToolSetNotKeptError("This run started before the backend kept its tools")
-        return await ToolSet.kept(self.run.settings.tools)
+        return digest
+
+    async def _tool_set(self) -> ToolSet:
+        return await ToolSet.kept(self._kept_tools)
 
     async def tool_specs(self, request: ToolNames) -> ToolSpecs:
         """The specs of the tools the run's catalog names, with the run's grant of each."""
-        specs = (await self._tool_set()).specs(request.names)
+        # Only those are read: the whole set is not worth reading to return a tenth of it.
+        specs = await ToolSet.listed(self._kept_tools, request.names)
         return ToolSpecs(
             tools=[
                 tool.model_copy(update={"grant": self.run.grant(tool.name, tool.mcp_target)})
@@ -772,8 +767,7 @@ class TokenRun:
         and resolve itself; the grant of each it calls it still reads from here."""
         kept = await self._tool_set()
         # What the token names it by: digesting a set again would cost what it saves.
-        digest = cast(str, self.run.settings.tools)
-        return KeptTools(digest=digest, tools=kept.tools, excluded=kept.excluded)
+        return KeptTools(digest=self._kept_tools, tools=kept.tools, excluded=kept.excluded)
 
     async def _late_mcp(self, kept: ToolSet) -> MCPTools:
         turn = self.run.settings.agent
@@ -822,21 +816,36 @@ class TokenRun:
 
     async def resolve_tool(self, request: ToolLookup) -> ResolvedTool:
         """The tool the run calls as ``request.name``, with the run's grant of it."""
-        kept = await self._tool_set()
-        tool = kept.resolve(request.name)
+        from langgraph_api.logging import set_logging_context
+
+        # The three ways a lookup is answered cost milliseconds to seconds, and neither a
+        # trace nor the access line could tell them apart. The span is sampled, the line is not.
+        tags: dict[str, object] = {}
+        with apm_span("agent_api.resolve_tool", tags):
+            resolved, path = await self._resolved(request.name)
+            tags["resolve_tool.path"] = path
+            tags["resolve_tool.found"] = int(resolved.tool is not None)
+            set_logging_context({"resolve_tool_path": path})
+        return resolved
+
+    async def _resolved(self, name: str) -> tuple[ResolvedTool, _LookupPath]:
+        """What ``resolve_tool`` answers for ``name``, and how it was found."""
+        digest = self._kept_tools
+        path: _LookupPath = "memory" if ToolSet.read_here(digest) else "picked"
+        # Only the tool is read: the whole set is not worth reading to return one of it.
+        tool = await ToolSet.resolved(digest, name)
         turn = self.run.settings.agent
-        name = request.name
         mcp_name = name.startswith("mcp_") or (name.startswith("mcp") and name[3:4].isupper())
         if tool is None and turn and turn.mcp_pending and mcp_name:
-            tools = await self._late_mcp(kept)
+            path = "late_mcp"
+            tools = await self._late_mcp(await self._tool_set())
             tool = self._late_set(tools).resolve(name)
             if tool is None:
-                return ResolvedTool(pending=tools.pending)
+                return ResolvedTool(pending=tools.pending), path
         if tool is None:
-            return ResolvedTool()
-        return ResolvedTool(
-            tool=tool.model_copy(update={"grant": self.run.grant(tool.name, tool.mcp_target)})
-        )
+            return ResolvedTool(), path
+        granted = tool.model_copy(update={"grant": self.run.grant(tool.name, tool.mcp_target)})
+        return ResolvedTool(tool=granted), path
 
     async def check_shell(self, request: ShellCheck) -> ShellVerdict:
         """Whether the push and pull request guards let ``request``'s command run as it is."""
@@ -1063,6 +1072,7 @@ CALLS.serve(BROWSER, TokenRun.browser)
 CALLS.serve(SKILLS, TokenRun.skills)
 CALLS.serve(TOOL_SPECS, TokenRun.tool_specs)
 CALLS.serve(TEAM_REVIEW_ASSIGNMENTS, TokenRun.team_review_assignments)
+CALLS.serve(TEAM_REVIEW_PUBLICATION, TokenRun.team_review_publication)
 CALLS.serve(RESOLVE, TokenRun.resolve_tool)
 CALLS.serve(TOOL_SET, TokenRun.tool_set)
 CALLS.serve(LATE_TOOLS, TokenRun.late_tools)

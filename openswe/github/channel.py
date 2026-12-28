@@ -47,7 +47,7 @@ from runtime_api.github import (
 )
 
 from openswe import event_claims
-from openswe.baby_sit import handle_pull_request_webhook
+from openswe.baby_sit import handle_comment_webhook, handle_pull_request_webhook
 from openswe.dispatch import CHANNEL_METADATA_KEY, COMPLETION_WEBHOOK_URL, prepare_durable_run
 from openswe.github import webhook as service
 from openswe.github.app import INSTALLATIONS
@@ -225,11 +225,24 @@ async def _route_comment(act: ActOnGitHubDelivery) -> GitHubThreadRun | None:
     return channel.run
 
 
+async def _forget_access() -> None:
+    """Who is in the org or reaches what changed: forget everyone's repository listing
+    and everyone's pass of the thread tools' login gate."""
+    from openswe.tools.threads import forget_thread_read_passes
+
+    try:
+        await forget_thread_read_passes()
+    finally:
+        await forget_cached_repos()
+
+
 async def _forget_installations() -> None:
-    """An installation or its repositories changed: forget everyone's repository listing
+    """An installation or its repositories changed: forget what an access change does
     and which installation each repository is in."""
-    await forget_cached_repos()
-    await INSTALLATIONS.forget_all()
+    try:
+        await _forget_access()
+    finally:
+        await INSTALLATIONS.forget_all()
 
 
 def _tasks(
@@ -237,13 +250,18 @@ def _tasks(
 ) -> dict[GitHubWorkName, Callable[[], Awaitable[object]]]:
     payload = cast(_Payload, delivery.payload)
     event, delivery_id = delivery.event, delivery.delivery_id
+
+    async def auto_fix_comment() -> None:
+        if await _gated(payload, event):
+            await handle_comment_webhook(payload, event, delivery_id=delivery_id)
+
     return {
         "wake_merge_queue": lambda: wake_native_queue(
             payload, validation_completed=event == "workflow_run"
         ),
         # An access change leaves each repository in its installation.
         "forget_cached_repos": (
-            _forget_installations if event in INSTALLATION_EVENTS else forget_cached_repos
+            _forget_installations if event in INSTALLATION_EVENTS else _forget_access
         ),
         "track_pull_request_state": lambda: common.update_agent_thread_pr_state(payload),
         "track_pull_request_usage": lambda: common.update_agent_pr_usage_from_webhook(
@@ -261,6 +279,7 @@ def _tasks(
         "settle_human_reviews": lambda: service.settle_human_reviews(payload),
         "update_reviewer_watch": lambda: service.process_github_pr_close(payload),
         "update_baby_sit_watch": lambda: handle_pull_request_webhook(payload),
+        "auto_fix_comment": auto_fix_comment,
         "review_pull_request": lambda: _review_pull_request(payload),
         # The gate let the sender in as the delivery was routed (``GitHubDeliveryFacts.gated``).
         "walkthrough_pull_request": lambda: service.process_github_pr_walkthrough(payload),

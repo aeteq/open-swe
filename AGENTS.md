@@ -12,7 +12,8 @@ Before making any change, first till the soil: refactor the surrounding code so 
 Spend real effort here rather than bolting features onto whatever shape the code happens to be in.
 
 Every `agent`, `reviewer` and `review-scout` thread runs on Managed Deep Agents, as one graph, `open-swe`, from the project in `mda/`; the backend refuses to start without `MDA_RUNTIME_URL` and `REMOTE_RUNTIME_TOKEN_SECRET`.
-`openswe/threads/router.py` serves the Agent Server's thread API from the PostgreSQL thread index and sends those threads' runs there; every new thread is created there, and threads created before that are read-only (`openswe/graphs/read_only.py`).
+`openswe/threads/router.py` serves the Agent Server's thread API from the PostgreSQL thread index and sends those threads' runs there; only MDA threads are served; pre-MDA index records remain for successor routing.
+The Agent Server requires a graph registration, so it loads a non-executing placeholder.
 
 MDA owns the run: the model loop, checkpoints, the thread's sandbox, every tool call, and every hook and middleware around them.
 The backend is a set of stateless APIs MDA calls: typed endpoints at `/agent-api/{endpoint}` (`packages/runtime-api`, imported by both sides), each answered from the run token the router signs and the request alone, on whichever replica it lands.
@@ -78,8 +79,6 @@ The backend never runs middleware around a model call; the only middleware objec
 - User-initiated UI mutations are optimistic: update immediately, roll back on failure, show an error toast.
   Skip this only when an immediate update would be unsafe or misleading.
   Slack Block Kit counts: update the clicked message before slow GitHub or Slack calls.
-- The dashboard (`ui/`) builds with the React Compiler, which memoizes components, values and callbacks itself.
-  Write derived values and handlers as plain expressions; keep `useMemo`/`useCallback` only where a hook's dependency list needs a stable identity.
 - Create database migrations with `make migration m="Short description"`.
 - Delayed, retried or periodic background work goes through the job queue: `queue.schedule(kind, payload, due_at=..., key=...)` from `openswe/jobs/queue.py`, with its handler registered in `openswe/jobs/kinds.py`.
   A handler raises to retry with backoff.
@@ -149,6 +148,9 @@ Check that a change works on production data, not just on the fixtures you wrote
 Before changing how Robin reads or writes an external system (GitHub, Slack, LangSmith, a database), find out what it really answers in production, through its docs, production logs or traces, or a read with the same credentials Robin runs with, and build fixtures from that.
 Include the answers production actually gives: partial data, permission-limited fields, rate limits and missing resources, not only the complete happy path.
 Tell whoever asked what you could not check against production.
+
+Take staging's address from `docs/DEVELOPMENT.md` ("Pre-release testing") and ask for dev's; never take either from an old link or message.
+Each has a backend address and a separate pages address, and retired hosts no longer resolve.
 
 Tests are maintenance cost.
 Add one only when you can name a concrete regression existing coverage would miss.

@@ -667,6 +667,11 @@ ENV.var(
     "0 pings every checkout.",
     default="5",
 )
+ENV.var(
+    "POSTGRES_SLOW_CHECKOUT_MS",
+    "Log a PostgreSQL pool checkout at or above this duration in milliseconds; 0 disables.",
+    default="250",
+)
 ENV.var("ANALYTICS_POOL_SIZE", "PostgreSQL connection pool size per process.", default="5")
 ENV.var(
     "ANALYTICS_POOL_OVERFLOW", "PostgreSQL connections allowed beyond the pool size.", default="35"
@@ -808,10 +813,21 @@ ENV.var(
     default="200",
 )
 ENV.var(
+    "PROCESS_STATS_INTERVAL_SECONDS",
+    "Log the process's threads, tasks and memory every this many seconds; 0 disables.",
+    default="60",
+)
+ENV.var(
     "GC_FULL_COLLECTION_EVERY",
     "Middle-generation collections between full garbage collections (Python's own is 10); "
     "0 keeps Python's.",
     default="100",
+)
+ENV.var(
+    "GC_REFREEZE_AFTER_FULL_COLLECTION",
+    "Freeze what each full garbage collection leaves alive, so the next walks only what was "
+    "made since; cycles that die after being frozen are never freed.",
+    default="false",
 )
 ENV.var("DEBUG_TRACEMALLOC", "Start tracemalloc to attribute unclosed-session warnings.")
 ENV.var("DEBUG_TRACEMALLOC_FRAMES", "Frames tracemalloc records per allocation.", default="25")

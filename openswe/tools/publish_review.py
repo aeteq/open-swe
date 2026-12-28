@@ -78,6 +78,7 @@ from openswe.review.publish import (
 from openswe.review.reconcile import reconcile_findings_with_review_threads
 from openswe.review.reviews import PendingReview
 from openswe.review.shadow import ReviewShadow
+from openswe.review.team_publication import TeamPublication
 from openswe.review_apps.apps import ReviewAppResult, ReviewApps
 from openswe.run_config import RunConfig
 from openswe.slack.client import post_slack_thread_reply
@@ -660,14 +661,17 @@ async def _publish_review_async(
             head_sha=head_sha,
             findings=await list_findings_async(thread_id),
         )
-        await ApprovalWithdrawal(
+        withdrawal = ApprovalWithdrawal(
             owner=owner, repo=repo, number=pr_number, keep_head=keeps_verdict
-        ).attempt(token=token)
+        )
+        await withdrawal.attempt(token=token)
         if not keeps_verdict:
             await PullRequestApproval.record_auto_approval(owner, repo, pr_number, "")
-        await _withdraw_open_swe_change_requests(
-            owner=owner, repo=repo, pr_number=pr_number, token=token
-        )
+        # The withdrawal's read of the reviews spares listing them again when Robin has none.
+        if not withdrawal.found_no_change_requests:
+            await _withdraw_open_swe_change_requests(
+                owner=owner, repo=repo, pr_number=pr_number, token=token
+            )
         await clear_review_started_comment(thread_id=thread_id, owner=owner, repo=repo, token=token)
         conclusion, check_title, check_summary = review_check_conclusion(0)
         await settle_review_check_run(
@@ -687,6 +691,7 @@ async def _publish_review_async(
             "hidden_count": max(len(open_unpublished), 0),
             "resolved_thread_count": resolved_thread_count,
             "skipped_empty_re_review": True,
+            "reviewed_head_sha": head_sha,
         }
 
     approved = (
@@ -721,6 +726,11 @@ async def _publish_review_async(
     request_changes = bool(config_errors)
     # The pending review deleted to make way for this one, once one was.
     cleared_pending_review: int | None = None
+    team_review_marker = (
+        TeamPublication.marker(thread_id, reviewer_run_id)
+        if not apps_only and reviewer_run_id
+        else None
+    )
     # GitHub forbids approving or requesting changes on your own pull request; comment instead.
     for _ in range(2):
         review_body = render_review_body(
@@ -736,8 +746,8 @@ async def _publish_review_async(
             skills_unavailable=skills_unavailable,
             app_results=app_results,
             apps_only=apps_only,
+            team_review_marker=team_review_marker,
         )
-
         if approved and publication is not None:
             review_body = f"{review_body}\n\n{publication.publication_marker}"
         review_request: dict[str, Any] = {
@@ -860,6 +870,7 @@ async def _publish_review_async(
                 skills_unavailable=skills_unavailable,
                 app_results=app_results,
                 apps_only=apps_only,
+                team_review_marker=team_review_marker,
             )
             retry_response = await post_pull_request_review(
                 owner=owner,
@@ -929,14 +940,15 @@ async def _publish_review_async(
         review_id if approved and not unresolvable_findings and isinstance(review_id, int) else None
     )
     if not apps_only:
-        live_head = await ApprovalWithdrawal(
+        withdrawal = ApprovalWithdrawal(
             owner=owner,
             repo=repo,
             number=pr_number,
             keep_head=approval_id is not None or keeps_verdict,
             expected_base_sha=base_sha if approval_id is not None or self_approved else None,
             review_id=review_id if isinstance(review_id, int) else None,
-        ).attempt(token=token)
+        )
+        live_head = await withdrawal.attempt(token=token)
         await ApprovalWithdrawal.cancel_guard(publication_guard)
         if live_head != head_sha:
             approval_id = None
@@ -951,7 +963,8 @@ async def _publish_review_async(
             await PullRequestApproval.record_auto_approval(
                 owner, repo, pr_number, head_sha if kept else ""
             )
-        if not config_errors:
+        # The withdrawal's read of the reviews spares listing them again when Robin has none.
+        if not config_errors and not withdrawal.found_no_change_requests:
             await _withdraw_open_swe_change_requests(
                 owner=owner, repo=repo, pr_number=pr_number, token=token
             )
@@ -1128,6 +1141,7 @@ async def _publish_review_async(
         "success": True,
         "review_id": review_id,
         "surfaced_count": len(inline_comments),
+        "reviewed_head_sha": head_sha,
         "hidden_count": max(len(open_unpublished) - len(inline_comments), 0),
         "resolved_thread_count": resolved_thread_count,
     }

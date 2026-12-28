@@ -491,6 +491,7 @@ def render_review_body(
     skills_unavailable: bool = False,
     app_results: Sequence[ReviewAppResult] = (),
     apps_only: bool = False,
+    team_review_marker: str | None = None,
 ) -> str:
     """Compose the top-level review body."""
     out_of_diff_findings = out_of_diff_findings or []
@@ -508,6 +509,8 @@ def render_review_body(
     if apps_only and surfaced_count == 0 and not out_of_diff_findings:
         headline = "**Robin app review completed.**"
     parts = [headline]
+    if team_review_marker:
+        parts.append(f"<!-- robin-primary-findings:{surfaced_count} -->")
     if skills_unavailable:
         parts.append(
             "> [!WARNING]\n"
@@ -564,6 +567,8 @@ def render_review_body(
     if links:
         parts.append(" • ".join(links))
     parts.append(review_summary_marker(pr_number))
+    if team_review_marker:
+        parts.append(team_review_marker)
     return "\n\n".join(parts)
 
 

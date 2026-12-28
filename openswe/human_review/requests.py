@@ -308,6 +308,15 @@ class HumanReviewRequest(Base):
             return pr.author_user_id == user_id
         return bool(pr.author) and bool(login) and pr.author.lower() == login.lower()
 
+    def waits_on(self, viewer: User | None) -> bool:
+        """Whether this is a draft's card that only ``viewer``, its author, can still send."""
+        return (
+            viewer is not None
+            and self.state == "open"
+            and self.awaiting_ready
+            and self.is_author(viewer.id, viewer.github_login)
+        )
+
     @property
     def approvers(self) -> list[str]:
         """GitHub handles of the approvers, for display."""
@@ -891,7 +900,9 @@ class HumanReviewRequest(Base):
 
     @classmethod
     @asynccontextmanager
-    async def locked_post(cls, channel_id: str, message_ts: str) -> AsyncIterator[list[Self]]:
+    async def locked_post(
+        cls, channel_id: str, message_ts: str
+    ) -> AsyncIterator[tuple[AsyncSession, list[Self]]]:
         """Lock every PR watched on one Slack message in a stable order."""
         async with postgres.session() as session:
             rows = await session.scalars(
@@ -906,7 +917,7 @@ class HumanReviewRequest(Base):
             )
             requests = list(rows)
             before = {row.id: row.event_state() for row in requests}
-            yield requests
+            yield session, requests
             for row in requests:
                 if row.event_state() != before[row.id]:
                     await row.invalidate(session)

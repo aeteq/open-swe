@@ -48,6 +48,7 @@ from openswe.threads.summary import (
     metadata_title,
     thread_is_bot_triggered,
     thread_is_owner,
+    thread_is_private,
     thread_is_readable,
     thread_is_unlisted,
     thread_source,
@@ -190,7 +191,7 @@ class SidebarOrders:
         }
         if parents:
             for parent in await THREADS.search(
-                index.ThreadSearch(ids=list(parents), limit=len(parents))
+                index.ThreadSearch(runtime="mda", ids=list(parents), limit=len(parents))
             ):
                 if thread_is_readable(parent.metadata, login, email) and not thread_is_unlisted(
                     parent.metadata
@@ -256,6 +257,7 @@ async def _search_threads_batch(
         thread.as_langgraph()
         for thread in await THREADS.search(
             index.ThreadSearch(
+                runtime="mda",
                 metadata=metadata,
                 limit=limit,
                 offset=offset,
@@ -302,6 +304,8 @@ def _metadata_matches_filters(
     ownerless: bool = False,
     admin_threads: bool | None = None,
     owner: str | None = None,
+    viewer_login: str | None = None,
+    redact_other_private: bool = False,
     exclude_sources: Collection[str] = (),
     project: str | None = None,
     filing: ProjectFiling = NO_PROJECTS,
@@ -314,6 +318,26 @@ def _metadata_matches_filters(
     if thread_is_unlisted(metadata):
         return False
     if owner and not thread_is_owner(metadata, owner):
+        return False
+    if (
+        redact_other_private
+        and thread_is_private(metadata)
+        and not thread_is_owner(metadata, viewer_login)
+        and any(
+            (
+                query,
+                repo,
+                ownerless,
+                source,
+                exclude_sources,
+                project is not None,
+                automation_id,
+                bot,
+                scope != "all",
+                admin_threads is not None,
+            )
+        )
+    ):
         return False
     thread_repo = _metadata_repo(metadata)[2]
     filed = filing.project_for(metadata, thread_repo)
@@ -474,13 +498,14 @@ async def _summarize_thread(
     stored_diff_stats: bool = True,
 ) -> dict[str, Any]:
     thread = await settle_review_walkthrough(client, thread)
-    latest_run_status = latest_run_id = latest_run_trace_project = None
+    latest_run_status = latest_run_id = latest_run_trace_project = latest_run_started_at = None
     if refresh_active_run and _should_refresh_latest_run(thread):
         (
             thread,
             latest_run_status,
             latest_run_id,
             latest_run_trace_project,
+            latest_run_started_at,
         ) = await _refresh_latest_run_metadata(
             client,
             thread,
@@ -491,6 +516,7 @@ async def _summarize_thread(
         thread,
         latest_run_status=latest_run_status,
         latest_run_id=latest_run_id,
+        latest_run_started_at=latest_run_started_at,
         viewer_login=viewer_login,
         read_states=read_states,
         owner_ids=owner_ids,
@@ -588,7 +614,7 @@ async def _readable_threads_by_id(
     for offset in range(0, len(thread_ids), _PINNED_THREADS_BATCH_SIZE):
         ids = thread_ids[offset : offset + _PINNED_THREADS_BATCH_SIZE]
         for indexed in await THREADS.search(
-            index.ThreadSearch(ids=list(ids), limit=len(ids)), conn=conn
+            index.ThreadSearch(runtime="mda", ids=list(ids), limit=len(ids)), conn=conn
         ):
             thread = indexed.as_langgraph()
             metadata = _thread_metadata(thread)
@@ -741,7 +767,8 @@ async def attach_task_workers(
         for offset in range(0, len(fetch_ids), _PINNED_THREADS_BATCH_SIZE):
             batch_ids = fetch_ids[offset : offset + _PINNED_THREADS_BATCH_SIZE]
             for indexed in await THREADS.search(
-                index.ThreadSearch(ids=list(batch_ids), limit=len(batch_ids)), conn=conn
+                index.ThreadSearch(runtime="mda", ids=list(batch_ids), limit=len(batch_ids)),
+                conn=conn,
             ):
                 indexed_by_id[indexed.thread_id] = indexed
                 thread = indexed.as_langgraph()
@@ -950,6 +977,7 @@ async def _collect_thread_candidates(
     viewer_login: str | None = None,
     viewer_email: str | None = None,
     include_private: bool = True,
+    redact_other_private: bool = False,
     target_per_search: int | None = None,
     surfaced_only: bool = False,
     sort_by: _ThreadSortBy = "updated_at",
@@ -1017,6 +1045,7 @@ async def _collect_thread_candidates(
                         ids = missing_order_ids[start : start + _PINNED_THREADS_BATCH_SIZE]
                         ordered = await THREADS.search(
                             index.ThreadSearch(
+                                runtime="mda",
                                 metadata=metadata_filter,
                                 ids=ids,
                                 limit=len(ids),
@@ -1052,6 +1081,8 @@ async def _collect_thread_candidates(
                         ownerless=ownerless,
                         admin_threads=admin_threads,
                         owner=viewer_login if owned else None,
+                        viewer_login=viewer_login,
+                        redact_other_private=redact_other_private,
                         exclude_sources=exclude_sources,
                         project=project,
                         filing=filing,
@@ -1178,6 +1209,7 @@ async def list_dashboard_threads(
     email: str | None = None,
     limit: int = 50,
     include_all: bool = False,
+    redact_other_private: bool = False,
 ) -> list[dict[str, Any]]:
     page = await list_dashboard_threads_page(
         login,
@@ -1185,6 +1217,7 @@ async def list_dashboard_threads(
         limit=limit,
         offset=0,
         include_all=include_all,
+        redact_other_private=redact_other_private,
     )
     return page["items"]
 
@@ -1201,7 +1234,7 @@ async def _pinned_thread_summaries(
     for offset in range(0, len(pin_ids), _PINNED_THREADS_BATCH_SIZE):
         batch_ids = pin_ids[offset : offset + _PINNED_THREADS_BATCH_SIZE]
         for indexed in await THREADS.search(
-            index.ThreadSearch(ids=batch_ids, limit=len(batch_ids))
+            index.ThreadSearch(runtime="mda", ids=batch_ids, limit=len(batch_ids))
         ):
             thread = indexed.as_langgraph(_THREAD_LIST_SELECT)
             thread_id = _thread_id(thread)
@@ -1248,6 +1281,7 @@ async def list_dashboard_thread_repos(
     include_automations: bool = False,
     owned: bool = False,
     include_all: bool = False,
+    redact_other_private: bool = False,
     exclude_sources: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """The sidebar's folders: the viewer's projects and the repositories their other
@@ -1265,12 +1299,19 @@ async def list_dashboard_thread_repos(
         resolved=None if include_resolved else False,
         scope="all" if include_automations else "interactive",
         owned=owned,
+        redact_other_private=redact_other_private,
         exclude_sources=exclude_sources,
     )
     repos: dict[str, dict[str, Any]] = {}
     project_activity: dict[str, int] = {}
     for thread in candidates:
         metadata = _thread_metadata(thread)
+        if (
+            redact_other_private
+            and thread_is_private(metadata)
+            and not thread_is_owner(metadata, login)
+        ):
+            continue
         _, name, full_name = _metadata_repo(metadata)
         updated_at = thread_updated_ms(thread)
         if (project_id := filing.project_for(metadata, full_name)) is not None:
@@ -1334,6 +1375,7 @@ async def list_dashboard_threads_page(
     limit: int = 25,
     offset: int = 0,
     include_all: bool = False,
+    redact_other_private: bool = False,
     resolved: bool | None = None,
     viewed: bool | None = None,
     source: str | None = None,
@@ -1367,8 +1409,14 @@ async def list_dashboard_threads_page(
                 thread = None
             if thread is not None:
                 metadata = _thread_metadata(thread)
-                if thread_is_readable(metadata, login, email) and (
-                    include_private or metadata.get("visibility", "public") == "public"
+                if (
+                    thread_is_readable(metadata, login, email)
+                    and (include_private or metadata.get("visibility", "public") == "public")
+                    and not (
+                        redact_other_private
+                        and thread_is_private(metadata)
+                        and not thread_is_owner(metadata, login)
+                    )
                 ):
                     items = [await _summarize_thread(client, thread, viewer_login=login)]
         return {"items": items, "limit": 1, "offset": max(offset, 0), "hasMore": False}
@@ -1441,6 +1489,7 @@ async def list_dashboard_threads_page(
         viewer_login=login,
         viewer_email=email,
         include_private=include_private,
+        redact_other_private=redact_other_private,
         target_per_search=target,
         surfaced_only=surfaced_only,
         sort_by=sort_by,
@@ -1459,7 +1508,7 @@ async def list_dashboard_threads_page(
     )
 
     if hierarchy:
-        return await _task_hierarchy_page(
+        page = await _task_hierarchy_page(
             client,
             candidates,
             login,
@@ -1485,6 +1534,8 @@ async def list_dashboard_threads_page(
                     ownerless=ownerless,
                     admin_threads=admin_threads,
                     owner=login if owned else None,
+                    viewer_login=login,
+                    redact_other_private=redact_other_private,
                     exclude_sources=exclude_sources,
                     project=project,
                     filing=filing,
@@ -1494,6 +1545,11 @@ async def list_dashboard_threads_page(
                 )
             ),
         )
+        if redact_other_private:
+            page["items"] = [
+                ThreadSummary.redact_other_private(item, login) for item in page["items"]
+            ]
+        return page
 
     if summary_filters:
         filtered = [
@@ -1514,4 +1570,6 @@ async def list_dashboard_threads_page(
         )
         has_more = len(candidates) > safe_offset + safe_limit
         _attach_flat_task_memberships(items, memberships)
+    if redact_other_private:
+        items = [ThreadSummary.redact_other_private(item, login) for item in items]
     return {"items": items, "limit": safe_limit, "offset": safe_offset, "hasMore": has_more}

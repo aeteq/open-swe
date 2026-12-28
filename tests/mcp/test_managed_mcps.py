@@ -61,6 +61,54 @@ def remote(monkeypatch):
     return seen
 
 
+async def test_a_load_says_where_it_spent_its_time(monkeypatch, remote, caplog):
+    """A listing found in the shared cache is read, opened and made into tools, and the
+    load reports each of those for the step's span and for the log every load writes."""
+    private_thread(monkeypatch, "alice")
+    source = managed.PersonalTools("alice").source()
+    with caplog.at_level("INFO", logger=runtime.logger.name):
+        await runtime.load_mcp_tools(source)
+        caplog.clear()
+        tools = await runtime.load_mcp_tools(source)
+
+    assert len(remote) == 1 and len(tools) == 2
+    steps = {
+        "connections_ms",
+        "listing_read_ms",
+        "listing_open_ms",
+        "listing_open_cpu_ms",
+        "tool_wrap_ms",
+        "tool_wrap_cpu_ms",
+    }
+    assert steps | {"tools_listed", "listing_sealed_bytes"} == set(tools.spent)
+    assert all(tools.spent[step] >= 0 for step in steps)
+    assert tools.spent["tools_listed"] == 2
+    # The size of the copy the shared cache holds, which is what the read carries.
+    assert tools.spent["listing_sealed_bytes"] > 0
+    [resolved] = [r for r in caplog.records if r.getMessage() == "MCP catalogs resolved"]
+    assert resolved.mcp_catalog_hit == 1
+    assert {name: getattr(resolved, f"mcp_{name}") for name in tools.spent} == tools.spent
+
+
+async def test_a_listing_that_is_not_ready_in_time_reports_only_its_wait(monkeypatch, remote):
+    private_thread(monkeypatch, "alice")
+    release = asyncio.Event()
+    listed = runtime._discover_tools
+
+    async def slow(record):
+        await release.wait()
+        return await listed(record)
+
+    monkeypatch.setattr(runtime, "_discover_tools", slow)
+
+    tools = await runtime.load_mcp_tools(managed.PersonalTools("alice").source(), listing_wait=0.01)
+    release.set()
+
+    assert tools == [] and tools.loading
+    assert tools.spent["listing_read_ms"] >= 10
+    assert tools.spent["listing_open_ms"] == 0 and tools.spent["listing_sealed_bytes"] == 0
+
+
 async def test_a_private_owner_loads_the_whole_kit_as_themselves(monkeypatch, remote):
     metadata = private_thread(monkeypatch, "alice")
     tools = await runtime.load_mcp_tools(managed.PersonalTools("alice").source())
@@ -433,7 +481,7 @@ async def test_a_run_reads_its_owners_kit_tools_from_their_own_cached_listing(mo
         sealed = await stored_catalog(person)
         assert isinstance(sealed, str) and listed not in sealed
         plaintext = decrypt_token(sealed)
-        assert [tool["name"] for tool in json.loads(plaintext)] == [listed]
+        assert [tool["name"] for tool in json.loads(plaintext)["tools"]] == [listed]
         assert not any(token in plaintext for token in tokens.values())
 
     # Stale (an hour old): served at once, and listed again in the background.
@@ -560,7 +608,8 @@ async def test_a_cached_kit_listing_that_cannot_be_read_is_listed_again(monkeypa
     await settled()
     assert listings == 2
     assert await names() == ["mcp_lmt_linear_list_issues"]
-    assert json.loads(decrypt_token(await stored_catalog(alice)))[0]["name"] == "linear_list_issues"
+    relisted = json.loads(decrypt_token(await stored_catalog(alice)))
+    assert relisted["tools"][0]["name"] == "linear_list_issues"
 
     # Replicas still on the plaintext format keep their own entries during a rollout:
     # this version neither reads nor overwrites them.
@@ -708,7 +757,7 @@ async def test_a_server_added_after_the_last_listing_still_runs_its_tools(monkey
     assert listings.await_count == 1
     assert await kind.tool(config, new.name) is new
     assert listings.await_count == 2
-    listings.assert_awaited_with("t", "alice", connectable=False)
+    listings.assert_awaited_with("t", "alice", connectable=False, lookup="fresh")
 
 
 @pytest.mark.parametrize("state", ["pending", "failed", "superseded"])
@@ -752,8 +801,8 @@ async def test_parallel_tool_calls_share_a_cold_listing_only_for_the_same_owner(
         backend, "private_credential_login", AsyncMock(side_effect=["alice", "alice", None])
     )
 
-    async def load(thread, login, *, connectable):
-        assert not connectable
+    async def load(thread, login, *, connectable, lookup):
+        assert not connectable and lookup == "miss"
         await asyncio.sleep(0)
         return runtime.MCPTools([SimpleNamespace(name=login or "bot")])
 
@@ -794,6 +843,57 @@ async def test_a_cancelled_call_leaves_another_call_its_listing(monkeypatch):
     assert list(await second) == ["current"]
     assert listings.await_count == 1
     assert not backend._integration_loads
+
+
+async def test_a_listing_past_its_ttl_is_served_while_it_is_listed_again(monkeypatch):
+    from openswe import server as backend
+
+    monkeypatch.setattr(backend, "_integrations", {})
+    monkeypatch.setattr(backend, "_INTEGRATIONS_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(backend, "private_credential_login", AsyncMock(return_value="alice"))
+    release = asyncio.Event()
+    answers: list[Exception | runtime.MCPTools] = [
+        RuntimeError("unreachable"),
+        runtime.MCPTools([SimpleNamespace(name="new")]),
+    ]
+
+    async def load(*args, **kwargs):
+        await release.wait()
+        if isinstance(answer := answers.pop(0), Exception):
+            raise answer
+        return answer
+
+    async def listed_again():
+        release.set()
+        await asyncio.gather(*backend._integration_loads.values(), return_exceptions=True)
+        await asyncio.sleep(0)
+        assert not backend._integration_loads
+
+    listings = AsyncMock(side_effect=load)
+    monkeypatch.setattr(backend, "_run_mcp_tools", listings)
+    backend._keep_integrations("alice", {"old": SimpleNamespace(name="old")})
+    config = {"configurable": {"thread_id": "t"}}
+
+    # Neither call waits for the one listing they start.
+    first, second = await asyncio.wait_for(
+        asyncio.gather(*(backend.integration_tools(config) for _ in range(2))), 2
+    )
+    assert list(first) == list(second) == ["old"]
+    await listed_again()
+    assert listings.await_count == 1
+
+    # That listing failed, so the old one is served again while another replaces it.
+    assert list(await backend.integration_tools(config)) == ["old"]
+    await listed_again()
+    monkeypatch.setattr(backend, "_INTEGRATIONS_TTL_SECONDS", 300.0)
+    assert list(await backend.integration_tools(config)) == ["new"]
+    assert listings.await_count == 2
+
+    # A listing too old to serve is waited for.
+    monkeypatch.setattr(backend, "_INTEGRATIONS_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(backend, "_INTEGRATIONS_MAX_AGE_SECONDS", 0.0)
+    answers.append(runtime.MCPTools([SimpleNamespace(name="newest")]))
+    assert list(await backend.integration_tools(config)) == ["newest"]
 
 
 async def test_the_bot_calls_its_own_kit_as_its_profile_with_robins_key(monkeypatch, remote):
@@ -839,6 +939,8 @@ async def test_the_bot_leaves_out_tools_of_services_its_profile_has_not_connecte
     ]
 
     class Client:
+        session = SimpleNamespace(discover_result=None)
+
         async def __aenter__(self):
             return self
 
@@ -930,6 +1032,54 @@ async def test_a_missing_credential_tells_the_model_what_to_do(status, expected)
             raise RuntimeError("tool call failed") from exc
     except RuntimeError as wrapped:
         assert expected in runtime._call_failure(wrapped)
+
+
+def test_call_failure_distinguishes_timeouts_rate_limits_and_auth_without_leaking_secrets():
+    request = httpx2.Request("POST", "https://mcp.example/mcp?secret=top-secret-token")
+
+    def status_error(code: int) -> ExceptionGroup:
+        response = httpx2.Response(code, request=request)
+        return ExceptionGroup(
+            "wrapped",
+            [
+                httpx2.HTTPStatusError(
+                    f"Bearer top-secret-token {code}", request=request, response=response
+                )
+            ],
+        )
+
+    timeout_msg = runtime._call_failure(TimeoutError("secret-deadline"))
+    assert "timed out after 30s" in timeout_msg
+    assert "credentials" not in timeout_msg
+    assert "secret" not in timeout_msg
+
+    connect_timeout_msg = runtime._call_failure(httpx2.ConnectTimeout("secret-connect"))
+    assert "Could not reach the MCP server" in connect_timeout_msg
+    assert "30s" not in connect_timeout_msg
+    assert "narrower query" not in connect_timeout_msg
+    assert "secret" not in connect_timeout_msg
+
+    pool_timeout_msg = runtime._call_failure(httpx2.PoolTimeout("secret-pool"))
+    assert "Could not reach the MCP server" in pool_timeout_msg
+    assert "30s" not in pool_timeout_msg
+
+    rate_limit_msg = runtime._call_failure(status_error(429))
+    assert "429" in rate_limit_msg and "rate limited" in rate_limit_msg
+    assert "credentials" not in rate_limit_msg
+    assert "top-secret-token" not in rate_limit_msg
+
+    server_err_msg = runtime._call_failure(status_error(503))
+    assert "503" in server_err_msg
+    assert "credentials" not in server_err_msg
+
+    auth_msg = runtime._call_failure(status_error(401))
+    assert "401" in auth_msg and "credentials" in auth_msg
+    assert "top-secret-token" not in auth_msg
+
+    unknown_msg = runtime._call_failure(RuntimeError("Bearer top-secret-token"))
+    assert "MCP call failed" in unknown_msg
+    assert "credentials" not in unknown_msg
+    assert "top-secret-token" not in unknown_msg
 
 
 @pytest.mark.parametrize("private", [True, False])

@@ -186,7 +186,10 @@ async function reportCheck(
 function card(page: Page) {
   return page
     .locator(".msg.bot")
-    .filter({ hasText: /Expedited review requested|Expedited review:/i })
+    .filter({
+      hasText:
+        /Expedited review requested|Ready to send for review|Expedited review:/i,
+    })
     .last();
 }
 
@@ -312,7 +315,7 @@ test.describe("Expedited Slack review", () => {
       .locator(`[data-channel-id="D_${author!.slack_id.replace(/^U_/, "")}"]`)
       .click();
     await expect(card(page)).toContainText(
-      /Marking it ready on GitHub alone does not post anything in Slack/,
+      /Marking it ready on GitHub alone won.t post it/,
     );
     await expect(
       card(page).getByRole("button", { name: "Approve" }),
@@ -365,9 +368,9 @@ test.describe("Expedited Slack review", () => {
     // 3. Only the author can mark it ready. Their click undrafts the PR and
     //    opens the card for approval; it is not an approval.
     await expect(
-      card(page).getByRole("button", { name: "Request review in Slack" }),
+      card(page).getByRole("button", { name: "Mark ready & send" }),
     ).toBeVisible();
-    await page.getByRole("button", { name: "Request review in Slack" }).click();
+    await page.getByRole("button", { name: "Mark ready & send" }).click();
     await expect
       .poll(async () => (await latest(request)).awaiting_ready, {
         timeout: 60_000,

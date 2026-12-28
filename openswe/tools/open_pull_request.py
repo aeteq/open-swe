@@ -44,7 +44,7 @@ from openswe.threads.store import THREADS
 from openswe.threads.summary import upsert_pull_request_record
 from openswe.utils.authorship import PR_ATTRIBUTION_TEXTS, add_pr_collaboration_note
 from openswe.utils.dashboard_links import (
-    dashboard_base_url,
+    DashboardLinks,
     dashboard_plan_url,
     dashboard_thread_url,
 )
@@ -1013,7 +1013,7 @@ async def _stamp_attribution_footer(body: str, state: dict[str, Any] | None = No
         cfg.automation_invocation_id and cfg.automation_invocation_id == cfg.invocation_id
     )
     automation_url = None
-    if automated and cfg.schedule_id and (base_url := dashboard_base_url()):
+    if automated and cfg.schedule_id and (base_url := DashboardLinks.base_url()):
         automation_url = f"{base_url}/agents/automations/{quote(cfg.schedule_id, safe='')}"
     return add_pr_collaboration_note(
         body,
@@ -1253,6 +1253,19 @@ async def _open_pull_request(
                         branch_pushed=True,
                         failed_step="record_requesters",
                     )
+            from openswe.baby_sit import BabySitWatch
+            from openswe.tools.manage_baby_sit import source_context_for
+
+            auto_fix_armed = await BabySitWatch.arm_for_new_pr(
+                author_token=token if kind == "user" else None,
+                requester=(cfg.github_login or "").strip(),
+                thread_id=cfg.thread_id or "",
+                owner=owner,
+                repo=repo,
+                pr=pr,
+                run_config=cfg.wake_config(cfg.thread_id or ""),
+                source_context=source_context_for(cfg),
+            )
             return {
                 "success": True,
                 "created": True,
@@ -1260,6 +1273,7 @@ async def _open_pull_request(
                 "number": pr.get("number"),
                 "author": (pr.get("user") or {}).get("login"),
                 "token_kind": kind,
+                **({"auto_fix": True} if auto_fix_armed else {}),
             }
 
         # A PR for this head branch may already exist — return it so the agent

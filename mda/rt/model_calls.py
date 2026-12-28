@@ -95,7 +95,7 @@ from rt.model_retries import (
 )
 from rt.models import calls_openai
 from rt.prompts import prompt
-from rt.tracing import MIDDLEWARE_TRACE_POLICY, TurnTrace
+from rt.tracing import TurnTrace
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +136,6 @@ _CUSTOM_TOOL_OUTPUT_TYPE: Final = "custom_tool_call_output"
 PROMPT_CACHE_TTL: Final = "1h"
 # Bindings nest a few deep at most; the bound stops a self-referencing chain.
 _MAX_BINDINGS: Final = 10
-_SUBAGENT_TIMED_OUT: Final = "This subagent could not finish: its model call timed out."
 _SUBAGENT_CUT_OFF: Final = (
     "This subagent's reply was cut off at the model's output limit ({stop_reason})"
 )
@@ -409,38 +408,6 @@ def _for_provider(message: AnyMessage, model: object) -> AnyMessage:
     return message.model_copy(update=update) if update else message
 
 
-def _in_call_order(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Each parallel batch's results in the order of its tool calls.
-
-    They land in completion order, and the provider's prompt cache is a byte-prefix
-    match: one swapped pair re-prefills everything after it on a later run.
-    """
-    ordered: list[AnyMessage] = []
-    index = 0
-    while index < len(messages):
-        message = messages[index]
-        ordered.append(message)
-        index += 1
-        if not isinstance(message, AIMessage) or len(message.tool_calls) < 2:
-            continue
-        positions: dict[str, int] = {}
-        for position, call in enumerate(message.tool_calls):
-            if call["id"]:
-                positions.setdefault(call["id"], position)
-        start = index
-        while index < len(messages) and isinstance(messages[index], ToolMessage):
-            index += 1
-        ordered.extend(
-            sorted(
-                messages[start:index],
-                key=lambda result: positions.get(
-                    getattr(result, "tool_call_id", ""), len(positions)
-                ),
-            )
-        )
-    return ordered
-
-
 def _is_legacy_httpx_transport_error(exc: BaseException) -> bool:
     return exc.__class__.__module__.partition(".")[0] == "httpx" and any(
         cls.__name__ == "TransportError" and cls.__module__.partition(".")[0] == "httpx"
@@ -592,9 +559,19 @@ async def call_with_fallback(
                     return await handler(attempt_request)
         except Exception as exc:
             if (message := model_access_message(exc, route=await RUN_GATEWAY.route())) is not None:
+                gateway_failure = GatewayFailure.of(exc)
+                policy_block = GatewayPolicyBlock.of(exc)
+                error_info: dict[str, object] = {"error_type": type(exc).__name__}
+                if gateway_failure is not None:
+                    error_info["cause"] = gateway_failure.cause
+                    if gateway_failure.provider:
+                        error_info["provider"] = gateway_failure.provider
+                    error_info["status"] = gateway_failure.status
+                elif policy_block is not None:
+                    error_info["cause"] = "spend_limit_reached"
                 logger.warning(
                     "Model access error surfaced to the person",
-                    extra={"model_access_error": {"error_type": type(exc).__name__}},
+                    extra={"model_access_error": error_info},
                 )
                 return _failure_reply(message, "model_access")
             refusal = exc if isinstance(exc, ModelRefusalError) else None
@@ -655,12 +632,7 @@ def _failure_reply(text: str, kind: str) -> ModelResponse:
     return ModelResponse(result=[reply])
 
 
-class _ModelCallGuard(AgentMiddleware):
-    # Its request carries the whole conversation, which the model call's own trace has.
-    trace_policy = MIDDLEWARE_TRACE_POLICY
-
-
-class ReplayableHistoryMiddleware(_ModelCallGuard):
+class ReplayableHistoryMiddleware(AgentMiddleware):
     """Send each call a history the provider it goes to accepts, in a stable order."""
 
     # Marks a Gemini reply Vertex AI wrote. Vertex rejects the request outright
@@ -736,6 +708,26 @@ class ReplayableHistoryMiddleware(_ModelCallGuard):
         ordered.extend(personal)
         return ordered
 
+    @staticmethod
+    def _order_gemini_results(messages: list[AnyMessage]) -> None:
+        """Align imported results with their calls before Gemini replay drops call IDs."""
+        index = 0
+        while index < len(messages):
+            message = messages[index]
+            index += 1
+            if not isinstance(message, AIMessage) or len(message.tool_calls) < 2:
+                continue
+            positions = {call["id"]: position for position, call in enumerate(message.tool_calls)}
+            start = index
+            while index < len(messages) and isinstance(messages[index], ToolMessage):
+                index += 1
+            messages[start:index] = sorted(
+                messages[start:index],
+                key=lambda result: positions.get(
+                    getattr(result, "tool_call_id", None), len(positions)
+                ),
+            )
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
@@ -744,9 +736,10 @@ class ReplayableHistoryMiddleware(_ModelCallGuard):
         model = _chat_model(request.model)
         vertex = self._calls_vertex(model)
         messages = [
-            _for_provider(message, model)
-            for message in _in_call_order(self._context_order(request.messages))
+            _for_provider(message, model) for message in self._context_order(request.messages)
         ]
+        if isinstance(model, ChatGoogleGenerativeAI):
+            self._order_gemini_results(messages)
         if vertex:
             messages = [self._without_foreign_signatures(message) for message in messages]
         if any(a is not b for a, b in zip(messages, request.messages, strict=True)):
@@ -762,7 +755,7 @@ class ReplayableHistoryMiddleware(_ModelCallGuard):
         return response
 
 
-class FreeformEvalMiddleware(_ModelCallGuard):
+class FreeformEvalMiddleware(AgentMiddleware):
     """Offer ``eval`` to OpenAI's Responses API as a free-form tool, so its JavaScript is never JSON-escaped.
 
     A JSON string argument ends at the model's first unescaped quote, cutting the program short.
@@ -980,7 +973,7 @@ class FreeformEvalMiddleware(_ModelCallGuard):
         return self._normalize_response(response, described=described)
 
 
-class ModelCallTimeoutMiddleware(_ModelCallGuard):
+class ModelCallTimeoutMiddleware(AgentMiddleware):
     """Fail a model call that outlives its deadline instead of letting it hang."""
 
     def __init__(self, timeout_seconds: float = MODEL_CALL_TIMEOUT_SECONDS) -> None:
@@ -1013,29 +1006,7 @@ class ModelCallTimeoutMiddleware(_ModelCallGuard):
             ) from exc
 
 
-class SubagentTimeoutReplyMiddleware(_ModelCallGuard):
-    """Answer with a subagent's timed-out model call instead of raising it.
-
-    A subagent has no fallback model, and its ``task`` call does not catch what it
-    raises, so a stall would end the run that delegated to it. As its answer, the
-    timeout goes back to that agent, which can try again or carry on.
-    """
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        try:
-            return await handler(request)
-        except TimeoutError as exc:
-            logger.warning("A subagent's model call timed out", exc_info=True)
-            return ModelResponse(
-                result=[AIMessage(content=f"{_SUBAGENT_TIMED_OUT} ({type(exc).__name__}: {exc})")]
-            )
-
-
-class OutputLimitMiddleware(_ModelCallGuard):
+class OutputLimitMiddleware(AgentMiddleware):
     """Say when the provider cut a reply off at its output limit, and continue cut-off runs.
 
     The provider answers such a reply as a success. A subagent's reply without tool
@@ -1105,7 +1076,7 @@ class MalformedToolCallError(ModelError):
     is_retryable = True
 
 
-class MalformedToolCallMiddleware(_ModelCallGuard):
+class MalformedToolCallMiddleware(AgentMiddleware):
     """Fail a reply the provider ended because it could not complete the model's tool call.
 
     Gemini answers such a reply as a success (``MALFORMED_FUNCTION_CALL`` and its
@@ -1182,7 +1153,7 @@ class MalformedToolCallMiddleware(_ModelCallGuard):
         )
 
 
-class OutputLimitContinuationMiddleware(_ModelCallGuard):
+class OutputLimitContinuationMiddleware(AgentMiddleware):
     """Continue cutoffs after call counting, before the run treats the reply as final."""
 
     def __init__(self, *, max_continuations: int = _MAX_OUTPUT_LIMIT_CONTINUATIONS) -> None:
@@ -1536,15 +1507,16 @@ def model_call_guards(
     They see the model the call really goes to, the fallback included. Middleware
     owns retries for providers whose SDK retries are disabled. An agent's call that
     still fails raises, so ``call_with_fallback`` tries again and the run-complete
-    webhook sees why; a subagent's timeout becomes its answer, as does a reply cut off
-    at the output limit. The prompt cache replaces deepagents' own 5m one by name, in
-    place.
+    webhook sees why. A subagent's call that still fails raises too, and its ``task``
+    call hands the failure back to the agent that delegated it (``rt.task_errors``); a
+    subagent's reply cut off at the output limit becomes its answer. The prompt cache
+    replaces deepagents' own 5m one by name, in place.
     """
     return [
-        *([SubagentTimeoutReplyMiddleware()] if subagent else []),
         OutputLimitMiddleware(subagent=subagent),
         ReplayableHistoryMiddleware(),
-        FreeformEvalMiddleware(),
+        # Only the agent itself has code mode: a subagent is never offered ``eval``.
+        *([] if subagent else [FreeformEvalMiddleware()]),
         ModelCallTimeoutMiddleware(timeout_seconds),
         MalformedToolCallMiddleware(subagent=subagent),
         ModelRetriesMiddleware(),

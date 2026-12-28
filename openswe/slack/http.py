@@ -123,6 +123,18 @@ class SlackRequestError(RuntimeError):
         self.invited = invited or []
 
 
+class SlackReactionRateLimited(SlackRequestError):
+    def __init__(self, exc: Exception) -> None:
+        super().__init__("rate_limited")
+        try:
+            seconds = float(slack_retry_after(exc) or "60")
+        except ValueError:
+            seconds = 60.0
+        if not math.isfinite(seconds) or not 0 <= seconds <= 31_536_000:
+            seconds = 60.0
+        self.retry_after = timedelta(seconds=max(1, seconds))
+
+
 class _SlackResponse(aiohttp.ClientResponse):
     async def json(self, **kwargs: Any) -> dict[str, Any]:
         data = await super().json(**kwargs)
@@ -288,6 +300,28 @@ class SlackClient(AsyncWebClient):
                 "include_locale": include_locale,
                 "include_num_members": include_num_members,
             },
+        )
+
+    @classmethod
+    async def resolve_thread_root(cls, channel: str, timestamp: str) -> str | None:
+        """Resolve a Slack message timestamp to its thread's root."""
+        try:
+            async with cls.bot() as client:
+                data = await client.conversations_replies(channel=channel, ts=timestamp, limit=1)
+        except SLACK_REQUEST_ERRORS as exc:
+            logger.warning(
+                "Slack permalink lookup failed",
+                extra={"slack_channel": channel, "slack_error": slack_error(exc)},
+            )
+            return None
+        messages = data.get("messages")
+        if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
+            return None
+        root = messages[0].get("thread_ts") or messages[0].get("ts")
+        return (
+            root
+            if isinstance(root, str) and re.fullmatch(r"[0-9]{1,20}\.[0-9]{1,12}", root)
+            else None
         )
 
     @classmethod

@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 dependencies = [
-    "deepagents==0.7.53",
+    "deepagents==0.7.54",
     # The types of the event endpoint requests the MDA deployment's channels send (mda/),
     # from the SDK the deployment runs.
     "managed-deepagents==0.11.7",
@@ -19,17 +19,17 @@ dependencies = [
     # cryptography 49+ ships no Intel macOS wheels, so Intel Macs build it from the sdist, as langgraph-api requires.
     "cryptography>=50.0.0",
     "langgraph-sdk>=0.4.17",
-    "langchain[mcp]>=1.7.0",
+    "langchain[mcp]>=1.7.1",
     # SealedStore and the mcp_oauth_entry check constraint enumerate FastMCP's OAuthProxy collections.
-    "fastmcp==4.2.8",
-    "langgraph>=1.3.4",
+    "fastmcp==4.2.10",
+    "langgraph>=1.3.5",
     "markdownify>=1.2.3",
     "markdown-it-py==4.3.0",
-    "langchain-anthropic>=1.9.1",
-    "langsmith[sandbox-auth]>=0.17.0",
+    "langchain-anthropic>=1.9.2",
+    "langsmith[sandbox-auth]>=0.18.1",
     "langchain-openai>=1.8.11,<2.0.0",
     "openai>=3.10.0",
-    "langchain-fireworks>=1.8.1",
+    "langchain-fireworks>=1.8.3",
     # langchain-fireworks 1.4.2 pins a pre-release fireworks-ai; opt in explicitly so uv resolves it.
     "fireworks-ai>=1.2.9",
     "langchain-google-genai>=4.6.0",
@@ -43,19 +43,20 @@ dependencies = [
     "pillow>=13",
     "Pygments>=2.21.0",
     "pyyaml>=6.0.3",
-    "githubkit[auth-app]==0.17.1",
-    "githubkit-schemas[2022-11-28]==26.12.1",
+    "githubkit[auth-app]==0.18.0",
+    "githubkit-schemas[2022-11-28]==26.12.12",
     "jinja2>=3.1.6",
     "langchain-typesafe==0.1.0",
     "langchain-quickjs==0.4.3",
     "open-swe-runtime-api",
-    "publicsuffixlist==1.1.2.20261209",
+    "publicsuffixlist==1.1.2.20261216",
+    "agent-client-protocol[http]==1.1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "langgraph-cli[inmem]>=0.5.2",
-    "ty==1.3.0",
+    "ty==1.4.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-xdist>=3.8.0",

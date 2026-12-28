@@ -83,6 +83,7 @@ query PullRequestCI($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       state
+      mergeable
       headRefOid
       headRefName
       baseRefName
@@ -313,6 +314,10 @@ query PullRequestStandingApprovals($owner: String!, $repo: String!, $number: Int
         pageInfo { hasNextPage }
         nodes { author { login } commit { oid } }
       }
+      changeRequests: reviews(states: CHANGES_REQUESTED, first: 100) {
+        pageInfo { hasNextPage }
+        nodes { author { login } }
+      }
     }
   }
 }
@@ -442,6 +447,16 @@ ReviewAssignment = Literal[
 ]
 
 
+class AutoFixSummary(BaseModel):
+    """Compact Auto-Fix status returned on pull request responses."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    active: bool
+    address_comments: bool = True
+    stopped_reason: str | None = None
+
+
 class OpenPullRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
@@ -476,6 +491,7 @@ class OpenPullRequest(BaseModel):
     missing_checks: list[str] = Field(default_factory=list)
     # Why it is on the To Review list; ``None`` on every other list.
     assignment: ReviewAssignment | None = None
+    auto_fix: AutoFixSummary | None = None
 
     @classmethod
     def listed(
@@ -835,6 +851,7 @@ class MergeReadyStatus(BaseModel):
 
 class _CIPull(GraphqlNode):
     state: _GraphqlPullState
+    mergeable: str | None = None
     head_ref_oid: str
     head_ref_name: str
     base_ref_name: str
@@ -848,6 +865,7 @@ class _RestPullCI(BaseModel):
 
     state: str
     merged: bool = False
+    mergeable: bool | None = None
     head_sha: str = Field(validation_alias=AliasPath("head", "sha"))
     head_ref: str = Field("", validation_alias=AliasPath("head", "ref"))
     base_ref: str = Field("", validation_alias=AliasPath("base", "ref"))
@@ -865,6 +883,7 @@ class PullRequestCI:
     checks: CommitCI
     queued: bool | None = None
     queue_removal: QueueRemoval | None = None
+    conflicting: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -877,6 +896,8 @@ class StandingApprovals:
     head: str
     open_swe_commits: tuple[str | None, ...]
     base: str | None
+    # Whether a change request of Robin's stands; ``None`` when this read could not tell.
+    open_swe_change_requests: bool | None = None
 
     def any_besides(self, commit: str | None) -> bool:
         """Whether Robin approves anything but ``commit``; ``None`` spares nothing."""
@@ -966,6 +987,28 @@ class HeadChecks:
 
 class _CursorLoop(ValueError):
     """GitHub handed back a page cursor it had already given."""
+
+
+def _open_swe_change_requests(reviews: object) -> bool | None:
+    """Whether a change request in this GraphQL connection is Robin's.
+
+    ``None`` when it cannot tell: the connection is malformed or has a page left unread, or
+    none of its reviews is Robin's and one has an author GitHub does not name.
+    """
+    nodes = reviews.get("nodes") if isinstance(reviews, Mapping) else None
+    if not isinstance(reviews, Mapping) or not isinstance(nodes, list):
+        return None
+    unnamed = False
+    for node in nodes:
+        author = node.get("author") if isinstance(node, Mapping) else None
+        login = author.get("login") if isinstance(author, Mapping) else None
+        if not isinstance(login, str):
+            unnamed = True
+        elif login.lower() in OPEN_SWE_AUTHOR_LOGINS:
+            return True
+    page_info = reviews.get("pageInfo")
+    complete = isinstance(page_info, Mapping) and page_info.get("hasNextPage") is False
+    return False if complete and not unnamed else None
 
 
 def _graphql_pull(data: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -1286,6 +1329,7 @@ class PullRequestClient:
             head_ref=pull.head_ref,
             base_ref=pull.base_ref,
             checks=await self.repo.commit_ci_over_rest(pull.head_sha, fresh=fresh),
+            conflicting=pull.mergeable is False,
         )
 
     @staticmethod
@@ -1319,6 +1363,7 @@ class PullRequestClient:
             checks=checks,
             queued=parsed.is_in_merge_queue,
             queue_removal=removals[-1] if removals else None,
+            conflicting=parsed.mergeable == "CONFLICTING",
         )
 
     @staticmethod
@@ -1415,6 +1460,12 @@ class PullRequestClient:
     async def remove_label(self, name: str) -> None:
         await self.repo.delete(f"issues/{self.number}/labels/{quote(name, safe='')}")
 
+    async def review_inline_comments(self, review_id: int) -> list[dict[str, Any]]:
+        """Inline comments from one submitted review, across all pages."""
+        return await self.repo.pages(
+            f"pulls/{self.number}/reviews/{review_id}/comments", max_pages=10
+        )
+
     async def review_comments(
         self, *, newest_first: bool = False, max_pages: int | None = None
     ) -> list[dict[str, Any]]:
@@ -1458,6 +1509,30 @@ class PullRequestClient:
     async def add_review_comment(self, comment: Mapping[str, object]) -> object:
         """Post one inline comment now, outside any review."""
         return await self.repo.post(f"pulls/{self.number}/comments", comment)
+
+    async def review(self, review_id: int) -> object:
+        return await self.repo.get(f"pulls/{self.number}/reviews/{review_id}")
+
+    async def edit_review(self, review_id: int, body: str) -> object:
+        return await self.repo.put(f"pulls/{self.number}/reviews/{review_id}", {"body": body})
+
+    async def review_publications(self, *, findings: bool) -> list[dict[str, Any]]:
+        """Read a bounded, complete list before retrying an advisory write."""
+        kind = "comments" if findings else "reviews"
+        records: list[dict[str, Any]] = []
+        for page in range(1, 4):
+            response = await self.repo.github.request(
+                "GET",
+                f"repos/{self.repo.full_name}/pulls/{self.number}/{kind}",
+                params={"per_page": "100", "page": str(page)},
+            )
+            rows = response.json()
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError("GitHub returned an invalid review publication page")
+            records.extend(row for row in rows if isinstance(row.get("body"), str))
+            if "next" not in response.links:
+                return records
+        raise ValueError("Review publication exceeds GitHub pagination budget")
 
     async def create_review(self, review: Mapping[str, object]) -> object:
         """Start a review; without an ``event`` it stays pending for its author."""
@@ -1573,8 +1648,12 @@ class PullRequestClient:
         if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not False:
             commits.append(None)
         base = pull.get("baseRefOid") if pull is not None else None
+        change_requests = pull.get("changeRequests") if pull is not None else None
         return StandingApprovals(
-            head=head, open_swe_commits=tuple(commits), base=base if isinstance(base, str) else None
+            head=head,
+            open_swe_commits=tuple(commits),
+            base=base if isinstance(base, str) else None,
+            open_swe_change_requests=_open_swe_change_requests(change_requests),
         )
 
     async def withdraw_open_swe_approvals(
@@ -1689,11 +1768,7 @@ class PullRequestClient:
         ``GitHubError`` or ``BackgroundMergeRefused``; ``BackgroundMergePending`` means it was
         still merging when Robin stopped waiting. ``queued`` means it was already in a merge queue.
         """
-        stack = (await self.pull()).get("stack")
-        if stack is not None and await self._stacked_on_open_pull(stack):
-            raise BackgroundMergeRefused(
-                "This pull request is stacked on open pull requests. Merge them first."
-            )
+        await self._require_no_open_downstack((await self.pull()).get("stack"))
         payload: dict[str, object] = {
             "sha": sha,
             "merge_method": method,
@@ -1702,6 +1777,14 @@ class PullRequestClient:
         }
         if commit_message is not None:
             payload["commit_message"] = commit_message
+        result = await self._submit_background_merge(payload)
+        if result.status == "merged":
+            return "merged"
+        if result.status == "enqueued":
+            return "queued"
+        raise BackgroundMergeRefused(result.details.message or "GitHub refused the merge.")
+
+    async def _submit_background_merge(self, payload: dict[str, object]) -> BackgroundMerge:
         try:
             response = await self.repo.github.request(
                 "PUT",
@@ -1723,11 +1806,13 @@ class PullRequestClient:
             if result.details.uuid is None:
                 raise ValueError("GitHub accepted a background merge without naming it")
             result = await self._background_merge_result(result.details.uuid)
-        if result.status == "merged":
-            return "merged"
-        if result.status == "enqueued":
-            return "queued"
-        raise BackgroundMergeRefused(result.details.message or "GitHub refused the merge.")
+        return result
+
+    async def _require_no_open_downstack(self, stack: object) -> None:
+        if stack is not None and await self._stacked_on_open_pull(stack):
+            raise BackgroundMergeRefused(
+                "This pull request is stacked on open pull requests. Merge them first."
+            )
 
     async def _stacked_on_open_pull(self, stack: object) -> bool:
         """Whether an open pull request sits below this one in its GitHub stack."""
@@ -1766,7 +1851,7 @@ class PullRequestClient:
     ) -> Literal["auto_merge", "queued"]:
         """Enable auto-merge or enter the queue for the head the person inspected.
 
-        This mutation requires repository auto-merge, including for queue entry.
+        Stacked PRs use GitHub's asynchronous API for queue entry.
         """
         pull = await self.pull()
         head = pull.get("head")
@@ -1792,6 +1877,20 @@ class PullRequestClient:
                 )
             if enabled is not True:
                 raise ValueError("GitHub did not confirm the merge queue requirement.")
+            stack = pull.get("stack")
+            if stack is not None:
+                await self._require_no_open_downstack(stack)
+                result = await self._submit_background_merge(
+                    {"sha": sha, "merge_action": "merge_queue"}
+                )
+                if result.status == "enqueued":
+                    return "queued"
+                if result.status == "merged":
+                    raise BackgroundMergeRefused("This pull request has already merged.")
+                raise BackgroundMergeRefused(
+                    result.details.message
+                    or "GitHub refused to add the pull request to the merge queue."
+                )
         mutation_input: dict[str, object] = {
             "pullRequestId": node_id,
             "expectedHeadOid": sha,

@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
+from enum import StrEnum
 
 from runtime_api.team_review import TeamReviewAssignment, TeamReviewAssignments
 
@@ -18,23 +19,18 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _MAX_PATCH_BYTES = 100_000
 
 
+class AssignmentRejection(StrEnum):
+    REVIEWER_DISABLED = "reviewer_disabled"
+    INVALID_CHANGED_FILE = "invalid_changed_file"
+    NO_ELIGIBLE_PATCHES = "no_eligible_patches"
+    PATCH_BUDGET_EXCEEDED = "patch_budget_exceeded"
+
+
 class TeamReviewPlanner:
     @classmethod
     async def plan(cls, thread_id: str, cfg: RunConfig) -> TeamReviewAssignments:
-        if (
-            not cfg.source
-            or cfg.is_eval
-            or cfg.review_shadow
-            or cfg.finding_reply_id
-            or cfg.reviewer_event in {"finding_reply", "preview_ready"}
-            or not cfg.repo
-            or not cfg.pr_number
-            or not cfg.invocation_id
-            or not (base := cfg.base_sha)
-            or not (head := cfg.head_sha)
-            or not _SHA.fullmatch(base)
-            or not _SHA.fullmatch(head)
-        ):
+        base, head = cfg.base_sha, cfg.head_sha
+        if not cls.eligible(cfg) or not cfg.repo or not base or not head:
             return TeamReviewAssignments()
         from openswe.reviewer import ensure_reviewer_github_token
 
@@ -65,18 +61,42 @@ class TeamReviewPlanner:
             )
 
     @staticmethod
+    def eligible(cfg: RunConfig) -> bool:
+        return bool(
+            cfg.source
+            and not cfg.is_eval
+            and not cfg.review_shadow
+            and not cfg.finding_reply_id
+            and cfg.reviewer_event not in {"finding_reply", "preview_ready"}
+            and cfg.repo
+            and cfg.pr_number
+            and cfg.invocation_id
+            and cfg.base_sha
+            and cfg.head_sha
+            and _SHA.fullmatch(cfg.base_sha)
+            and _SHA.fullmatch(cfg.head_sha)
+        )
+
+    @classmethod
     def assignment(
-        agent: TeamAgent, files: Sequence[Mapping[str, object]], *, replay: bool = False
+        cls, agent: TeamAgent, files: Sequence[Mapping[str, object]], *, replay: bool = False
     ) -> TeamReviewAssignment | None:
+        result = cls.build_assignment(agent, files, replay=replay)
+        return result if isinstance(result, TeamReviewAssignment) else None
+
+    @staticmethod
+    def build_assignment(
+        agent: TeamAgent, files: Sequence[Mapping[str, object]], *, replay: bool = False
+    ) -> TeamReviewAssignment | AssignmentRejection:
         if agent.config.mode != "shadow" or agent.config.model is None:
-            return None
+            return AssignmentRejection.REVIEWER_DISABLED
         changes: list[dict[str, str]] = []
         for file in files:
             name, old_name = file.get("filename"), file.get("previous_filename")
             if not isinstance(name, str) or (
                 file.get("status") == "renamed" and not isinstance(old_name, str)
             ):
-                return None
+                return AssignmentRejection.INVALID_CHANGED_FILE
             paths = (old_name, name) if isinstance(old_name, str) else (name,)
             if not replay and not any(agent.config.includes(path) for path in paths):
                 continue
@@ -87,15 +107,22 @@ class TeamReviewPlanner:
                 continue
             changes.append({"path": name, "previous_path": paths[0], "patch": patch})
         payload = json.dumps(changes, ensure_ascii=False)
-        if not changes or len(payload.encode()) > _MAX_PATCH_BYTES:
-            return None
+        if not changes:
+            return AssignmentRejection.NO_ELIGIBLE_PATCHES
+        if len(payload.encode()) > _MAX_PATCH_BYTES:
+            return AssignmentRejection.PATCH_BUDGET_EXCEEDED
         if agent.context:
             payload = json.dumps(
                 {"patches": changes, "reference_material": dict(agent.context)}, ensure_ascii=False
             )
+        publish = not replay
+        instructions = prompt(
+            "reviewer/team-shadow", instructions=agent.instructions, publish=publish
+        )
         return TeamReviewAssignment(
             name=agent.name,
             model=agent.config.model,
-            instructions=prompt("reviewer/team-shadow", instructions=agent.instructions),
+            instructions=instructions,
+            publish_to_github=publish,
             changes=payload,
         )

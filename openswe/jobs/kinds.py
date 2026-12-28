@@ -46,7 +46,7 @@ from openswe.github.sandbox_budget import SandboxGitHubCalls
 from openswe.github.webhook import PreviewReady
 from openswe.human_review import closed_sweep
 from openswe.human_review.deadlines import SCHEDULER_TASK as HUMAN_REVIEW_DEADLINE
-from openswe.human_review.lifecycle import close_for_pull_request
+from openswe.human_review.lifecycle import POST_REACTION_JOB, ReviewCard, close_for_pull_request
 from openswe.human_review.settling import CLOSE_JOB as HUMAN_REVIEW_CLOSE
 from openswe.human_review.settling import SETTLE_JOB as HUMAN_REVIEW_SETTLE
 from openswe.human_review.settling import CloseTarget, SettleTarget
@@ -80,6 +80,7 @@ from openswe.plugins.records import (
 from openswe.proactivity.heartbeat import ProactiveHeartbeat
 from openswe.review.approval_withdrawal import ApprovalWithdrawal
 from openswe.review.sandboxes import ReviewSandboxes
+from openswe.review.team_publication import TeamPublication
 from openswe.review_apps.cleanup import (
     SWEEP_JOB as REVIEW_APP_CLOSED_SWEEP,
 )
@@ -148,14 +149,17 @@ WORKER.register(GATEWAY_SPEND_SAMPLE)(SharedKeySpend.sample)
 WORKER.register(SANDBOX_GITHUB_CALL_PURGE)(SandboxGitHubCalls.purge)
 WORKER.register("event_subscription_timeout")(EventSubscription.wake_on_timeout)
 WORKER.register(ApprovalWithdrawal.JOB)(ApprovalWithdrawal.retry)
+WORKER.register(TeamPublication.JOB)(TeamPublication.retry)
 WORKER.register(ThreadSandbox.DELETE_JOB)(ThreadSandbox.delete_job)
 WORKER.register(ReviewSandboxes.JOB)(ReviewSandboxes.run)
 WORKER.register(closed_sweep.JOB)(closed_sweep.sweep)
+WORKER.register(POST_REACTION_JOB)(ReviewCard.retry_post_reactions)
 WORKER.register(ReviewScoutTarget.RETRY_JOB)(ReviewScoutTarget.retry)
 WORKER.register(BlockedReview.JOB)(BlockedReview.retry)
 WORKER.register(WORKER_RETRY_JOB)(deliver_worker_retry)
 WORKER.register(TASK_MESSAGE_DELIVERY)(TaskMessage.retry)
 WORKER.register(ProactiveHeartbeat.JOB)(ProactiveHeartbeat.run)
+WORKER.register(ProactiveHeartbeat.PERSON_JOB)(ProactiveHeartbeat.run_scheduled)
 WORKER.register(ProactiveHeartbeat.MANUAL_JOB)(ProactiveHeartbeat.run_for)
 WORKER.register(CHANNEL_RULE_JOIN)(RuleChannel.join)
 WORKER.register(CHANNEL_RULE_KICKOFF)(RuleChannel.kickoff)

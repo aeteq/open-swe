@@ -94,6 +94,10 @@ class HumanReviewAvailability(BaseModel):
     permalink: str = ""
     # The open request is a draft's expedited card only its author can see until they mark it ready.
     awaiting_ready: bool = False
+    # The signed-in person is that author, so the dashboard can send the card for them.
+    can_send: bool = False
+    # The request is ready for reviewers, but its Slack card has not posted yet.
+    awaiting_publication: bool = False
     blockers: list[str] = []
 
 
@@ -125,15 +129,20 @@ async def api_human_review_availability(
             if channel is None:
                 raise HTTPException(404, "Pull request is unavailable")
             blockers = None if active is not None else await review_blockers(pull, snapshot)
+    viewer = await User.for_login("github", login) if active is not None else None
+    awaiting_publication = active is not None and active.unpublished
     return HumanReviewAvailability(
         available=bool(channel),
         active=active is not None,
+        # Until the card posts, the only link is the author's DM, which reviewers can't open.
         permalink=(
-            await active.permalink(await User.for_login("github", login))
-            if active is not None
+            await active.permalink(viewer)
+            if active is not None and not awaiting_publication
             else ""
         ),
+        awaiting_publication=awaiting_publication,
         awaiting_ready=active is not None and active.awaiting_ready,
+        can_send=active is not None and active.waits_on(viewer),
         blockers=blockers or [],
     )
 

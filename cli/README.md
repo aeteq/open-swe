@@ -118,6 +118,7 @@ What happens:
    The CLI asks the backend about once a second whether the thread has anything left to run.
    If the backend can't answer, for example while it restarts, the CLI retries with backoff; it gives up after 10 retries in a row.
 1. Once the thread has nothing left to run, the CLI exits: 0 when the agent's last run completed, 1 when it failed, was cancelled, or stopped to wait for an answer, in which case it prints the run's status and the thread's URL to stderr.
+   A run that ends on Robin's own reply for a model call it could not make (the model gateway rejected the credential, the provider was down, or the provider refused) also exits 1, and prints that reply to stderr first: the run itself ends as `success`, so the person sees the reply, but the task wasn't done.
 
 The agent may hand parts of the work to task workers.
 While any worker is still running, the CLI notes each worker's dashboard link and state on stderr as it changes, and waits through the runs that workers' reports wake the agent for.
@@ -136,6 +137,33 @@ Options:
 
 Piped input is attached below the prompt inside `<stdin>` tags, or is the whole prompt when no arguments are given.
 Stdin is only read when it is a pipe or a redirected file, so a CI runner's open stdin never blocks a run.
+
+## Use Robin from an ACP client
+
+`robin acp` serves Robin to an [Agent Client Protocol](https://agentclientprotocol.com) client, such as an editor or T3 Code, over stdio.
+Add it to the client as a custom agent whose command is `robin` with the argument `acp`.
+
+Each of your Robin threads is a session: the client lists your threads, opens one with its history, and shows each run as it streams, with its messages, reasoning, plan and tool calls.
+A prompt sends a message on the thread; one sent while a run is going on is taken into that run, as the dashboard takes it.
+Robin works in the thread's cloud sandbox, so the client's files and terminal are never used, and edits show as diffs of the sandbox's files.
+Threads that run on a sandbox deployment can't be opened as sessions yet, and neither can new ones while yours are set to run there.
+
+A new session offers these options before its first prompt:
+
+| Option | Meaning |
+| --- | --- |
+| Repository | The GitHub repository the thread works on, or none. |
+| Visibility | Private, or shared with your workspace. |
+| Model | Auto, which leaves the model to Robin, or, while the deployment's model picker is on, one of its models. |
+| Effort | The model's reasoning effort, for a model you pick. |
+
+The repository and visibility are fixed by the first prompt; the model and effort can change before any prompt.
+
+`robin acp` uses the same credentials as `robin run`, but only a person's: a personal access token or a `robin login` session.
+Signed out, it offers the client a sign-in method that runs `robin login`.
+It opens a WebSocket on the URL the backend names as `acp_url` in `/dashboard/api/desktop/environments`, the LangGraph server's own, since a backend's public origin may be a proxy that forwards no WebSockets.
+The socket carries your credential, so it must be `wss`, except to a backend on this machine.
+If the connection to the backend drops, it reconnects and loads your sessions again, showing only what they missed meanwhile; a prompt whose answer was lost fails, while its run goes on.
 
 ## Development
 
