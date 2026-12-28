@@ -121,8 +121,6 @@ _WAKE_KEYS = (
     "notion_page",
     "github_issue",
     "pr_number",
-    "github_login",
-    "user_email",
     "agent_model_id",
     "agent_effort",
 )
@@ -382,8 +380,11 @@ class RunConfig(BaseModel):
         self, thread_id: str, source_installation_id: int | None = None
     ) -> dict[str, Any]:
         """The configurable stored now to wake ``thread_id`` later as this run's source."""
+        from openswe.run_auth import RunPerson
+
         dumped = self.dump()
         result = {key: dumped[key] for key in _WAKE_KEYS if dumped.get(key) is not None}
+        result.update(RunPerson.carried(self))
         started_on_github = self.github_issue is not None or self.pr_number is not None
         if started_on_github and isinstance(dumped.get("repo"), Mapping):
             result["source_repo"] = dumped["repo"]
